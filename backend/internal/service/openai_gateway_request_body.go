@@ -1251,6 +1251,10 @@ type openAIRequestView struct {
 	HasInstructions         bool
 	InstructionsEmpty       bool
 	InstructionsRaw         string
+	HasStore                bool
+	complexEnvelope         bool
+	toolEnvelope            bool
+	toolsRaw                gjson.Result
 	StoreIsFalse            bool
 	HasParallelToolCalls    bool
 	HasTextVerbosity        bool
@@ -1315,6 +1319,16 @@ func newOpenAIRequestView(body []byte) openAIRequestView {
 		return strings.Clone(strings.TrimSpace(value.String()))
 	}
 	root.ForEach(func(key, value gjson.Result) bool {
+		switch key.Str {
+		case "model", "stream", "store", "instructions", "input":
+		case "tools", "tool_choice", "parallel_tool_calls":
+			view.toolEnvelope = true
+			if key.Str == "tools" {
+				view.toolsRaw = value
+			}
+		default:
+			view.complexEnvelope = true
+		}
 		switch key.Str {
 		case "messages", "prompt", "commands":
 			view.hasLegacyIngress = true
@@ -1385,6 +1399,7 @@ func newOpenAIRequestView(body []byte) openAIRequestView {
 			}
 		case "store":
 			if seen&storeField == 0 {
+				view.HasStore = true
 				view.StoreIsFalse = value.Type == gjson.False
 				seen |= storeField
 			}

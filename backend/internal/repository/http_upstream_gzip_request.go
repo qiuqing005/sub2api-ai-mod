@@ -79,26 +79,22 @@ func (s *httpUpstreamService) gzipUpstreamRequestBody(req *http.Request) *http.R
 	if err != nil {
 		return req
 	}
-	// Read one extra byte to detect a stale ContentLength without buffering an
-	// unbounded reader.
-	raw, err := io.ReadAll(io.LimitReader(body, req.ContentLength+1))
-	_ = body.Close()
-	if err != nil || int64(len(raw)) != req.ContentLength {
-		return req
-	}
-
+	defer body.Close()
 	var buf bytes.Buffer
 	zw, err := gzip.NewWriterLevel(&buf, gzip.BestSpeed)
 	if err != nil {
 		return req
 	}
-	if _, err = zw.Write(raw); err != nil {
+	// Read through the replay handle, including a one-byte probe for stale
+	// lengths. On any error the original upload is still available to send.
+	n, err := io.Copy(zw, io.LimitReader(body, req.ContentLength+1))
+	if err != nil || n != req.ContentLength {
 		return req
 	}
 	if err = zw.Close(); err != nil {
 		return req
 	}
-	if buf.Len() >= len(raw)*9/10 {
+	if int64(buf.Len()) >= n*9/10 {
 		return req // not worth the CPU: forward the original JSON
 	}
 
@@ -119,7 +115,7 @@ func (s *httpUpstreamService) gzipUpstreamRequestBody(req *http.Request) *http.R
 
 	slog.Info("upstream_request_gzip_compressed",
 		"host", req.URL.Host,
-		"raw_bytes", len(raw),
+		"raw_bytes", n,
 		"wire_bytes", buf.Len(),
 	)
 	return out

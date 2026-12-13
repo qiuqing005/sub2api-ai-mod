@@ -165,7 +165,10 @@ func TestUsageRetryStreamStatusAndDuration(t *testing.T) {
 		send()
 		before := SnapshotTrafficConnection(c, start)
 		require.Equal(t, new(2050), before.RetryDurationMs)
-		require.Equal(t, []UsageAttempt{{Status: 200, ElapsedMs: 50, StreamStatus: 429, StreamFailureMs: 2050}, {Status: 200, ElapsedMs: 50}}, before.RetryAttempts)
+		require.Equal(t, []UsageAttempt{
+			{StartedAtMs: start.UnixMilli(), Discarded: true, Status: 200, ElapsedMs: 50, StreamStatus: 429, StreamFailureMs: 2050},
+			{StartedAtMs: start.Add(2050 * time.Millisecond).UnixMilli(), Status: 200, ElapsedMs: 50},
+		}, before.RetryAttempts)
 		time.Sleep(200 * time.Millisecond)
 		RecordOpsUpstreamSemanticStatus(c, 503)
 		send()

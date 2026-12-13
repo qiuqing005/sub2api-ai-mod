@@ -206,6 +206,44 @@ func TestSettingHandler_UpdateSettings_PreservesOmittedAuthSourceDefaults(t *tes
 	require.Equal(t, true, data["force_email_on_third_party_signup"])
 }
 
+func TestMemorySettingsAdminAPI(t *testing.T) {
+	repo := &settingHandlerRepoStub{values: map[string]string{}}
+	svc := service.NewSettingService(repo, &config.Config{Default: config.DefaultConfig{UserConcurrency: 5}})
+	svc.GatewayBodyBudget(1987 << 20)
+	h := NewSettingHandler(svc, nil, nil, nil, nil, nil, nil)
+	send := func(body string, status int) map[string]any {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		if body == "" {
+			c.Request = httptest.NewRequest(http.MethodGet, "/api/v1/admin/settings/memory-stats", nil)
+			h.GetMemoryStats(c)
+			require.Equal(t, "no-store", rec.Header().Get("Cache-Control"))
+		} else {
+			c.Request = httptest.NewRequest(http.MethodPut, "/api/v1/admin/settings", bytes.NewBufferString(body))
+			c.Request.Header.Set("Content-Type", "application/json")
+			h.UpdateSettings(c)
+		}
+		require.Equal(t, status, rec.Code, rec.Body.String())
+		if status != 200 {
+			return nil
+		}
+		var resp response.Response
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+		return resp.Data.(map[string]any)
+	}
+	require.EqualValues(t, 1987<<20, send("", 200)["limit_bytes"])
+	data := send(`{"memory_settings":{"budget_mode":"custom","budget_mib":128,"disk_mib":4096,"min_free_mib":5120,"preallocate":false,"allow_overflow":true,"extra_mib":8192}}`, 200)
+	require.Equal(t, true, data["memory_settings"].(map[string]any)["allow_overflow"])
+	require.EqualValues(t, 128<<20, send("", 200)["limit_bytes"])
+	send(`{"memory_settings":{"budget_mode":"off","budget_mib":-1}}`, 400)
+	send(`{"memory_settings":{"budget_mode":"custom","budget_mib":1.5}}`, 400)
+	require.Equal(t, data["memory_settings"], send(`{"promo_code_enabled":true}`, 200)["memory_settings"])
+	require.NotContains(t, repo.lastUpdates, "memory_settings")
+	require.EqualValues(t, 128<<20, send("", 200)["limit_bytes"])
+	send(`{"memory_settings":{"budget_mode":"auto","budget_mib":2048,"disk_mib":4096,"min_free_mib":5120,"preallocate":false,"allow_overflow":false,"extra_mib":8192}}`, 200)
+}
+
 func TestExtensionFlagsAdminAPI(t *testing.T) {
 	repo := &settingHandlerRepoStub{values: map[string]string{"browser_identity_enabled": "false"}}
 	svc := service.NewSettingService(repo, &config.Config{Default: config.DefaultConfig{UserConcurrency: 5}})
@@ -234,7 +272,16 @@ func TestExtensionFlagsAdminAPI(t *testing.T) {
 		}
 		return data
 	}
-	require.Equal(t, false, send("", 200)["browser_identity_enabled"])
+	initial := send("", 200)
+	require.Equal(t, false, initial["browser_identity_enabled"])
+	for _, key := range []string{"stream_body_zstd_enabled", "stream_body_disk_enabled", "usage_export_disk_enabled", "responses_tool_memory_enabled"} {
+		require.Equal(t, false, initial[key])
+	}
+	memory := send(`{"extension_flags":{"stream_body_disk_enabled":true,"stream_body_zstd_enabled":true,"usage_export_disk_enabled":true,"responses_tool_memory_enabled":true}}`, 200)
+	require.Equal(t, true, memory["responses_tool_memory_enabled"])
+	require.Equal(t, true, memory["stream_body_disk_enabled"])
+	require.Equal(t, memory, send("", 200))
+	require.Equal(t, initial, send(`{"extension_flags":{"stream_body_disk_enabled":false,"stream_body_zstd_enabled":false,"usage_export_disk_enabled":false,"responses_tool_memory_enabled":false}}`, 200))
 	updated := send(`{"extension_flags":{"codex_zstd_enabled":false}}`, 200)
 	require.Equal(t, false, updated["browser_identity_enabled"])
 	require.Equal(t, false, updated["codex_zstd_enabled"])

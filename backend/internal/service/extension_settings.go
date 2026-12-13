@@ -17,20 +17,36 @@ const (
 	extClaudeGzip      = "claude_gzip_enabled"
 	extLiveUsage       = "usage_inflight_enabled"
 	extInspection      = "usage_inspection_enabled"
+	extStreamBodyZstd  = "stream_body_zstd_enabled"
+	extStreamBodyDisk  = "stream_body_disk_enabled"
+	extExportDisk      = "usage_export_disk_enabled"
+	extSegmentedJSON   = "responses_segmented_json_enabled"
+	extSegmentedZstd   = "responses_segmented_zstd_enabled"
+	extToolMemory      = "responses_tool_memory_enabled"
 )
 
 var extensionKeys = []string{
 	extBrowserIdentity, extCodexStrategy, extAntigravity, extCodexZstd,
 	extClaudeGzip, extLiveUsage, extInspection,
+	extStreamBodyZstd, extStreamBodyDisk, extExportDisk, extSegmentedJSON, extSegmentedZstd, extToolMemory,
 }
 
 type ExtensionFlags map[string]bool
+
+func extensionDefault(key string) bool {
+	switch key {
+	case extStreamBodyZstd, extStreamBodyDisk, extExportDisk, extSegmentedJSON, extSegmentedZstd, extToolMemory:
+		return false
+	default:
+		return true
+	}
+}
 
 func parseExtensionFlags(values map[string]string) ExtensionFlags {
 	flags := make(ExtensionFlags, len(extensionKeys))
 	for _, key := range extensionKeys {
 		value, exists := values[key]
-		flags[key] = !exists || value == "true"
+		flags[key] = value == "true" || (!exists && extensionDefault(key))
 	}
 	return flags
 }
@@ -73,10 +89,10 @@ func refreshExtensionSnapshot(prior *ExtensionFlags, flags ExtensionFlags) {
 func extensionEnabled(key string) bool {
 	flags := runtimeExtensions.Load()
 	if flags == nil {
-		return true
+		return extensionDefault(key)
 	}
 	value, ok := (*flags)[key]
-	return !ok || value
+	return value || (!ok && extensionDefault(key))
 }
 
 func publishExtensionUpdates(updates map[string]string) {

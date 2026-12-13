@@ -45,6 +45,13 @@
         </div>
 
         <ExtensionSettings v-show="activeTab === 'extensions'" v-model="extensionDraft">
+          <template #memory>
+            <MemorySettingsPanel
+              v-if="activeTab === 'extensions' && memoryDraft"
+              v-model="memoryDraft"
+              :revision="memoryRevision"
+            />
+          </template>
           <template #gateway>
             <div class="flex items-center justify-between gap-4 py-3">
               <div>
@@ -8971,6 +8978,7 @@ import type {
   AuthSourceDefaultsState,
   AuthSourceType,
   SystemSettings,
+  MemorySettings,
   UpdateSettingsRequest,
   DefaultSubscriptionSetting,
   DefaultPlatformQuotasMap,
@@ -9005,6 +9013,7 @@ import GroupBadge from "@/components/common/GroupBadge.vue";
 import GroupOptionItem from "@/components/common/GroupOptionItem.vue";
 import Toggle from "@/components/common/Toggle.vue";
 import ExtensionSettings from "@/components/admin/settings/ExtensionSettings.vue";
+import MemorySettingsPanel from "@/components/admin/settings/MemorySettingsPanel.vue";
 import { changedExtensions, extensionValues } from "@/composables/useAdminExtensions";
 import ProxySelector from "@/components/common/ProxySelector.vue";
 import ImageUpload from "@/components/common/ImageUpload.vue";
@@ -9085,6 +9094,9 @@ type SettingsTab =
 const activeTab = ref<SettingsTab>(new URLSearchParams(window.location.search).get("tab") === "extensions" ? "extensions" : "general");
 let savedExtensions = extensionValues();
 const extensionDraft = ref(extensionValues());
+let savedMemory: MemorySettings | undefined;
+const memoryDraft = ref<MemorySettings>();
+const memoryRevision = ref(0);
 const settingsTabs = [
   { key: "general" as SettingsTab, icon: "home" as const },
   { key: "agreement" as SettingsTab, icon: "document" as const },
@@ -11051,6 +11063,8 @@ async function loadSettings() {
     const settings = await adminAPI.settings.getSettings();
     savedExtensions = extensionValues(settings.extension_flags);
     extensionDraft.value = { ...savedExtensions };
+    savedMemory = settings.memory_settings;
+    memoryDraft.value = savedMemory && { ...savedMemory };
     settings.payment_load_balance_strategy =
       settings.payment_load_balance_strategy || "round-robin";
     // Only assign non-null values from backend (null means unconfigured, keep defaults)
@@ -11850,12 +11864,30 @@ async function saveSettings() {
     appendAuthSourceDefaultsToUpdateRequest(payload, authSourceDefaults);
     const extensionPatch = changedExtensions(savedExtensions, extensionDraft.value);
     if (Object.keys(extensionPatch).length) payload.extension_flags = extensionPatch;
+    const memory = memoryDraft.value;
+    if (memory && savedMemory && (Object.keys(memory) as (keyof MemorySettings)[]).some(key => memory[key] !== savedMemory?.[key])) {
+      const policy = { ...memory };
+      if (policy.budget_mode !== "custom") policy.budget_mib = savedMemory.budget_mib;
+      if (!policy.allow_overflow) policy.extra_mib = savedMemory.extra_mib;
+      if ([policy.budget_mib, policy.disk_mib, policy.extra_mib, policy.min_free_mib]
+        .some(n => !Number.isInteger(n) || n < 1 || n > 1048576)) {
+        activeTab.value = "extensions";
+        appStore.showError(t("admin.settings.extensions.pool.invalid"));
+        return;
+      }
+      payload.memory_settings = policy;
+    }
 
     const updated = await settingsStepUp.run(() =>
       adminAPI.settings.updateSettings(payload),
     );
     savedExtensions = { ...savedExtensions, ...extensionPatch, ...updated.extension_flags };
     extensionDraft.value = { ...savedExtensions };
+    if (updated.memory_settings || payload.memory_settings) {
+      savedMemory = updated.memory_settings ?? payload.memory_settings;
+      memoryDraft.value = savedMemory && { ...savedMemory };
+      memoryRevision.value++;
+    }
     for (const [key, value] of Object.entries(updated)) {
       if (key === "openai_fast_policy_settings") continue;
       if (value !== null && value !== undefined) {

@@ -785,6 +785,36 @@ export interface SystemSettings {
   allow_user_view_error_requests: boolean;
   allow_user_view_usage_diagnostics: boolean;
   extension_flags?: Partial<import('@/composables/useAdminExtensions').ExtensionFlags>;
+  memory_settings?: MemorySettings;
+}
+
+export interface MemorySettings {
+  budget_mode: "auto" | "custom" | "off";
+  budget_mib: number;
+  disk_mib: number;
+  preallocate: boolean;
+  allow_overflow: boolean;
+  extra_mib: number;
+  min_free_mib: number;
+}
+
+export interface MemoryStats {
+  startup_bytes: number;
+  limit_bytes: number;
+  used_bytes: number;
+  disk: {
+    locked_bytes: number;
+    used_bytes: number;
+    overflow_bytes: number;
+    peak_bytes: number;
+    fallbacks: number;
+    state: "on_demand" | "preparing" | "ready" | "draining" | "unavailable";
+  };
+}
+
+export async function getMemoryStats(signal: AbortSignal): Promise<MemoryStats> {
+  const { data } = await apiClient.get<MemoryStats>("/admin/settings/memory-stats", { signal });
+  return data;
 }
 
 export interface UpdateSettingsRequest {
@@ -1099,6 +1129,7 @@ export interface UpdateSettingsRequest {
   allow_user_view_error_requests?: boolean;
   allow_user_view_usage_diagnostics?: boolean;
   extension_flags?: Partial<import('@/composables/useAdminExtensions').ExtensionFlags>;
+  memory_settings?: MemorySettings;
 }
 
 /**
@@ -1647,6 +1678,7 @@ export async function resetWebSearchUsage(payload: {
 
 export const settingsAPI = {
   getSettings,
+  getMemoryStats,
   updateSettings,
   testSmtpConnection,
   sendTestEmail,

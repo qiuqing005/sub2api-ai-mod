@@ -391,9 +391,10 @@ type UpdateSettingsRequest struct {
 	AuthSourceGooglePlatformQuotas   map[string]*service.DefaultPlatformQuotaSetting `json:"auth_source_default_google_platform_quotas"`
 	AuthSourceDingTalkPlatformQuotas map[string]*service.DefaultPlatformQuotaSetting `json:"auth_source_default_dingtalk_platform_quotas"`
 
-	AllowUserViewErrorRequests    *bool            `json:"allow_user_view_error_requests"`
-	AllowUserViewUsageDiagnostics *bool            `json:"allow_user_view_usage_diagnostics"`
-	ExtensionFlags                map[string]*bool `json:"extension_flags"`
+	AllowUserViewErrorRequests    *bool                   `json:"allow_user_view_error_requests"`
+	AllowUserViewUsageDiagnostics *bool                   `json:"allow_user_view_usage_diagnostics"`
+	ExtensionFlags                map[string]*bool        `json:"extension_flags"`
+	MemorySettings                *service.MemorySettings `json:"memory_settings"`
 }
 
 // UpdateSettings 更新系统设置
@@ -1534,6 +1535,7 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 
 	settings := &service.SystemSettings{
 		ExtensionFlags: flags,
+		MemorySettings: req.MemorySettings,
 		// 系统全局 platform quota 默认值（整体替换语义）
 		DefaultPlatformQuotas:       req.DefaultPlatformQuotas,
 		AccountSchedulingThresholds: req.AccountSchedulingThresholds,
@@ -2484,6 +2486,7 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 		AllowUserViewErrorRequests:    updatedSettings.AllowUserViewErrorRequests,
 		AllowUserViewUsageDiagnostics: updatedSettings.AllowUserViewUsageDiagnostics,
 		ExtensionFlags:                updatedSettings.ExtensionFlags,
+		MemorySettings:                updatedSettings.MemorySettings,
 	}
 	if fastPolicy, err := h.settingService.GetOpenAIFastPolicySettings(c.Request.Context()); err != nil {
 		slog.Error("openai_fast_policy_settings_get_failed", "error", err)

@@ -3,6 +3,7 @@ package httputil
 import (
 	"context"
 	"errors"
+	"math"
 	"sync"
 )
 
@@ -23,6 +24,21 @@ func NewBodyMemoryBudget(limit int64) *BodyMemoryBudget {
 	return &BodyMemoryBudget{limit: limit}
 }
 
+// SetLimit changes admission for new requests. Existing scopes keep the limit
+// they started under, but all generations charge the same counter, even when
+// enforcement is off. Re-enabling cannot create a second, empty budget.
+func (b *BodyMemoryBudget) SetLimit(limit int64) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.limit = max(0, limit)
+}
+
+func (b *BodyMemoryBudget) Snapshot() (limit, used int64) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.limit, b.used
+}
+
 // For unframed uploads only, estimate when holding chunks plus a final copy
 // would exceed the shared budget. The actual reservation is still mandatory.
 func unknownBodyTarget(ctx context.Context, prefix int64) int64 {
@@ -31,7 +47,7 @@ func unknownBodyTarget(ctx context.Context, prefix int64) int64 {
 		return 0
 	}
 	r.budget.mu.Lock()
-	free := r.budget.limit - r.budget.used
+	free := r.limit - r.budget.used
 	r.budget.mu.Unlock()
 	if free <= prefix || free > 2*prefix+requestBodyReadMaxInitCap || free > 128<<20 {
 		return 0
@@ -42,21 +58,40 @@ func unknownBodyTarget(ctx context.Context, prefix int64) int64 {
 type bodyMemoryReservation struct {
 	mu     sync.Mutex
 	budget *BodyMemoryBudget
+	limit  int64
 	bytes  int64
 	closed bool
 }
 
 type bodyMemoryReservationKey struct{}
 
+// HasOtherBodyReservations is a point-in-time hint for optional buffering
+// strategies. Admission and release always use the normal reservation checks.
+func HasOtherBodyReservations(ctx context.Context) bool {
+	r, _ := ctx.Value(bodyMemoryReservationKey{}).(*bodyMemoryReservation)
+	if r == nil {
+		return false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.budget.mu.Lock()
+	defer r.budget.mu.Unlock()
+	return !r.closed && r.budget.used > r.bytes
+}
+
 // WithRequestBodyMemoryBudget retains final body reservations until the HTTP
 // handler returns, including while a buffered request waits for a user slot.
 // Read/decode/normalize helpers release temporary allocations when no longer
 // owned. No goroutines or wait queue are created on exhaustion.
 func WithRequestBodyMemoryBudget(ctx context.Context, budget *BodyMemoryBudget) (context.Context, func()) {
-	if budget == nil || budget.limit <= 0 || ctx.Value(bodyMemoryReservationKey{}) != nil {
+	if budget == nil || ctx.Value(bodyMemoryReservationKey{}) != nil {
 		return ctx, func() {}
 	}
-	r := &bodyMemoryReservation{budget: budget}
+	limit, _ := budget.Snapshot()
+	if limit <= 0 {
+		limit = math.MaxInt64
+	}
+	r := &bodyMemoryReservation{budget: budget, limit: limit}
 	return context.WithValue(ctx, bodyMemoryReservationKey{}, r), r.release
 }
 
@@ -73,7 +108,7 @@ func WithRequestBodyMemoryScope(ctx context.Context) (context.Context, func()) {
 	parent.mu.Lock()
 	closed := parent.closed
 	parent.mu.Unlock()
-	r := &bodyMemoryReservation{budget: parent.budget, closed: closed}
+	r := &bodyMemoryReservation{budget: parent.budget, limit: parent.limit, closed: closed}
 	return context.WithValue(ctx, bodyMemoryReservationKey{}, r), r.release
 }
 
@@ -165,7 +200,7 @@ func reserveBodyMemory(ctx context.Context, n int64) error {
 	}
 	r.budget.mu.Lock()
 	defer r.budget.mu.Unlock()
-	if n > r.budget.limit-r.budget.used {
+	if n > r.limit-r.budget.used {
 		return ErrRequestBodyMemoryBudget
 	}
 	r.budget.used += n

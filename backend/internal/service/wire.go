@@ -861,6 +861,9 @@ func ProvideSettingService(scopedKeys ScopedAdminKeyRepository, settingRepo Sett
 	if err := svc.loadExtensionFlags(context.Background()); err != nil {
 		logger.LegacyPrintf("service.setting", "Warning: load extension settings failed: %v", err)
 	}
+	if err := svc.loadMemorySettings(context.Background()); err != nil {
+		logger.LegacyPrintf("service.setting", "Warning: load memory settings failed: %v", err)
+	}
 	if err := svc.loadAdaptiveScheduling(context.Background()); err != nil {
 		logger.LegacyPrintf("service.setting", "Warning: load adaptive scheduling setting failed: %v", err)
 	}

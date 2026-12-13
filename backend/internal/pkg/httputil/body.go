@@ -69,6 +69,21 @@ func (p *PrereadBody) Bytes() []byte {
 	return p.body
 }
 
+// ForgetCommittedBody drops all ingress aliases, including compressed wire
+// bytes, while retaining upload timing for middleware. Only the handler may
+// call this after all relay and replay paths have become ineligible.
+func ForgetCommittedBody(req *http.Request) {
+	if req == nil {
+		return
+	}
+	if p, ok := req.Body.(*PrereadBody); ok && p != nil {
+		p.body, p.wire, p.wireEncoding = nil, nil, ""
+		if p.reader != nil {
+			p.reader.Reset(nil)
+		}
+	}
+}
+
 // Retain the original ReadCloser on failure; replacing it with a PrereadBody
 // would present an incomplete upload as a successfully read, empty request.
 type failedUploadBody struct {
@@ -232,9 +247,10 @@ func readRequestBodyWithBudget(req *http.Request, maxDecodedBytes int64) (reques
 // relay representation) must never alias the scratch pool.
 var uploadScratch = sync.Pool{New: func() any { return new([requestBodyReadMaxInitCap]byte) }}
 
-func copyUploadChunks(dst []byte, chunks [][]byte, recycle bool) int {
+func copyUploadChunks(dst []byte, chunks [][]byte, reuseUntil int) int {
 	n := 0
 	for _, part := range chunks {
+		recycle := n < reuseUntil
 		n += copy(dst[n:], part)
 		if recycle && cap(part) == requestBodyReadMaxInitCap {
 			block := (*[requestBodyReadMaxInitCap]byte)(part[:cap(part)])
@@ -259,6 +275,14 @@ func readRequestBodyChunksWithBudget(ctx context.Context, reader io.Reader, init
 	total := 0
 	promote := contentLength >= 4<<20 && contentLength <= 128<<20
 	unknown := contentLength <= 0
+	// Pooling the entire prefix keeps a third of every large upload live
+	// across GC cycles. Bound known-length reuse to two scratch blocks.
+	reuseUntil := 0
+	if unknown {
+		reuseUntil = math.MaxInt
+	} else if promote {
+		reuseUntil = 2 * requestBodyReadMaxInitCap
+	}
 	for {
 		chunkCapacity := capacity
 		if remaining := contentLength - int64(total); remaining >= 0 && remaining < int64(chunkCapacity) {
@@ -277,7 +301,7 @@ func readRequestBodyChunksWithBudget(ctx context.Context, reader io.Reader, init
 		// The target is a hint only; still probe for EOF and enforce reader limits.
 		if target > int64(total) && reserveRequestBodyMemory(ctx, target) == nil {
 			chunk = make([]byte, int(target))
-			n = copyUploadChunks(chunk, chunks, unknown)
+			n = copyUploadChunks(chunk, chunks, reuseUntil)
 			chunks = nil
 			total = 0
 			releaseRequestBodyMemory(ctx, reserved)
@@ -289,7 +313,7 @@ func readRequestBodyChunksWithBudget(ctx context.Context, reader io.Reader, init
 				return requestBodyBuffer{}, err
 			}
 			reserved += int64(chunkCapacity)
-			if unknown && chunkCapacity == requestBodyReadMaxInitCap && total > 0 {
+			if total < reuseUntil && chunkCapacity == requestBodyReadMaxInitCap && (promote || total > 0) {
 				chunk = uploadScratch.Get().(*[requestBodyReadMaxInitCap]byte)[:]
 			} else {
 				chunk = make([]byte, chunkCapacity)
@@ -328,7 +352,7 @@ func readRequestBodyChunksWithBudget(ctx context.Context, reader io.Reader, init
 			}
 			reserved += int64(total)
 			body := make([]byte, total)
-			copyUploadChunks(body, chunks, unknown)
+			copyUploadChunks(body, chunks, reuseUntil)
 			return requestBodyBuffer{data: body, charged: int64(total)}, nil
 		}
 		if capacity < requestBodyReadMaxInitCap {
@@ -409,6 +433,7 @@ func decompressRequestBodyWithBudget(ctx context.Context, encoding string, raw [
 		maxBytes = maxDecompressedBodySize
 	}
 	var reader io.Reader
+	var decodedLength int64 = -1
 	switch encoding {
 	case "zstd":
 		if err := reserveRequestBodyMemory(ctx, maxRequestZstdWindowSize); err != nil {
@@ -424,6 +449,13 @@ func decompressRequestBodyWithBudget(ctx context.Context, encoding string, raw [
 		}
 		defer dec.Close()
 		reader = dec
+		// The first frame's advertised size is only a hint. Concatenated
+		// frames still pass through the bounded reader and the EOF probe.
+		var header zstd.Header
+		if header.Decode(raw) == nil && header.HasFCS && header.FrameContentSize >= 4<<20 &&
+			header.FrameContentSize <= uint64(min(maxBytes, 128<<20)) {
+			decodedLength = int64(header.FrameContentSize)
+		}
 	case "gzip", "x-gzip":
 		gr, err := gzip.NewReader(bytes.NewReader(raw))
 		if err != nil {
@@ -443,7 +475,7 @@ func decompressRequestBodyWithBudget(ctx context.Context, encoding string, raw [
 	}
 	// Read one byte past the boundary and validate exact-limit frame trailers.
 	bounded := http.MaxBytesReader(nil, io.NopCloser(reader), maxBytes)
-	return readRequestBodyChunksWithBudget(ctx, bounded, requestBodyReadInitCap, -1)
+	return readRequestBodyChunksWithBudget(ctx, bounded, requestBodyReadInitCap, decodedLength)
 }
 
 // NormalizeLenientJSONRequestBody escapes raw control bytes that broken

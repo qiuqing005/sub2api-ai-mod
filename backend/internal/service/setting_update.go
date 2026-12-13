@@ -44,7 +44,7 @@ func (s *SettingService) UpdateSettingsOmitting(ctx context.Context, settings *S
 	}
 	omitted.dropFrom(updates)
 
-	if err := s.settingRepo.SetMultiple(ctx, updates); err != nil {
+	if err := s.persistSystemSettings(ctx, updates); err != nil {
 		return err
 	}
 	publishExtensionUpdates(updates)
@@ -75,7 +75,7 @@ func (s *SettingService) UpdateSettingsWithAuthSourceDefaultsOmitting(ctx contex
 	}
 	omitted.dropFrom(updates)
 
-	if err := s.settingRepo.SetMultiple(ctx, updates); err != nil {
+	if err := s.persistSystemSettings(ctx, updates); err != nil {
 		return err
 	}
 	publishExtensionUpdates(updates)
@@ -515,6 +515,9 @@ func (s *SettingService) buildSystemSettingsUpdates(ctx context.Context, setting
 	}
 	updates[SettingKeyAdaptiveAccountSchedulingEnabled] = strconv.FormatBool(settings.AdaptiveAccountSchedulingEnabled)
 	if err := settings.ExtensionFlags.writeUpdates(updates); err != nil {
+		return nil, err
+	}
+	if err := settings.MemorySettings.writeUpdates(updates); err != nil {
 		return nil, err
 	}
 	updates[openAIAdvancedSchedulerSettingKey] = strconv.FormatBool(settings.OpenAIAdvancedSchedulerEnabled)

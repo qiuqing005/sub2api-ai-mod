@@ -10,11 +10,76 @@ import (
 	"net/http/httptest"
 	"testing"
 	"testing/iotest"
+	"time"
 
+	"github.com/klauspost/compress/zstd"
 	"github.com/stretchr/testify/require"
 )
 
 type bodyReaderOnly struct{ io.Reader }
+
+func TestLargeBodyNoEarlyPromotion(t *testing.T) {
+	const mb = 1 << 20
+	budget := NewBodyMemoryBudget(128 * mb)
+	ctx, release := WithRequestBodyMemoryBudget(context.Background(), budget)
+	defer release()
+	read := 0
+	reader := requestBodyBudgetReaderFunc(func(p []byte) (int, error) {
+		// No speculative full-size allocation, including on a stalled upload.
+		require.LessOrEqual(t, requestBodyBudgetUsed(budget), int64(read+mb))
+		if read == 10*mb {
+			return 0, io.ErrUnexpectedEOF
+		}
+		read += len(p)
+		return len(p), nil
+	})
+	_, err := readRequestBodyChunksWithBudget(ctx, reader, mb, 64*mb)
+	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+	require.Zero(t, requestBodyBudgetUsed(budget))
+}
+
+func TestLargeBodyZstdConcatenationAndCommittedRelease(t *testing.T) {
+	const size = 6 << 20
+	enc, err := zstd.NewWriter(nil, zstd.WithEncoderConcurrency(1))
+	require.NoError(t, err)
+	defer enc.Close()
+	data := bytes.Repeat([]byte("x"), size)
+	frame := enc.EncodeAll(data, nil)
+	frames := append(bytes.Clone(frame), enc.EncodeAll([]byte("end"), nil)...)
+	budget := NewBodyMemoryBudget(32 << 20)
+	ctx, release := WithRequestBodyMemoryBudget(context.Background(), budget)
+	defer release()
+	_, err = decompressRequestBodyWithBudget(ctx, "zstd", frames, size)
+	var sizeErr *http.MaxBytesError
+	require.ErrorAs(t, err, &sizeErr)
+	require.Zero(t, requestBodyBudgetUsed(budget))
+	_, err = decompressRequestBodyWithBudget(ctx, "zstd", frames[:len(frames)-1], size+3)
+	require.Error(t, err)
+	require.Zero(t, requestBodyBudgetUsed(budget))
+	req := newRequestWithBody(t, frames, "zstd").WithContext(ctx)
+	got, err := ReadRequestBodyWithPrealloc(req)
+	require.NoError(t, err)
+	require.Len(t, got, size+3)
+	require.True(t, bytes.Equal(got[:size], data))
+	require.Equal(t, "end", string(got[size:]))
+	p := req.Body.(*PrereadBody)
+	p.readElapsed = 417 * time.Millisecond
+	wire, encoding, ok := p.Wire()
+	require.True(t, ok && bytes.Equal(wire, frames))
+	require.Equal(t, "zstd", encoding)
+	ForgetCommittedBody(req)
+	ForgetCommittedBody(req)
+	require.Nil(t, p.Bytes())
+	_, _, ok = p.Wire()
+	require.False(t, ok)
+	require.Equal(t, int64(417), *RequestBodyReadMillis(req))
+	n, err := io.Copy(io.Discard, p)
+	require.NoError(t, err)
+	require.Zero(t, n)
+	require.True(t, bytes.Equal(got[:size], data))
+	release()
+	require.Zero(t, requestBodyBudgetUsed(budget))
+}
 
 func TestReadRequestBodyChunksPreservesContent(t *testing.T) {
 	for _, size := range []int{0, 1, 512, 513, 1 << 20, (2 << 20) + 17} {

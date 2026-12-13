@@ -36,6 +36,10 @@ func decodeOpenAIRequestMap(body []byte, dst *map[string]any) error {
 // Only Forward's synchronous HTTP attempt borrows values from its immutable
 // input. Model names, metadata, and small strings that may escape stay owned.
 func decodeOpenAIHTTPHistory(body []byte) (map[string]any, error) {
+	return decodeOpenAIHTTPHistoryForSegments(body, false)
+}
+
+func decodeOpenAIHTTPHistoryForSegments(body []byte, tools bool) (map[string]any, error) {
 	history := jsonv2.UnmarshalFromFunc(func(dec *jsontext.Decoder, dst *any) error {
 		if dec.PeekKind() != '"' {
 			return errors.ErrUnsupported
@@ -53,6 +57,14 @@ func decodeOpenAIHTTPHistory(body []byte) (map[string]any, error) {
 				if len(data) >= 4096 && bytes.IndexByte(data, '\\') < 0 && utf8.Valid(data) {
 					*dst = openAIWSPayloadStringView(data)
 					return nil
+				}
+				// Keep a single owned decode for the normal compatibility passes.
+				// The original quoted bytes remain untouched for wire replay.
+				if tools && len(data) >= 4096 && strings.HasSuffix(string(dec.StackPointer()), "/output") {
+					if text, err := jsontext.AppendUnquote(nil, field[pos:]); err == nil {
+						*dst = openAIWSPayloadStringView(text)
+						return nil
+					}
 				}
 			}
 		}

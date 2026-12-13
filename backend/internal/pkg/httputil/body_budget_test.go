@@ -17,6 +17,34 @@ import (
 	"github.com/klauspost/compress/zstd"
 )
 
+func TestRequestBodyMemoryPeerHint(t *testing.T) {
+	for _, limit := range []int64{0, 4096} {
+		budget := NewBodyMemoryBudget(limit)
+		ctx, release := WithRequestBodyMemoryBudget(context.Background(), budget)
+		peer, releasePeer := WithRequestBodyMemoryBudget(context.Background(), budget)
+		if err := ReserveRequestBodyMemory(ctx, 1024); err != nil {
+			t.Fatal(err)
+		}
+		if HasOtherBodyReservations(context.Background()) || HasOtherBodyReservations(ctx) {
+			t.Fatal("an isolated reservation must retain the ordinary path")
+		}
+		if err := ReserveRequestBodyMemory(peer, 1024); err != nil {
+			t.Fatal(err)
+		}
+		if !HasOtherBodyReservations(ctx) || !HasOtherBodyReservations(peer) {
+			t.Fatal("both requests should observe the shared budget")
+		}
+		releasePeer()
+		if HasOtherBodyReservations(ctx) || HasOtherBodyReservations(peer) {
+			t.Fatal("released reservations must not contribute to the hint")
+		}
+		release()
+		if _, used := budget.Snapshot(); used != 0 {
+			t.Fatalf("retained %d bytes", used)
+		}
+	}
+}
+
 func TestRequestBodyMemoryBudgetSharedUntilRelease(t *testing.T) {
 	budget := NewBodyMemoryBudget(1024)
 	ctx, release := WithRequestBodyMemoryBudget(context.Background(), budget)
@@ -333,7 +361,16 @@ func (read requestBodyBudgetReaderFunc) Read(p []byte) (int, error) { return rea
 func TestRequestBodyMemoryBudgetRefundsFailedOwnedBuffers(t *testing.T) {
 	for _, name := range []string{"unknown_length_overload", "concat_overload", "normalization_overload", "normalization_size", "invalid_gzip", "invalid_zstd", "read_error", "cancellation"} {
 		t.Run(name, func(t *testing.T) {
-			budget := NewBodyMemoryBudget(16 << 20)
+			limit := int64(16 << 20)
+			switch name {
+			case "unknown_length_overload":
+				limit = 4096
+			case "concat_overload":
+				limit = 20000
+			case "normalization_overload":
+				limit = 600
+			}
+			budget := NewBodyMemoryBudget(limit)
 			parent, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			ctx, release := WithRequestBodyMemoryBudget(parent, budget)
@@ -348,15 +385,12 @@ func TestRequestBodyMemoryBudgetRefundsFailedOwnedBuffers(t *testing.T) {
 			var wantErr error
 			switch name {
 			case "unknown_length_overload":
-				budget.limit = 4096
 				payload = bytes.Repeat([]byte{'x'}, 8192)
 				wantErr = ErrRequestBodyMemoryBudget
 			case "concat_overload":
-				budget.limit = 20000
 				payload = bytes.Repeat([]byte{'x'}, 8192)
 				wantErr = ErrRequestBodyMemoryBudget
 			case "normalization_overload":
-				budget.limit = 600
 				payload = []byte(`{"input":"` + strings.Repeat("\x00", 100) + `"}`)
 				wantErr = ErrRequestBodyMemoryBudget
 			case "normalization_size":

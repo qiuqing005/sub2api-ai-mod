@@ -3,7 +3,6 @@ package usageexport
 import (
 	"archive/zip"
 	"bufio"
-	"bytes"
 	"compress/gzip"
 	"encoding/csv"
 	"errors"
@@ -111,18 +110,26 @@ type Writer interface {
 	WriteRow(cells []Cell) error
 	Close() (*Output, error)
 	CurrentSize() int64
+	Discard()
 }
 
 // NewWriter constructs a streaming Writer for "csv" or "xlsx" bounded by maxBytes.
 func NewWriter(format string, maxBytes int64) (Writer, error) {
+	return NewWriterWithSpill(format, maxBytes, false)
+}
+
+// NewWriterWithSpill permits temporary encrypted storage for large archives.
+// Defer Discard after creation to cover cancellation and errors before Close.
+func NewWriterWithSpill(format string, maxBytes int64, spill bool) (Writer, error) {
 	if maxBytes <= 0 {
 		maxBytes = 64 << 20
 	}
+	buf := &archiveBuffer{limit: maxBytes, spill: spill}
 	switch strings.ToLower(strings.TrimSpace(format)) {
 	case "csv":
-		return newCSVWriter(maxBytes)
+		return newCSVWriter(buf)
 	case "xlsx":
-		return newXLSXWriter(maxBytes)
+		return newXLSXWriter(buf)
 	default:
 		return nil, fmt.Errorf("unsupported export format %q", format)
 	}
@@ -142,17 +149,17 @@ func (c *countingWriter) Write(p []byte) (int, error) {
 }
 
 type csvExportWriter struct {
-	buf      bytes.Buffer
-	gz       *gzip.Writer
-	counter  *countingWriter
-	csvw     *csv.Writer
-	maxBytes int64
-	closed   bool
+	*archiveBuffer
+	gz      *gzip.Writer
+	counter *countingWriter
+	csvw    *csv.Writer
+	row     []string
+	closed  bool
 }
 
-func newCSVWriter(maxBytes int64) (*csvExportWriter, error) {
-	w := &csvExportWriter{maxBytes: maxBytes}
-	gz, err := gzip.NewWriterLevel(&w.buf, gzip.BestSpeed)
+func newCSVWriter(buf *archiveBuffer) (*csvExportWriter, error) {
+	w := &csvExportWriter{archiveBuffer: buf}
+	gz, err := gzip.NewWriterLevel(buf, gzip.BestSpeed)
 	if err != nil {
 		return nil, err
 	}
@@ -171,14 +178,14 @@ func (w *csvExportWriter) WriteHeader(headers []string) error {
 	for i, h := range headers {
 		row[i] = SanitizeSpreadsheetCell(h)
 	}
-	if err := w.csvw.Write(row); err != nil {
-		return err
-	}
-	return w.checkLimit()
+	return w.csvw.Write(row)
 }
 
 func (w *csvExportWriter) WriteRow(cells []Cell) error {
-	row := make([]string, len(cells))
+	if cap(w.row) < len(cells) {
+		w.row = make([]string, len(cells))
+	}
+	row := w.row[:len(cells)]
 	for i, c := range cells {
 		if c.IsNumber {
 			if c.CSVText != "" {
@@ -190,21 +197,9 @@ func (w *csvExportWriter) WriteRow(cells []Cell) error {
 			row[i] = SanitizeSpreadsheetCell(c.Text)
 		}
 	}
-	if err := w.csvw.Write(row); err != nil {
-		return err
-	}
-	return w.checkLimit()
-}
-
-func (w *csvExportWriter) checkLimit() error {
-	if int64(w.buf.Len()) > w.maxBytes {
-		return ErrOutputLimitExceeded
-	}
-	return nil
-}
-
-func (w *csvExportWriter) CurrentSize() int64 {
-	return int64(w.buf.Len())
+	err := w.csvw.Write(row)
+	clear(row)
+	return err
 }
 
 func (w *csvExportWriter) Close() (*Output, error) {
@@ -212,6 +207,7 @@ func (w *csvExportWriter) Close() (*Output, error) {
 		return nil, errors.New("csv writer already closed")
 	}
 	w.closed = true
+	defer w.Discard()
 	w.csvw.Flush()
 	if err := w.csvw.Error(); err != nil {
 		return nil, err
@@ -219,11 +215,12 @@ func (w *csvExportWriter) Close() (*Output, error) {
 	if err := w.gz.Close(); err != nil {
 		return nil, err
 	}
-	if int64(w.buf.Len()) > w.maxBytes {
-		return nil, ErrOutputLimitExceeded
+	data, err := w.bytes()
+	if err != nil {
+		return nil, err
 	}
 	return &Output{
-		Data:       w.buf.Bytes(),
+		Data:       data,
 		Compressed: true,
 		RawSize:    w.counter.count,
 	}, nil
@@ -290,18 +287,17 @@ const (
 )
 
 type xlsxExportWriter struct {
-	buf      bytes.Buffer
+	*archiveBuffer
 	zw       *zip.Writer
 	sheetBW  *bufio.Writer
 	rowIndex int
-	maxBytes int64
 	closed   bool
 	colCache []string
 }
 
-func newXLSXWriter(maxBytes int64) (*xlsxExportWriter, error) {
-	w := &xlsxExportWriter{maxBytes: maxBytes}
-	w.zw = zip.NewWriter(&w.buf)
+func newXLSXWriter(buf *archiveBuffer) (*xlsxExportWriter, error) {
+	w := &xlsxExportWriter{archiveBuffer: buf}
+	w.zw = zip.NewWriter(buf)
 	staticParts := []struct {
 		name string
 		body string
@@ -449,9 +445,6 @@ func (w *xlsxExportWriter) WriteRow(cells []Cell) error {
 	if _, err := bw.WriteString(`</row>`); err != nil {
 		return err
 	}
-	if int64(w.buf.Len()) > w.maxBytes {
-		return ErrOutputLimitExceeded
-	}
 	return nil
 }
 
@@ -492,15 +485,12 @@ func writeXMLSanitizedText(w *bufio.Writer, s string) error {
 	return nil
 }
 
-func (w *xlsxExportWriter) CurrentSize() int64 {
-	return int64(w.buf.Len())
-}
-
 func (w *xlsxExportWriter) Close() (*Output, error) {
 	if w.closed {
 		return nil, errors.New("xlsx writer already closed")
 	}
 	w.closed = true
+	defer w.Discard()
 	if _, err := w.sheetBW.WriteString(xlsxSheetSuffix); err != nil {
 		return nil, err
 	}
@@ -510,10 +500,10 @@ func (w *xlsxExportWriter) Close() (*Output, error) {
 	if err := w.zw.Close(); err != nil {
 		return nil, err
 	}
-	if int64(w.buf.Len()) > w.maxBytes {
-		return nil, ErrOutputLimitExceeded
+	data, err := w.bytes()
+	if err != nil {
+		return nil, err
 	}
-	data := w.buf.Bytes()
 	return &Output{
 		Data:       data,
 		Compressed: false,

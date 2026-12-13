@@ -52,7 +52,9 @@ func TestExtensionFlagsPersistenceAndFallback(t *testing.T) {
 	flags, err := svc.GetExtensionFlags(ctx)
 	require.NoError(t, err)
 	for _, key := range extensionKeys {
-		require.True(t, flags[key], key)
+		optIn := key == extStreamBodyZstd || key == extStreamBodyDisk || key == extExportDisk ||
+			key == extSegmentedJSON || key == extSegmentedZstd || key == extToolMemory
+		require.Equal(t, !optIn, flags[key], key)
 	}
 	on, err := browser.Enabled(ctx)
 	require.NoError(t, err)

@@ -21,6 +21,13 @@ import (
 
 // Forward forwards request to OpenAI API
 func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, account *Account, body []byte) (*OpenAIForwardResult, error) {
+	return s.ForwardWithStreamCommit(ctx, c, account, body, nil)
+}
+
+// ForwardWithStreamCommit runs onCommit synchronously after the first visible
+// HTTP Responses flush, when neither a reset nor an account switch can replay.
+func (s *OpenAIGatewayService) ForwardWithStreamCommit(ctx context.Context, c *gin.Context, account *Account, body []byte, onCommit func()) (*OpenAIForwardResult, error) {
+	ingress := body
 	BeginOpsGatewayLatencyObservation(c)
 	beginUpstreamResponseModelObservation(c)
 	ClearActualOpenAIUpstreamEndpoint(c)
@@ -277,6 +284,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		return s.forwardResponsesViaRawChatCompletions(ctx, c, account, body, startTime)
 	}
 	SetActualOpenAIUpstreamEndpoint(c, openAIResponsesUpstreamEndpoint)
+	var toolMemory bool
 	if account.IsOpenAI() && (account.IsOpenAIApiKey() || account.TargetsChatGPTCodexUpstream()) {
 		normalizedReasoningBody, reasoningChanged, reasoningErr := normalizeOpenAIResponsesReasoningContentReplayWithInput(body, requestView.Input)
 		if reasoningErr != nil {
@@ -289,7 +297,13 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			reqModel, reqStream, promptCacheKey = requestView.Model, requestView.Stream, requestView.PromptCacheKey
 			originalModel = reqModel
 		}
-		sanitizedBody, changed, sanitizeErr := sanitizeOpenAIResponsesInputItemIDsWithInput(body, requestView.Input)
+		// Isolated 8 MiB tool results showed higher peak RSS on Linux.
+		toolMemory = len(body) >= segmentMinBytes && account.Type == AccountTypeOAuth && extensionEnabled(extToolMemory) &&
+			bodyValidated && requestView.streamIsTrue && !compactPath && !responsesLite &&
+			wsDecision.Transport != OpenAIUpstreamTransportResponsesWebsocketV2 && requestView.matches(ingress) &&
+			(requestView.toolEnvelope || bytes.Contains(body, []byte(`"function_call_output"`))) &&
+			(len(body) > segmentToolSharedOnlyBytes || httputil.HasOtherBodyReservations(ctx))
+		sanitizedBody, changed, sanitizeErr := sanitizeOpenAIResponsesInputIDs(body, requestView.Input, toolMemory)
 		if sanitizeErr != nil {
 			return nil, fmt.Errorf("sanitize OpenAI Responses input item IDs: %w", sanitizeErr)
 		}
@@ -376,6 +390,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 	clientPromptCacheKey := promptCacheKey
 	var reqBody map[string]any
 	var mirrorOAuthPatches bool
+	var segmentCandidate bool
 	largeOAuthHTTP := account.UsesOpenAICodexProtocol() && len(body) >= largeOpenAIRequestBytes && wsDecision.Transport != OpenAIUpstreamTransportResponsesWebsocketV2
 	decodeView := func() (map[string]any, error) {
 		if largeOAuthHTTP {
@@ -629,6 +644,46 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 	}
 
 	if account.UsesOpenAICodexProtocol() {
+		// Normal OAuth streams require store=false. Include the missing field
+		// in the pending model/instructions edit instead of copying the entire
+		// history again after decoding. Leave explicit values to the transform.
+		if largeOAuthHTTP && !isCompactRequest && !compatMessagesBridge && !requestView.complexEnvelope && !requestView.toolEnvelope &&
+			requestView.streamIsTrue && !requestView.HasStore && requestView.HasPatches() {
+			markPatchSet("store", false)
+		}
+		// Keep normal history decoding and all compatibility transforms. Only
+		// defer envelope edits that cannot affect model selection or headers.
+		allowTools := largeOAuthHTTP && toolMemory && requestView.matches(ingress)
+		if largeOAuthHTTP && (!requestView.toolEnvelope || allowTools) && !isCompactRequest && !compatMessagesBridge && !responsesLite &&
+			!deviceWireProfile && !imageIntent && reqBody == nil &&
+			segmentedResponsesEnabled(account, len(body)) && requestView.segmentEditsAllowed() &&
+			(requestView.HasPatches() || !requestView.StoreIsFalse) &&
+			!s.pluginManager.ShouldRouteOpenAIOAuth(account) && !c.GetBool(openAINativeCompactionV2Key) &&
+			openAIResponsesRequestPathSuffix(c) == "" && openAIImagesWireTarget(ctx) == "" &&
+			canReuseOpenAIJSONWire(body) {
+			decoded, decodeErr := decodeOpenAIHTTPHistoryForSegments(requestView.body, allowTools)
+			if decodeErr != nil {
+				return nil, decodeErr
+			}
+			segmentCandidate = plainResponsesText(decoded) || (allowTools && plainResponsesTools(decoded))
+			if segmentCandidate || allowTools {
+				// The wire validator ruled out duplicate keys and invalid UTF-8.
+				// Mirror only the three scalar edits admitted by segmentEditsAllowed.
+				// A shape miss still uses the normal patch writer, but does not
+				// need to unescape and decode the same history a second time.
+				mirrorOAuthPatches = true
+				reqBody = decoded
+				for _, p := range requestView.patches {
+					reqBody[p.path] = p.value
+				}
+				if !segmentCandidate && requestView.HasPatches() {
+					if err := flushPatches(); err != nil {
+						return nil, err
+					}
+					reqBody = decoded
+				}
+			}
+		}
 		decoded, decodeErr := ensureReqBody()
 		if decodeErr != nil {
 			return nil, decodeErr
@@ -670,10 +725,10 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			clientPromptCacheKey = currentClientPromptCacheKey
 		}
 		identityChanged := stageCodexOAuthIdentity(c, account, decoded, isCompactRequest)
-		if identityChanged || bodyModified || (codexResult.Modified && !codexResult.onlyHTTPFlags) {
+		if identityChanged || (bodyModified && !segmentCandidate) || (codexResult.Modified && !codexResult.onlyHTTPFlags) {
 			markDecodedModified()
 		} else if largeOAuthHTTP {
-			if !canReuseOpenAIJSONWire(body) {
+			if !segmentCandidate && !canReuseOpenAIJSONWire(body) {
 				// Preserve legacy duplicate-key and invalid UTF-8 normalization.
 				markDecodedModified()
 			} else {
@@ -844,6 +899,22 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		}
 	}
 
+	var segments *segmentedOpenAIBody
+	if segmentCandidate && bodyModified && requestView.segmentEditsAllowed() {
+		if segments = requestView.segmentBody(); segments != nil {
+			// Keep the original admission limit and reserve the full fallback
+			// before sending. An HTTP policy retry must still be able to edit it.
+			patchCtx, release := httputil.WithRequestBodyMemoryScope(ctx)
+			if err := httputil.ReserveRequestBodyMemory(patchCtx, int64(max(len(body), int(segments.size())))); err != nil {
+				release()
+				return nil, err
+			}
+			releasePatchedBodyMemory()
+			releasePatchedBodyMemory = release
+			bodyModified = false
+			reqBody = nil
+		}
+	}
 	if bodyModified {
 		if err := flushPatches(); err != nil {
 			return nil, err
@@ -861,34 +932,27 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			requestView = newOpenAIRequestView(body)
 		}
 	}
-	if !isCompactRequest {
-		// Any replayed web_search_call needs a web_search declaration upstream.
-		if repaired, changed, err := normalizeOpenAIOAuthWebSearchHistory(body, account, responsesLite); err != nil {
+	for {
+		final, changed, err := finalizeOpenAIResponsesHistory(ctx, account, upstreamModel, body, isCompactRequest, responsesLite, bodyValidated)
+		if err != nil {
+			if IsReasoningEffortPolicyDenied(err) {
+				writeOpenAIReasoningEffortPolicyDeniedResponse(c, err)
+			}
 			return nil, err
-		} else if changed {
-			body = repaired
+		}
+		if !changed {
+			break
+		}
+		if segments != nil {
+			// A late policy edit invalidates the borrowed offsets. Re-run once
+			// with the complete patched envelope, never send the stale segments.
+			body, segments = segments.bytes(), nil
 			requestView = newOpenAIRequestView(body)
-			reqBody = nil
+			continue
 		}
-	}
-	if cappedBody, changed, policyErr := enforceOpenAIGPT63PersistentCeilingFromContext(ctx, account, upstreamModel, body); policyErr != nil {
-		if IsReasoningEffortPolicyDenied(policyErr) {
-			writeOpenAIReasoningEffortPolicyDeniedResponse(c, policyErr)
-		}
-		return nil, policyErr
-	} else if changed {
-		body = cappedBody
+		body, reqBody = final, nil
 		requestView = newOpenAIRequestView(body)
-		reqBody = nil
-	}
-	// Run after orphan-output filtering and all request-map rebuilds so a
-	// compaction trigger cannot remain ahead of surviving history items.
-	if normalizedBody, changed, normalizeErr := normalizeCompactionTriggerInputOrderValidated(body, bodyValidated); normalizeErr != nil {
-		return nil, fmt.Errorf("normalize compaction trigger order: %w", normalizeErr)
-	} else if changed {
-		body = normalizedBody
-		requestView = newOpenAIRequestView(body)
-		reqBody = nil
+		break
 	}
 	// 剥离本会话已被上游判定失效的加密项（invalid_encrypted_content lineage），
 	// 阻断同一失效密文随客户端历史在每一轮重复触发"被拒→剥离→重试/重连"。
@@ -897,7 +961,9 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 	lineageGroupID := getOpenAIGroupIDFromContext(c)
 	lineageEntryBody := body
 	lineageSessionHash := ""
-	if stateStore := s.getOpenAIWSStateStore(); stateStore != nil && stateStore.HasAnySessionInvalidEncryptedContent() {
+	// Both segment allowlists exclude encrypted history. Never derive a
+	// lineage key from the unpatched model or instructions of a segmented body.
+	if stateStore := s.getOpenAIWSStateStore(); segments == nil && stateStore != nil && stateStore.HasAnySessionInvalidEncryptedContent() {
 		lineageSessionHash = s.GenerateSessionHash(c, body)
 		if invalidDigests := stateStore.GetSessionInvalidEncryptedContentDigests(lineageGroupID, lineageSessionHash); len(invalidDigests) > 0 {
 			strippedBody, strippedCount := s.stripSessionInvalidEncryptedContentLogged(
@@ -1205,6 +1271,13 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 	// retry stays on the same account and is invisible to failover accounting.
 	connectionResetRetryUsed := false
 	rejectedFieldRetryState := openAIResponsesRejectedFieldRetryStateForRequest(c, body)
+	materializeSegments := func() {
+		body = segments.bytes()
+		segments = nil
+		lineageEntryBody = body
+		requestView = newOpenAIRequestView(body)
+		rejectedFieldRetryState = openAIResponsesRejectedFieldRetryStateForRequest(c, body)
+	}
 	for {
 		ResetOpsUpstreamAttemptObservation(c)
 		// Build upstream request
@@ -1216,7 +1289,11 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			)
 		}
 		syncOpenAIResponsesInstructionsEchoRaw(c, requestView.HasInstructions, requestView.InstructionsRaw)
-		upstreamReq, err := s.buildUpstreamRequest(upstreamCtx, c, account, body, token, reqStream, promptCacheKey, isCodexCLI)
+		upstreamReq, err := s.buildUpstreamRequestWithSegments(upstreamCtx, c, account, body, token, reqStream, promptCacheKey, isCodexCLI, segments)
+		if segments != nil && errors.Is(err, errSegmentWireChanged) {
+			materializeSegments()
+			upstreamReq, err = s.buildUpstreamRequest(upstreamCtx, c, account, body, token, reqStream, promptCacheKey, isCodexCLI)
+		}
 		if headerGuard == nil {
 			releaseUpstreamCtx()
 		}
@@ -1286,6 +1363,9 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 
 		// Handle error response
 		if resp.StatusCode >= 400 {
+			if segments != nil {
+				materializeSegments()
+			}
 			respBody := s.readUpstreamErrorBody(resp)
 			_ = resp.Body.Close()
 			resp.Body = io.NopCloser(bytes.NewReader(respBody))
@@ -1443,14 +1523,29 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		var delivery *failedDeliveryReceipt
 		var deliveryErr error
 		if reqStream {
-			streamResult, err := s.handleStreamingResponseWithReasoning(ctx, resp, c, account, startTime, originalModel, upstreamModel, reasoningEffortValue)
+			var commit func()
+			if account.Platform == PlatformOpenAI && !isExplicitOpenAICompactContext(c) && (len(body) >= largeOpenAIRequestBytes || onCommit != nil) {
+				commit = func() {
+					// Response.Request and transport clones share this reader. Do
+					// not mutate the http.Request while net/http might still use it.
+					body, lineageEntryBody, rejectedFieldRetryState, segments = nil, nil, nil, nil
+					requestView = openAIRequestView{}
+					if commitOpenAIUploads(upstreamReq, resp.Request) {
+						releasePatchedBodyMemory()
+					}
+					if onCommit != nil {
+						onCommit()
+					}
+				}
+			}
+			streamResult, err := s.handleStreamingResponseWithReasoning(ctx, resp, c, account, startTime, originalModel, upstreamModel, reasoningEffortValue, commit)
 			if err != nil {
 				// #8933: the upstream stream was reset after the connection was
 				// established but before any byte reached the client. Replay once on
 				// the same account; the reset is a transport incident, not an account
 				// failure, so no failover/health bookkeeping is involved.
 				var resetFailoverErr *UpstreamFailoverError
-				if !connectionResetRetryUsed && errors.As(err, &resetFailoverErr) && openAIUpstreamResetRetryAllowed(
+				if body != nil && !connectionResetRetryUsed && errors.As(err, &resetFailoverErr) && openAIUpstreamResetRetryAllowed(
 					c, upstreamReq, ctx, attemptOutputSizeBefore, resetFailoverErr.ConnectionResetBeforeOutput,
 				) {
 					connectionResetRetryUsed = true
@@ -1460,7 +1555,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 					logger.LegacyPrintf("service.openai_gateway", "[OpenAI] Retrying once on the same account after upstream stream connection reset before any client output (account: %s): %v", account.Name, err)
 					continue
 				}
-				if signal, ok := asOpenAICompactFallbackSignal(err); ok {
+				if signal, ok := asOpenAICompactFallbackSignal(err); ok && body != nil {
 					if retryBody, fallbackModel, retry := s.prepareOpenAICompactFallbackRetry(
 						c, account, requestedModel, body, http.StatusBadRequest, signal.message, signal.payload, compactModelFallbackRetried,
 					); retry {
@@ -1595,6 +1690,36 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 	}
 }
 
+// Keep the original order: repair hosted tools, enforce the resolved model's
+// ceiling, then order compaction after all orphan-output filtering and edits.
+func finalizeOpenAIResponsesHistory(ctx context.Context, account *Account, model string, body []byte, compact, lite, validated bool) ([]byte, bool, error) {
+	changed := false
+	if !compact {
+		repaired, edited, err := normalizeOpenAIOAuthWebSearchHistory(body, account, lite)
+		if err != nil {
+			return nil, false, err
+		}
+		if edited {
+			body, changed = repaired, true
+		}
+	}
+	capped, edited, err := enforceOpenAIGPT63PersistentCeilingFromContext(ctx, account, model, body)
+	if err != nil {
+		return nil, false, err
+	}
+	if edited {
+		body, changed = capped, true
+	}
+	ordered, edited, err := normalizeCompactionTriggerInputOrderValidated(body, validated)
+	if err != nil {
+		return nil, false, fmt.Errorf("normalize compaction trigger order: %w", err)
+	}
+	if edited {
+		return ordered, true, nil
+	}
+	return body, changed, nil
+}
+
 func shouldForwardOpenAIResponsesViaRawChatCompletions(account *Account) bool {
 	if account == nil || account.Type != AccountTypeAPIKey {
 		return false
@@ -1633,6 +1758,10 @@ func shouldForwardOpenAIResponsesViaRawChatCompletions(account *Account) bool {
 }
 
 func (s *OpenAIGatewayService) buildUpstreamRequest(ctx context.Context, c *gin.Context, account *Account, body []byte, token string, isStream bool, promptCacheKey string, isCodexCLI bool) (*http.Request, error) {
+	return s.buildUpstreamRequestWithSegments(ctx, c, account, body, token, isStream, promptCacheKey, isCodexCLI, nil)
+}
+
+func (s *OpenAIGatewayService) buildUpstreamRequestWithSegments(ctx context.Context, c *gin.Context, account *Account, body []byte, token string, isStream bool, promptCacheKey string, isCodexCLI bool, segments *segmentedOpenAIBody) (*http.Request, error) {
 	// Determine target URL based on account type
 	var targetURL string
 	switch account.Type {
@@ -1735,6 +1864,9 @@ func (s *OpenAIGatewayService) buildUpstreamRequest(ctx context.Context, c *gin.
 	req, err := http.NewRequestWithContext(ctx, "POST", targetURL, bytes.NewReader(wireBody))
 	if err != nil {
 		return nil, err
+	}
+	if isStream {
+		bindLargeOpenAIUpload(req, wireBody)
 	}
 	if contentEncoding != "" {
 		req.Header.Set("Content-Encoding", contentEncoding)
@@ -1856,13 +1988,25 @@ func (s *OpenAIGatewayService) buildUpstreamRequest(ctx context.Context, c *gin.
 	// x-codex-beta-features：按真实 Codex 的会话级行为补注（在账号级覆写之后，
 	// 保证不被覆盖丢失）。
 	applyOpenAICodexBetaFeatures(c, account, req.Header)
-	setOpenAICodexRoutingHintFromBody(req.Header, account, body)
+	if segments != nil {
+		setOpenAICodexRoutingHint(req.Header, account, segments.model, "")
+	} else {
+		setOpenAICodexRoutingHintFromBody(req.Header, account, body)
+	}
 	applyCodexDeviceWireProfile(c, account, req.Header, false)
 	alignCodexTurnMetadataExecutionHeader(c, account, wireTargetURL, req.Header, body)
-	logOpenAIRoutingDiagnosticsFromBody(ctx, account, "http", req.Header, body, "not_applicable")
+	if segments != nil {
+		logOpenAIRoutingDiagnostics(ctx, account, "http", segments.model, "", req.Header.Get(openAICodexRoutingHintHeader) != "", "not_applicable")
+	} else {
+		logOpenAIRoutingDiagnosticsFromBody(ctx, account, "http", req.Header, body, "not_applicable")
+	}
 
 	if err := applyMappedGPT55LiteCompatibility(req, account, body); err != nil {
 		return nil, err
+	}
+	if segments != nil && !segments.bind(req) {
+		_ = req.Body.Close()
+		return nil, errSegmentWireChanged
 	}
 
 	// 侧信道：按真客户端节奏补一条只读 GET settings/user（openai_codex_side_calls.go）。

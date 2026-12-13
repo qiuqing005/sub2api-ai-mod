@@ -896,7 +896,10 @@ func TestAPIContracts(t *testing.T) {
 						"codex_zstd_enabled": true,
 						"claude_gzip_enabled": true,
 						"usage_inflight_enabled": true,
-						"usage_inspection_enabled": true
+						"usage_inspection_enabled": true,
+						"stream_body_zstd_enabled": false,
+						"stream_body_disk_enabled": false,
+						"usage_export_disk_enabled": false
 					},
 					"fallback_model_anthropic": "claude-3-5-sonnet-20241022",
 					"fallback_model_antigravity": "gemini-2.5-pro",
@@ -1237,7 +1240,10 @@ func TestAPIContracts(t *testing.T) {
 						"codex_zstd_enabled": true,
 						"claude_gzip_enabled": true,
 						"usage_inflight_enabled": true,
-						"usage_inspection_enabled": true
+						"usage_inspection_enabled": true,
+						"stream_body_zstd_enabled": false,
+						"stream_body_disk_enabled": false,
+						"usage_export_disk_enabled": false
 					},
 					"fallback_model_anthropic": "claude-3-5-sonnet-20241022",
 					"fallback_model_openai": "gpt-4o",

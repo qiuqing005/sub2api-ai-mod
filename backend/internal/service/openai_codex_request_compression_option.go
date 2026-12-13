@@ -58,31 +58,56 @@ func applyCodexRequestCompression(req *http.Request, account *Account) error {
 		return nil
 	}
 
-	bodyReader, err := req.GetBody()
-	if err != nil {
-		return fmt.Errorf("read codex request body for compression: %w", err)
+	var body, compressed []byte
+	upload, _ := req.Body.(*openAIStreamUpload)
+	if upload != nil {
+		// The transport has not started yet. Compress the immutable wire input directly.
+		if upload.segments == nil {
+			body = upload.data
+		} else {
+			var err error
+			compressed, err = upload.segments.encodeZstd(req.Context())
+			if err != nil {
+				if req.Context().Err() != nil {
+					return req.Context().Err()
+				}
+				body = upload.segments.bytes()
+			}
+		}
+	} else {
+		bodyReader, err := req.GetBody()
+		if err != nil {
+			return fmt.Errorf("read codex request body for compression: %w", err)
+		}
+		body, err = io.ReadAll(bodyReader)
+		_ = bodyReader.Close()
+		if err != nil {
+			return fmt.Errorf("read codex request body for compression: %w", err)
+		}
 	}
-	body, err := io.ReadAll(bodyReader)
-	_ = bodyReader.Close()
-	if err != nil {
-		return fmt.Errorf("read codex request body for compression: %w", err)
+	segmented := compressed != nil
+	if compressed == nil {
+		if len(body) == 0 {
+			return nil
+		}
+		encoder, err := codexRequestZstdEncoder()
+		if err != nil {
+			return fmt.Errorf("create zstd encoder: %w", err)
+		}
+		compressed = encoder.EncodeAll(body, make([]byte, 0, len(body)/4))
 	}
-	if len(body) == 0 {
-		return nil
-	}
-
-	encoder, err := codexRequestZstdEncoder()
-	if err != nil {
-		return fmt.Errorf("create zstd encoder: %w", err)
-	}
-	compressed := encoder.EncodeAll(body, make([]byte, 0, len(body)/4))
 
 	if req.Body != nil {
 		_ = req.Body.Close()
 	}
-	req.Body = io.NopCloser(bytes.NewReader(compressed))
-	req.GetBody = func() (io.ReadCloser, error) {
-		return io.NopCloser(bytes.NewReader(compressed)), nil
+	if upload != nil {
+		bindOpenAIStreamUpload(req, compressed)
+		req.Body.(*openAIStreamUpload).segmentedZstd = segmented
+	} else {
+		req.Body = io.NopCloser(bytes.NewReader(compressed))
+		req.GetBody = func() (io.ReadCloser, error) {
+			return io.NopCloser(bytes.NewReader(compressed)), nil
+		}
 	}
 	req.ContentLength = int64(len(compressed))
 	req.TransferEncoding = nil

@@ -85,6 +85,10 @@ vi.mock("@/api", () => ({
   adminAPI: {
     settings: {
       getSettings,
+      getMemoryStats: vi.fn(async () => ({
+        startup_bytes: 1987 * 1048576, limit_bytes: 1987 * 1048576, used_bytes: 0,
+        disk: { state: "on_demand", locked_bytes: 0, used_bytes: 0, overflow_bytes: 0, peak_bytes: 0, fallbacks: 0 },
+      })),
       updateSettings,
       getWebSearchEmulationConfig,
       updateWebSearchEmulationConfig,
@@ -1547,10 +1551,71 @@ describe("admin SettingsView payment visible method controls", () => {
     const get = (id: string) => wrapper.get<HTMLInputElement>(`[data-testid="extension-${id}"]`);
     expect(get("browser_identity_enabled").element.checked).toBe(false);
     expect(get("codex_zstd_enabled").element.checked).toBe(true);
+    for (const key of ["stream_body_zstd_enabled", "stream_body_disk_enabled", "usage_export_disk_enabled", "responses_segmented_json_enabled", "responses_segmented_zstd_enabled", "responses_tool_memory_enabled"]) {
+      expect(get(key).element.checked).toBe(false);
+    }
     await get("codex_zstd_enabled").setValue(false);
     await wrapper.get("form").trigger("submit.prevent");
     await flushPromises();
     expect(updateSettings).toHaveBeenLastCalledWith(expect.objectContaining({ extension_flags: { codex_zstd_enabled: false } }));
+  });
+
+  it("saves the budget and storage pool only on change and rejects invalid sizes", async () => {
+    const policy = {
+      budget_mode: "auto", budget_mib: 2048, disk_mib: 4096, extra_mib: 8192,
+      min_free_mib: 5120, preallocate: false, allow_overflow: false,
+    };
+    getSettings.mockResolvedValueOnce({ ...baseSettingsResponse, memory_settings: policy });
+    const wrapper = mountView();
+    await flushPromises();
+    await wrapper.get("#settings-tab-extensions").trigger("click");
+    await flushPromises();
+    const control = (id: string) => wrapper.get<HTMLInputElement>(`[data-testid="${id}"]`);
+    expect(control("memory-settings").text()).toContain("1.94 GiB");
+    expect(control("disk-extra_mib").element.disabled).toBe(true);
+    const save = async () => {
+      await wrapper.get("form").trigger("submit.prevent");
+      await flushPromises();
+    };
+    await save();
+    expect(updateSettings.mock.lastCall?.[0]).not.toHaveProperty("memory_settings");
+    await control("budget-custom").trigger("click");
+    await control("budget-mib").setValue("0");
+    await save();
+    expect(updateSettings).toHaveBeenCalledTimes(1);
+    await control("budget-mib").setValue("768");
+    await control("disk-preallocate").setValue(true);
+    await control("disk-allow_overflow").setValue(true);
+    expect(control("disk-extra_mib").element.disabled).toBe(false);
+    await control("disk-extra_mib").setValue("512");
+    await save();
+    const saved = {
+      ...policy, budget_mode: "custom", budget_mib: 768, preallocate: true, allow_overflow: true, extra_mib: 512,
+    };
+    expect(updateSettings.mock.lastCall?.[0].memory_settings).toEqual(saved);
+    await control("budget-off").trigger("click");
+    await save();
+    expect(updateSettings.mock.lastCall?.[0].memory_settings).toEqual({ ...saved, budget_mode: "off" });
+    await control("budget-auto").trigger("click");
+    await save();
+    expect(updateSettings.mock.lastCall?.[0].memory_settings).toEqual({ ...saved, budget_mode: "auto" });
+    wrapper.unmount();
+  });
+
+  it("saves memory options independently of upstream compression", async () => {
+    const wrapper = mountView();
+    await flushPromises();
+    await wrapper.get("#settings-tab-extensions").trigger("click");
+    const flags = {
+      stream_body_zstd_enabled: true, stream_body_disk_enabled: true, usage_export_disk_enabled: true,
+      responses_segmented_json_enabled: true, responses_segmented_zstd_enabled: true, responses_tool_memory_enabled: true,
+    };
+    for (const key of Object.keys(flags)) {
+      await wrapper.get(`[data-testid="extension-${key}"]`).setValue(true);
+    }
+    await wrapper.get("form").trigger("submit.prevent");
+    await flushPromises();
+    expect(updateSettings).toHaveBeenLastCalledWith(expect.objectContaining({ extension_flags: flags }));
   });
 
   it.each([false, true])("saves adaptive scheduling independently of OpenAI weights (weighted=%s)", async (weighted) => {

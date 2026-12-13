@@ -1,6 +1,8 @@
 package middleware
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
 	"io"
 	"net"
@@ -16,6 +18,52 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 )
+
+func TestRequestBodyMemoryOffRetainsWireAndDecodedLimits(t *testing.T) {
+	budget := pkghttputil.NewBodyMemoryBudget(1)
+	router := gin.New()
+	router.POST("/", RequestBodyLimit(2048, budget), func(c *gin.Context) {
+		_, err := pkghttputil.ReadRequestBodyWithPrealloc(c.Request)
+		if RejectRequestBodyMemoryOverload(c, err) {
+			return
+		}
+		if err != nil {
+			var limit *http.MaxBytesError
+			require.ErrorAs(t, err, &limit)
+			c.Status(http.StatusRequestEntityTooLarge)
+			return
+		}
+		c.Status(http.StatusNoContent)
+	})
+	send := func(n int, compressed bool) int {
+		payload := bytes.Repeat([]byte("a"), n)
+		if compressed {
+			var buf bytes.Buffer
+			w := gzip.NewWriter(&buf)
+			_, err := w.Write(payload)
+			require.NoError(t, err)
+			require.NoError(t, w.Close())
+			payload = buf.Bytes()
+		}
+		req := httptest.NewRequest(http.MethodPost, "/", bytes.NewReader(payload))
+		if compressed {
+			req.Header.Set("Content-Encoding", "gzip")
+		}
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		_, used := budget.Snapshot()
+		require.Zero(t, used)
+		return rec.Code
+	}
+	require.Equal(t, 503, send(700, false))
+	budget.SetLimit(0)
+	for _, gzip := range []bool{false, true} {
+		require.Equal(t, 204, send(2048, gzip))
+		require.Equal(t, 413, send(2049, gzip))
+	}
+	budget.SetLimit(1)
+	require.Equal(t, 503, send(700, false))
+}
 
 func TestRequestBodyMemoryRejectsOverloadAndReleasesAfterHandler(t *testing.T) {
 	router := gin.New()

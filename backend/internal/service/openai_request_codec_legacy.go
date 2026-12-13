@@ -8,6 +8,10 @@ func decodeOpenAIHTTPHistory(body []byte) (map[string]any, error) {
 
 func canReuseOpenAIJSONWire([]byte) bool { return false }
 
+func decodeOpenAIHTTPHistoryForSegments(body []byte, _ bool) (map[string]any, error) {
+	return decodeOpenAIHTTPHistory(body)
+}
+
 func decodeOpenAIRequestMap(body []byte, dst *map[string]any) error {
 	return decodeOpenAIJSONUseNumber(body, dst)
 }

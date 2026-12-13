@@ -81,6 +81,10 @@ func sanitizeOpenAIResponsesInputItemIDs(body []byte) ([]byte, bool, error) {
 }
 
 func sanitizeOpenAIResponsesInputItemIDsWithInput(body []byte, input gjson.Result) ([]byte, bool, error) {
+	return sanitizeOpenAIResponsesInputIDs(body, input, false)
+}
+
+func sanitizeOpenAIResponsesInputIDs(body []byte, input gjson.Result, toolMemory bool) ([]byte, bool, error) {
 	if !input.IsArray() {
 		return body, false, nil
 	}
@@ -98,7 +102,15 @@ func sanitizeOpenAIResponsesInputItemIDsWithInput(body []byte, input gjson.Resul
 	items := make([]inputItem, 0)
 	input.ForEach(func(_, item gjson.Result) bool {
 		parsed := inputItem{raw: item.Raw}
-		if item.IsObject() {
+		if toolMemory && item.IsObject() && len(item.Raw) >= 64<<10 {
+			// ForEach unescapes every string it visits, even an entire terminal
+			// transcript before the id field. Direct lookups keep first-key
+			// semantics, including escaped key names and explicit nulls.
+			typ := strings.TrimSpace(item.Get("type").String())
+			id := item.Get("id")
+			parsed.stripID = id.Type == gjson.String && shouldStripOpenAIResponsesInputItemID(typ, id.String())
+			parsed.stripCallID = shouldStripOpenAIResponsesNonPairCallID(typ) && item.Get("call_id").Exists()
+		} else if item.IsObject() {
 			var itemType, id gjson.Result
 			var seenType, seenID, seenCallID bool
 			item.ForEach(func(k, v gjson.Result) bool {

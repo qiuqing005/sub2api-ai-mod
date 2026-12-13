@@ -515,6 +515,9 @@ func diffSettings(before *service.SystemSettings, after *service.SystemSettings,
 	if !equalNullableFloat(before.OpenAIOAuthSchedulingRateMultiplier, after.OpenAIOAuthSchedulingRateMultiplier) {
 		changed = append(changed, "openai_oauth_scheduling_rate_multiplier")
 	}
+	if after.MemorySettings != nil && (before.MemorySettings == nil || *before.MemorySettings != *after.MemorySettings) {
+		changed = append(changed, "memory_settings")
+	}
 	for key, value := range after.ExtensionFlags {
 		if before.ExtensionFlags[key] != value {
 			changed = append(changed, key)

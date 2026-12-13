@@ -259,7 +259,12 @@ func TestUsageRetryTraceStaysBoundedAndTurnScoped(t *testing.T) {
 	RecordOpsUpstreamAttempt(c, 40, 0, true)
 	RecordOpsUpstreamAttempt(c, 90, 200, false)
 	trace := SnapshotTrafficConnection(c, time.Time{})
-	require.Equal(t, []UsageAttempt{{Status: 429, ElapsedMs: 25}, {ElapsedMs: 40}, {Status: 200, ElapsedMs: 90}}, trace.RetryAttempts)
+	want := []UsageAttempt{
+		{Discarded: true, Status: 429, ElapsedMs: 25},
+		{Discarded: true, ElapsedMs: 40},
+		{Status: 200, ElapsedMs: 90},
+	}
+	require.Equal(t, want, trace.RetryAttempts)
 	require.Equal(t, new(65), trace.RetryDurationMs)
 	for range maxUsageAttemptDetails {
 		RecordOpsUpstreamAttempt(c, 1, 503, false)
@@ -270,7 +275,7 @@ func TestUsageRetryTraceStaysBoundedAndTurnScoped(t *testing.T) {
 	RecordOpsUpstreamAttempt(c, 10, 200, false)
 	require.Empty(t, SnapshotTrafficConnection(c, time.Time{}).RetryAttempts)
 	require.Zero(t, SnapshotUsageRequestMetrics(c).RetryCount)
-	require.Len(t, trace.RetryAttempts, 3)
+	require.Equal(t, want, trace.RetryAttempts, "later attempts must not mutate the captured trace")
 }
 
 func TestUsageRetryMetricsZeroTurnDoesNotInheritPreviousTurn(t *testing.T) {

@@ -6,7 +6,7 @@
 
 多平台 AI 网关 · 混合分组 · 实时请求 · 额度与计费
 
-**[下载 v0.2.29-q3](https://github.com/qiuqing005/sub2api-ai-mod/releases/tag/v0.2.29-q3)** · [完整功能清单](docs/FORK-FEATURES.md) · [移植与参考项目](docs/FORK-SOURCES.md)
+**[下载 v0.2.29-q4](https://github.com/qiuqing005/sub2api-ai-mod/releases/tag/v0.2.29-q4)** · [完整功能清单](docs/FORK-FEATURES.md) · [移植与参考项目](docs/FORK-SOURCES.md)
 
 </div>
 
@@ -18,6 +18,7 @@
 | --- | --- |
 | 混合分组 | 不同平台的账号可加入同一组。模型列表汇总组内可用模型，请求按账号支持的协议转发。 |
 | 请求诊断 | 实时查看正在处理的请求，分开显示收包、重试和首字耗时。可按账号、模型定位慢请求。 |
+| 内存优化 | 可调整请求体预算，为大文本和 Codex 工具结果开启分段转发、Zstd 分段压缩和加密磁盘暂存。 |
 | 账号管理 | 单个和批量编辑共用折叠面板，支持批量同步模型、独立 TLS 模板和浏览器身份档案。 |
 | 额度 | 估算 Anthropic、Antigravity、OpenCode Go 和 SuperGrok 的剩余额度。共享钱包只计一次。 |
 | 计费 | 分组限时倍率到期自动恢复。流式请求遇到上游明确报错时，可按交付记录结算已输出的内容。 |
@@ -29,13 +30,13 @@
 
 | `uname -m` | 安装包 |
 | --- | --- |
-| `x86_64` | [Linux AMD64 · Intel / AMD](https://github.com/qiuqing005/sub2api-ai-mod/releases/download/v0.2.29-q3/sub2api_0.2.29-q3_linux_amd64.tar.gz) |
-| `aarch64` | [Linux ARM64](https://github.com/qiuqing005/sub2api-ai-mod/releases/download/v0.2.29-q3/sub2api_0.2.29-q3_linux_arm64.tar.gz) |
+| `x86_64` | [Linux AMD64 · Intel / AMD](https://github.com/qiuqing005/sub2api-ai-mod/releases/download/v0.2.29-q4/sub2api_0.2.29-q4_linux_amd64.tar.gz) |
+| `aarch64` | [Linux ARM64](https://github.com/qiuqing005/sub2api-ai-mod/releases/download/v0.2.29-q4/sub2api_0.2.29-q4_linux_arm64.tar.gz) |
 
 安装包已内嵌管理界面，另需 **PostgreSQL 和 Redis**。在空目录解压对应架构的安装包并启动。以下以 AMD64 为例。
 
 ```bash
-tar -xzf sub2api_0.2.29-q3_linux_amd64.tar.gz
+tar -xzf sub2api_0.2.29-q4_linux_amd64.tar.gz
 SERVER_HOST=127.0.0.1 SERVER_PORT=8080 ./sub2api
 ```
 
@@ -45,15 +46,15 @@ SERVER_HOST=127.0.0.1 SERVER_PORT=8080 ./sub2api
 <summary>用 Docker 构建二改版</summary>
 
 ```bash
-git clone --branch v0.2.29-q3 --depth 1 https://github.com/qiuqing005/sub2api-ai-mod.git
+git clone --branch v0.2.29-q4 --depth 1 https://github.com/qiuqing005/sub2api-ai-mod.git
 cd sub2api-ai-mod
-docker build -t sub2api-ai-mod:0.2.29-q3 .
+docker build -t sub2api-ai-mod:0.2.29-q4 .
 cd deploy
 cp -n .env.example .env
 ```
 
 1. 在 `.env` 中设置 `POSTGRES_PASSWORD`、`ADMIN_EMAIL` 和 `ADMIN_PASSWORD`。分别运行 `openssl rand -hex 32` 生成 `JWT_SECRET` 和 `TOTP_ENCRYPTION_KEY`，并妥善保存。
-2. 在 `docker-compose.yml` 中把 `services.sub2api.image` 从 `weishaw/sub2api:latest` 改为 `sub2api-ai-mod:0.2.29-q3`。仅本机访问时，在 `.env` 中设置 `BIND_HOST=127.0.0.1`。
+2. 在 `docker-compose.yml` 中把 `services.sub2api.image` 从 `weishaw/sub2api:latest` 改为 `sub2api-ai-mod:0.2.29-q4`。仅本机访问时，在 `.env` 中设置 `BIND_HOST=127.0.0.1`。
 3. 运行 `docker compose up -d`。首次启动会自动初始化 PostgreSQL、Redis 和管理员账号。
 
 </details>

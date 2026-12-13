@@ -746,13 +746,39 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 	var (
 		requestPayloadHashComputed bool
 		requestPayloadHashValue    string
+		auditBody                  *service.StreamAuditBody
 	)
 	getRequestPayloadHash := func() string {
 		if !requestPayloadHashComputed {
-			requestPayloadHashValue = service.HashUsageRequestPayload(body)
+			if auditBody != nil {
+				requestPayloadHashValue = auditBody.PayloadHash()
+			} else {
+				requestPayloadHashValue = service.HashUsageRequestPayload(body)
+			}
 			requestPayloadHashComputed = true
 		}
 		return requestPayloadHashValue
+	}
+	var onStreamCommit func()
+	if reqStream && len(sessionHashBody) >= 2<<20 {
+		defer func() { auditBody.Close() }()
+		onStreamCommit = func() {
+			// The billing identity uses the normalized input. A late cyber
+			// decision needs the original, not the rewritten account payload.
+			sameInput := len(body) == len(sessionHashBody) && &body[0] == &sessionHashBody[0]
+			if !sameInput {
+				getRequestPayloadHash()
+			}
+			forwardBody = nil
+			pkghttputil.ForgetCommittedBody(c.Request)
+			auditBody = service.RetainStreamAuditBody(sessionHashBody, !requestPayloadHashComputed)
+			if auditBody != nil || requestPayloadHashComputed {
+				body = nil
+			}
+			if auditBody != nil {
+				sessionHashBody = nil
+			}
+		}
 	}
 
 	for {
@@ -996,12 +1022,19 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 			if isPoolAttempt {
 				forwardCtx = attemptPolicy.AttemptCtx
 			}
-			return h.gatewayService.Forward(forwardCtx, c, account, attemptBody)
+			return h.gatewayService.ForwardWithStreamCommit(forwardCtx, c, account, attemptBody, onStreamCommit)
 		}()
 		if h.handleForwardRequestBodyMemoryOverload(c, err, streamStarted) {
 			return
 		}
 		if service.GetOpsCyberPolicy(c) != nil {
+			if auditBody != nil {
+				var readErr error
+				sessionHashBody, readErr = auditBody.Bytes()
+				if readErr != nil {
+					reqLog.Error("openai.audit_body_restore_failed", zap.Error(readErr))
+				}
+			}
 			h.recordCyberPolicyIfMarked(c, apiKey, account, subscription, reqModel, err != nil, sessionHashBody, clientRequestedUsageFields(c, attemptPolicy.Mapping, reqModel, ""), getRequestPayloadHash())
 		}
 		forwardDurationMs := time.Since(forwardStart).Milliseconds()
@@ -1100,7 +1133,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 						)
 						return
 					}
-					if !openAIForwardMayFailover(c, writerSizeBeforeForward, failoverErr) {
+					if forwardBody == nil || !openAIForwardMayFailover(c, writerSizeBeforeForward, failoverErr) {
 						h.gatewayService.ObserveOpenAIAccountHealthFailure(c.Request.Context(), account, err)
 						h.handleFailoverExhausted(c, failoverErr, true)
 						return

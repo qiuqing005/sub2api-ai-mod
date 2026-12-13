@@ -33,6 +33,10 @@ const { t } = useI18n()
 const groups = [
   { key: 'accounts', icon: 'user', items: ['browser_identity_enabled', 'codex_strategy_enabled', 'antigravity_identity_enabled'] },
   { key: 'gateway', icon: 'server', items: ['codex_zstd_enabled', 'claude_gzip_enabled'] },
+  { key: 'memory', icon: 'server', items: [
+    'responses_segmented_json_enabled', 'responses_segmented_zstd_enabled', 'responses_tool_memory_enabled',
+    'stream_body_zstd_enabled', 'stream_body_disk_enabled', 'usage_export_disk_enabled'
+  ] },
   { key: 'usage', icon: 'document', items: ['usage_inflight_enabled', 'usage_inspection_enabled'] }
 ] as const
 </script>

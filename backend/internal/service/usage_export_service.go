@@ -691,12 +691,14 @@ func (s *UsageExportService) executeJob(job *UsageExportJob) {
 		batchSize = usageExportBatchSize
 	}
 
-	writer, err := usageexport.NewWriter(job.Format, s.maxFileBytes)
+	writer, err := usageexport.NewWriterWithSpill(job.Format, s.maxFileBytes, extensionEnabled(extExportDisk))
 	if err != nil {
 		s.failJobSafe(job.ID, "Unsupported export format")
 		return
 	}
-	if err := writer.WriteHeader(usageExportHeaders(job.Scope, job.Locale)); err != nil {
+	defer writer.Discard()
+	headers := usageExportHeaders(job.Scope, job.Locale)
+	if err := writer.WriteHeader(headers); err != nil {
 		s.failJobSafe(job.ID, "Failed to initialize export file")
 		return
 	}
@@ -712,6 +714,7 @@ func (s *UsageExportService) executeJob(job *UsageExportJob) {
 	}
 	var processed int64
 	truncated := false
+	row := make([]usageexport.Cell, 0, len(headers))
 
 	for {
 		if runCtx.Err() != nil {
@@ -744,7 +747,7 @@ func (s *UsageExportService) executeJob(job *UsageExportJob) {
 				truncated = true
 				break
 			}
-			row := formatUsageExportRow(job.Scope, job.Locale, loc, &records[i])
+			row = appendUsageExportRow(row[:0], job.Scope, job.Locale, loc, &records[i])
 			if err := writer.WriteRow(row); err != nil {
 				if errors.Is(err, usageexport.ErrOutputLimitExceeded) {
 					s.failJobSafe(job.ID, "Export file exceeds 64MB limit; please narrow the date range or filters")
@@ -756,6 +759,7 @@ func (s *UsageExportService) executeJob(job *UsageExportJob) {
 			}
 			processed++
 		}
+		clear(row)
 
 		stillRunning, progErr := s.repo.UpdateJobProgress(runCtx, job.ID, processed)
 		if progErr != nil {
@@ -1007,7 +1011,7 @@ func usageExportHeaders(scope, locale string) []string {
 	}
 }
 
-func formatUsageExportRow(scope, locale string, loc *time.Location, log *UsageLog) []usageexport.Cell {
+func appendUsageExportRow(dst []usageexport.Cell, scope, locale string, loc *time.Location, log *UsageLog) []usageexport.Cell {
 	timeStr := log.CreatedAt.In(loc).Format(time.RFC3339)
 	reqModel := strings.TrimSpace(log.RequestedModel)
 	if reqModel == "" {
@@ -1073,7 +1077,7 @@ func formatUsageExportRow(scope, locale string, loc *time.Location, log *UsageLo
 			accBilled = 0
 		}
 
-		return []usageexport.Cell{
+		return append(dst,
 			usageexport.TextCell(timeStr),
 			usageexport.TextCell(userEmail),
 			usageexport.TextCell(apiKeyName),
@@ -1109,7 +1113,7 @@ func formatUsageExportRow(scope, locale string, loc *time.Location, log *UsageLo
 			usageexport.TextCell(exportDerefStr(log.UpstreamRequestID)),
 			usageexport.TextCell(exportDerefStr(log.UserAgent)),
 			usageexport.TextCell(exportDerefStr(log.IPAddress)),
-		}
+		)
 	}
 
 	// User scope: strictly end-user visible columns only (zero internal/admin/reseller fields).
@@ -1117,7 +1121,7 @@ func formatUsageExportRow(scope, locale string, loc *time.Location, log *UsageLo
 	if userEffort == "" {
 		userEffort = exportDerefStr(log.ReasoningEffort)
 	}
-	return []usageexport.Cell{
+	return append(dst,
 		usageexport.TextCell(timeStr),
 		usageexport.TextCell(apiKeyName),
 		usageexport.TextCell(reqModel),
@@ -1136,7 +1140,7 @@ func formatUsageExportRow(scope, locale string, loc *time.Location, log *UsageLo
 		usageexport.OptionalIntCell(log.FirstTokenMs),
 		usageexport.OptionalIntCell(log.DurationMs),
 		usageexport.TextCell(log.RequestID),
-	}
+	)
 }
 
 func exportDerefStr(p *string) string {

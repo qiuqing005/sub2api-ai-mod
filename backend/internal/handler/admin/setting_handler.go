@@ -98,6 +98,11 @@ func (h *SettingHandler) SetStepUpDeps(totpService *service.TotpService, userSer
 	h.userService = userService
 }
 
+func (h *SettingHandler) GetMemoryStats(c *gin.Context) {
+	c.Header("Cache-Control", "no-store")
+	response.Success(c, h.settingService.MemoryStats())
+}
+
 func (h *SettingHandler) GetExtensionFlags(c *gin.Context) {
 	flags, err := h.settingService.GetExtensionFlags(c.Request.Context())
 	if err != nil {
@@ -331,6 +336,7 @@ func (h *SettingHandler) GetSettings(c *gin.Context) {
 		OpenAIOAuthSchedulingRateMultiplier:                    settings.OpenAIOAuthSchedulingRateMultiplier,
 		AdaptiveAccountSchedulingEnabled:                       settings.AdaptiveAccountSchedulingEnabled,
 		ExtensionFlags:                                         settings.ExtensionFlags,
+		MemorySettings:                                         settings.MemorySettings,
 		OpenAIAdvancedSchedulerEnabled:                         settings.OpenAIAdvancedSchedulerEnabled,
 		OpenAIAdvancedSchedulerStickyWeightedEnabled:           settings.OpenAIAdvancedSchedulerStickyWeightedEnabled,
 		OpenAIAdvancedSchedulerSubscriptionPriorityEnabled:     settings.OpenAIAdvancedSchedulerSubscriptionPriorityEnabled,
