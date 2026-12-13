@@ -1,0 +1,205 @@
+package service
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"testing"
+	"time"
+
+	"github.com/Wei-Shaw/sub2api/internal/pkg/antigravity"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/xai"
+	"github.com/stretchr/testify/require"
+)
+
+type quotaStatsStub struct {
+	UsageLogRepository
+	ids     []int64
+	windows []QuotaStatsWindow
+	result  map[string]*WindowStats
+	err     error
+	calls   int
+}
+
+func (r *quotaStatsStub) GetQuotaWindowStats(_ context.Context, ids []int64, windows []QuotaStatsWindow) (map[string]*WindowStats, error) {
+	r.calls++
+	r.ids, r.windows = ids, windows
+	return r.result, r.err
+}
+
+type quotaAccountStub struct {
+	AccountRepository
+	extra   map[string]any
+	updates int
+}
+
+func (r *quotaAccountStub) UpdateExtra(_ context.Context, _ int64, values map[string]any) error {
+	r.updates++
+	for key, value := range values {
+		r.extra[key] = value
+	}
+	return nil
+}
+
+func TestAnthropicQuotaWindowStatsUseExistingSpendAndSamplingCutoff(t *testing.T) {
+	now := time.Now().UTC()
+	sampled, reset5h, reset7d := now.Add(-2*time.Minute), now.Add(time.Hour), now.Add(48*time.Hour)
+	stats := &quotaStatsStub{result: map[string]*WindowStats{"5h": {Cost: 10}, "7d": {Cost: 150}, "sonnet": {Cost: 30}}}
+	svc := &AccountUsageService{usageLogRepo: stats, cache: NewUsageCache()}
+	usage := &UsageInfo{UpdatedAt: &sampled, FiveHour: &UsageProgress{Utilization: 20, ResetsAt: &reset5h}, SevenDay: &UsageProgress{Utilization: 30, ResetsAt: &reset7d}, SevenDaySonnet: &UsageProgress{Utilization: 10, ResetsAt: &reset7d}}
+	svc.addAnthropicQuotaWindowStats(context.Background(), &Account{ID: 7}, usage)
+	require.Equal(t, 1, stats.calls)
+	require.Len(t, stats.windows, 3)
+	require.Equal(t, reset5h.Add(-5*time.Hour), stats.windows[0].StartAt)
+	require.Equal(t, reset7d.Add(-7*24*time.Hour), stats.windows[1].StartAt)
+	require.Equal(t, "claude-sonnet-", stats.windows[2].ModelPrefix)
+	for _, window := range stats.windows {
+		require.Equal(t, sampled, window.EndAt)
+	}
+	require.Equal(t, 10.0, usage.FiveHour.WindowStats.Cost)
+	require.Equal(t, 150.0, usage.SevenDay.WindowStats.Cost)
+	svc.addAnthropicQuotaWindowStats(context.Background(), &Account{ID: 7}, usage)
+	require.Equal(t, 1, stats.calls)
+	raw, err := json.Marshal(usage)
+	require.NoError(t, err)
+	require.NotContains(t, string(raw), `"estimate"`, "no duplicate estimator in the wire contract")
+}
+
+func TestQuotaWindowStatsRejectExpiredSamplesAndDatabaseErrors(t *testing.T) {
+	now := time.Now().UTC()
+	reset, sampled := now.Add(-time.Hour), now.Add(-2*time.Hour)
+	stats := &quotaStatsStub{err: errors.New("db unavailable")}
+	svc := &AccountUsageService{usageLogRepo: stats, cache: NewUsageCache()}
+	usage := &UsageInfo{UpdatedAt: &sampled, SevenDay: &UsageProgress{Utilization: 50, ResetsAt: &reset, WindowStats: &WindowStats{Cost: 999}}}
+	svc.addAnthropicQuotaWindowStats(context.Background(), &Account{ID: 7}, usage)
+	require.Zero(t, stats.calls)
+	require.Nil(t, usage.SevenDay.WindowStats)
+	reset = now.Add(time.Hour)
+	svc.addAnthropicQuotaWindowStats(context.Background(), &Account{ID: 7}, usage)
+	require.Equal(t, 1, stats.calls)
+	require.Nil(t, usage.SevenDay.WindowStats)
+}
+
+func TestAntigravitySummaryGroupsUseExplicitMembershipNotModelPercentages(t *testing.T) {
+	var summary antigravity.QuotaSummaryResponse
+	require.NoError(t, json.Unmarshal([]byte(`{"groups":[
+	 {"displayName":"Gemini Models","description":"Models within this group: Gemini 3.8 Flash","buckets":[{"bucketId":"gem-week","window":"weekly","remainingFraction":0.5},{"bucketId":"gem-5h","window":"5h","remainingFraction":0.8}]},
+	 {"displayName":"Claude and GPT models","description":"Models within this group: Claude Opus 5.5","buckets":[{"bucketId":"claude-week","window":"weekly","remainingFraction":0.5}]},
+	 {"displayName":"New model pool","buckets":[{"window":"weekly"}]}
+	]}`), &summary))
+	catalog := &antigravity.FetchAvailableModelsResponse{Models: map[string]antigravity.ModelInfo{
+		"chat_20706": {DisplayName: "Gemini 3.8 Flash"}, "gemini-3.8-flash": {DisplayName: "Gemini 3.8 Flash"},
+		"claude-opus-5-5": {DisplayName: "Claude Opus 5.5"}, "unrelated": {DisplayName: "Different model"},
+	}, DeprecatedModelIDs: map[string]antigravity.DeprecatedModelInfo{"gemini-3-flash": {NewModelID: "gemini-3.8-flash"}}}
+	groups := buildAntigravityQuotaGroups(&summary, catalog)
+	require.Len(t, groups, 2)
+	require.Equal(t, []string{"chat_20706", "gemini-3-flash", "gemini-3.8-flash"}, groups[0].Models)
+	require.Equal(t, []string{"claude-opus-5-5"}, groups[1].Models)
+	require.Equal(t, "5h", groups[0].Buckets[0].Window)
+	require.InDelta(t, 20, groups[0].Buckets[0].Utilization, 0.001)
+	require.Equal(t, 50.0, groups[1].Buckets[0].Utilization)
+
+	// New entitlement is one additional upstream group, not new catalog rows.
+	summary.Groups[2].Buckets[0].Unknown = false
+	summary.Groups[2].Buckets[0].RemainingFraction = 0.9
+	require.Len(t, buildAntigravityQuotaGroups(&summary, catalog), 3)
+}
+
+func TestAntigravitySummaryDoesNotInventMembership(t *testing.T) {
+	catalog := &antigravity.FetchAvailableModelsResponse{Models: map[string]antigravity.ModelInfo{"m": {DisplayName: "Gemini New"}}}
+	for _, description := range []string{"", "Shared pool", "Models within this group: Missing", "Models within this group: Gemini New, Missing"} {
+		require.Empty(t, antigravityQuotaGroupModels(description, catalog))
+	}
+	summary := &antigravity.QuotaSummaryResponse{Groups: []antigravity.QuotaSummaryGroup{
+		{Description: "Models within this group: Gemini New", Buckets: []antigravity.QuotaSummaryBucket{{RemainingFraction: 0.5}}},
+		{Description: "Models within this group: Gemini New", Buckets: []antigravity.QuotaSummaryBucket{{RemainingFraction: 0.5}}},
+	}}
+	groups := buildAntigravityQuotaGroups(summary, catalog)
+	for _, group := range groups {
+		require.Empty(t, group.Models)
+	}
+}
+
+func TestAntigravityQuotaWindowStatsAggregatePoolOnce(t *testing.T) {
+	now, reset := time.Now().UTC(), time.Now().UTC().Add(time.Hour)
+	usage := &UsageInfo{UpdatedAt: &now, AntigravityQuotaGroups: []*AntigravityQuotaGroup{{ID: "gemini", Models: []string{"gemini-flash", "gemini-pro"}, Buckets: []*AntigravityQuotaBucket{{ID: "weekly", Window: "weekly", UsageProgress: UsageProgress{Utilization: 20, ResetsAt: &reset}}}}}}
+	stats := &quotaStatsStub{result: map[string]*WindowStats{"gemini:weekly": {Cost: 100}}}
+	account := &Account{ID: 7, Extra: map[string]any{}}
+	repo := &quotaAccountStub{extra: account.Extra}
+	svc := &AccountUsageService{usageLogRepo: stats, accountRepo: repo, cache: NewUsageCache()}
+	svc.addAntigravityQuotaWindowStats(context.Background(), account, usage)
+	require.Len(t, stats.windows, 1)
+	require.Equal(t, []string{"gemini-flash", "gemini-pro"}, stats.windows[0].Models)
+	require.Equal(t, reset.Add(-7*24*time.Hour), stats.windows[0].StartAt)
+	require.Equal(t, now, stats.windows[0].EndAt)
+	require.Equal(t, 100.0, usage.AntigravityQuotaGroups[0].Buckets[0].WindowStats.Cost)
+	require.Zero(t, repo.updates, "no persistent calibration or relearning")
+}
+
+func TestGrokQuotaWindowStatsKeepOfficialDollarBalanceSeparate(t *testing.T) {
+	now := time.Now().UTC()
+	start, end, sample := now.Add(-24*time.Hour), now.Add(24*time.Hour), now.Add(-time.Minute)
+	limit, used := 150.0, 45.0
+	stats := &quotaStatsStub{result: map[string]*WindowStats{"weekly": {Cost: 20}, "monthly": {Cost: 999}}}
+	svc := &AccountUsageService{usageLogRepo: stats, cache: NewUsageCache()}
+	usage := &UsageInfo{SevenDay: &UsageProgress{Utilization: 10, ResetsAt: &end}, ThirtyDay: &UsageProgress{Utilization: 30, ResetsAt: &end}, GrokBilling: &xai.BillingSummary{
+		PeriodType: "weekly", PeriodStart: start.Format(time.RFC3339), PeriodEnd: end.Format(time.RFC3339), WeeklyUpdatedAt: sample.Format(time.RFC3339),
+		BillingPeriodStart: start.Format(time.RFC3339), BillingPeriodEnd: end.Format(time.RFC3339), MonthlyUpdatedAt: sample.Format(time.RFC3339), MonthlyLimit: &limit, MonthlyUsed: &used,
+	}}
+	svc.addGrokQuotaWindowStats(context.Background(), &Account{ID: 5}, usage)
+	require.Equal(t, 20.0, usage.SevenDay.WindowStats.Cost)
+	require.Equal(t, 999.0, usage.ThirtyDay.WindowStats.Cost)
+	require.Equal(t, 150.0, *usage.GrokBilling.MonthlyLimit)
+}
+
+func TestAntigravityQuotaKeepsFractionalUsageAndCatalogWithoutQuota(t *testing.T) {
+	var models antigravity.FetchAvailableModelsResponse
+	require.NoError(t, json.Unmarshal([]byte(`{"models":{"gemini-3.8-flash":{"quotaInfo":{"remainingFraction":0.998}},"unknown":{"quotaInfo":{}},"catalog-only":{"displayName":"Catalog Model"},"invalid":{"quotaInfo":{"remainingFraction":2}}}}`), &models))
+	usage := (&AntigravityQuotaFetcher{}).buildUsageInfo(&models, "", "", nil)
+	require.Len(t, usage.AntigravityQuota, 1)
+	require.InDelta(t, 0.2, usage.AntigravityQuota["gemini-3.8-flash"].Utilization, 1e-8)
+	require.Len(t, usage.AntigravityQuotaDetails, 4)
+}
+
+func TestQuotaStatsWindowBounds(t *testing.T) {
+	now := time.Now()
+	require.True(t, ValidQuotaStatsWindows([]QuotaStatsWindow{{Key: "5h", StartAt: now.Add(-time.Hour), EndAt: now}}))
+	require.False(t, ValidQuotaStatsWindows([]QuotaStatsWindow{{Key: "5h", StartAt: now.Add(-36 * 24 * time.Hour), EndAt: now}}))
+	require.False(t, ValidQuotaStatsWindows(nil))
+}
+
+func TestOpenCodeQuotaWindowStatsIncludeSharedKeyAccountsAndExistingLogs(t *testing.T) {
+	now := time.Now().UTC()
+	sampled := now.Add(-time.Minute)
+	rolling, weekly, monthly := now.Add(time.Hour), now.Add(24*time.Hour), now.Add(20*24*time.Hour)
+	makeAccount := func(id int64, platform, key string) *Account {
+		return &Account{ID: id, Platform: platform, Type: AccountTypeAPIKey, Credentials: map[string]any{"api_key": key, "base_url": "https://opencode.ai/zen/go/v1"}, Extra: map[string]any{}}
+	}
+	anchor, sibling, unrelated := makeAccount(7, PlatformOpenAI, "fixture-key"), makeAccount(8, PlatformAnthropic, "fixture-key"), makeAccount(9, PlatformOpenAI, "different-key")
+	sibling.Extra[OpenCodeGoUsageSnapshotExtraKey] = &OpenCodeGoUsageSnapshot{Status: "ok", FetchedAt: &sampled, LastAttemptAt: sampled, Data: &OpenCodeGoUsageData{
+		Rolling: OpenCodeGoUsageWindow{Percent: 20, ResetsAt: rolling}, Weekly: OpenCodeGoUsageWindow{Percent: 40, ResetsAt: weekly}, Monthly: OpenCodeGoUsageWindow{Percent: 50, ResetsAt: monthly},
+	}}
+	repo := &openCodeGoUsageTestRepo{accounts: map[int64]*Account{7: anchor, 8: sibling, 9: unrelated}}
+	stats := &quotaStatsStub{result: map[string]*WindowStats{"rolling": {Cost: 10}, "weekly": {Cost: 80}}}
+	svc := &AccountUsageService{accountRepo: repo, usageLogRepo: stats, cache: NewUsageCache()}
+	usage, err := svc.getOpenCodeQuotaUsage(context.Background(), anchor)
+	require.NoError(t, err)
+	require.Equal(t, []int64{7, 8}, stats.ids)
+	require.Equal(t, 10.0, usage.OpenCodeGoUsage.Rolling.WindowStats.Cost)
+	require.Equal(t, 80.0, usage.OpenCodeGoUsage.Weekly.WindowStats.Cost)
+	require.Nil(t, usage.OpenCodeGoUsage.Monthly.WindowStats)
+	require.Equal(t, weekly.Add(-7*24*time.Hour), stats.windows[1].StartAt)
+	require.Equal(t, sampled, stats.windows[1].EndAt)
+}
+
+func TestAntigravityUsageCacheDoesNotShareMutableGroupsOrExpiredStats(t *testing.T) {
+	expired := time.Now().Add(-time.Minute)
+	usage := &UsageInfo{AntigravityQuotaGroups: []*AntigravityQuotaGroup{{Models: []string{"a"}, Buckets: []*AntigravityQuotaBucket{{UsageProgress: UsageProgress{Utilization: 20, ResetsAt: &expired, WindowStats: &WindowStats{Cost: 100}}}}}}}
+	clone := cloneAntigravityUsage(usage)
+	clone.AntigravityQuotaGroups[0].Models[0] = "changed"
+	clone.AntigravityQuotaGroups[0].Buckets[0].Utilization = 90
+	require.Equal(t, "a", usage.AntigravityQuotaGroups[0].Models[0])
+	require.Equal(t, 20.0, usage.AntigravityQuotaGroups[0].Buckets[0].Utilization)
+	require.Nil(t, clone.AntigravityQuotaGroups[0].Buckets[0].WindowStats)
+	require.NotNil(t, usage.AntigravityQuotaGroups[0].Buckets[0].WindowStats)
+}
