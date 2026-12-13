@@ -14,9 +14,11 @@
 
 **サブスクリプションクォータ配分のための AI API ゲートウェイプラットフォーム**
 
-[English](README.md) | [中文](README_CN.md) | 日本語
+[Sub2API AI Mod](README.md) | [English](README_EN.md) | [中文](README_CN.md) | 日本語
 
 </div>
+
+> **上流版の参考資料です。** 以下のスクリプトとイメージは [Wei-Shaw/sub2api](https://github.com/Wei-Shaw/sub2api) 用です。このフォークは [AI Mod のリリースページ](https://github.com/qiuqing005/sub2api-ai-mod/releases) から入手できます。
 
 ## ⚠️ 重要なお知らせ
 

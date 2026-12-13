@@ -14,13 +14,11 @@
 
 **AI API 网关平台 - 订阅配额分发管理**
 
-[English](README.md) | 中文 | [日本語](README_JA.md)
+[二改版首页](README.md) | [English](README_EN.md) | 中文 | [日本語](README_JA.md)
 
 </div>
 
-> **这是基于 [Wei-Shaw/sub2api](https://github.com/Wei-Shaw/sub2api) 的社区二次开发版。** 本分支使用 AI 辅助开发，重点改进混合平台路由、慢请求排查、账号管理和流式失败时的计费。
->
-> [本分支功能清单](docs/FORK-FEATURES.md) · [移植与参考项目清单](docs/FORK-SOURCES.md)
+> **上游参考文档**。下文的安装脚本和镜像来自 [Wei-Shaw/sub2api](https://github.com/Wei-Shaw/sub2api)。安装二改版请使用 [AI Mod 发布页](https://github.com/qiuqing005/sub2api-ai-mod/releases)。
 
 
 ## ⚠️ 重要提醒
