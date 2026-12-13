@@ -23,6 +23,7 @@ export default {
     currentVersion: 'Current Version',
     latestVersion: 'Latest Version',
     upToDate: "You're running the latest version.",
+    checkFailed: 'Failed to check for updates',
     updateAvailable: 'A new version is available!',
     releaseNotes: 'Release Notes',
     noReleaseNotes: 'No release notes',
@@ -37,6 +38,10 @@ export default {
     updateComplete: 'Update Complete',
     updateFailed: 'Update Failed',
     restartRequired: 'Please restart the service to apply the update',
+    pendingVersion: 'Pending restart · v{version}',
+    restartManual: 'Restart manually when running ./sub2api directly. The button below exits the current process.',
+    restartManaged: 'The service is configured to restart on exit',
+    restartUnconfirmed: 'Target version not detected. Check that the service has started.',
     restartNow: 'Restart Now',
     restarting: 'Restarting...',
     retry: 'Retry',
@@ -55,9 +60,10 @@ export default {
     loadVersionsFailed: 'Failed to load versions',
     rollbackSourceHint: 'Online rollback is not available for source builds',
     deployScript: 'Script',
+    deployPackage: 'Packages',
     deployDocker: 'Docker',
-    dockerEditCompose: 'Edit the image tag in docker-compose.yml',
-    dockerRecreate: 'Recreate the container'
+    dockerEditCompose: 'Set the image in your existing docker-compose.yml to',
+    dockerRecreate: 'Recreate the container from your existing deployment directory'
   },
 
   // Recharge / Subscription Page

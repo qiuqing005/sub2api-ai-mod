@@ -2,6 +2,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { setActivePinia, createPinia } from 'pinia'
 import { useAppStore } from '@/stores/app'
 import { getPublicSettings } from '@/api/auth'
+import { checkUpdates } from '@/api/admin/system'
 import type { PublicSettings } from '@/types'
 
 function createDeferred<T>() {
@@ -88,6 +89,24 @@ describe('useAppStore', () => {
   afterEach(() => {
     vi.useRealTimers()
     localStorage.clear()
+  })
+
+  it('rechecks after a release warning and caches the next successful result', async () => {
+    const store = useAppStore()
+    const version = {
+      current_version: '0.2.29-q5',
+      latest_version: '0.2.29-q5',
+      has_update: false,
+      cached: false,
+      build_type: 'release'
+    }
+    vi.mocked(checkUpdates)
+      .mockResolvedValueOnce({ ...version, warning: 'GitHub unavailable' })
+      .mockResolvedValueOnce(version)
+    expect((await store.fetchVersion())?.warning).toBe('GitHub unavailable')
+    expect((await store.fetchVersion())?.cached).toBe(false)
+    expect((await store.fetchVersion())?.cached).toBe(true)
+    expect(checkUpdates).toHaveBeenCalledTimes(2)
   })
 
   // --- Toast 消息管理 ---

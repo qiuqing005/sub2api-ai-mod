@@ -6,7 +6,7 @@
 
 多平台 AI 网关 · 混合分组 · 实时请求 · 额度与计费
 
-**[下载 v0.2.29-q4](https://github.com/qiuqing005/sub2api-ai-mod/releases/tag/v0.2.29-q4)** · [完整功能清单](docs/FORK-FEATURES.md) · [移植与参考项目](docs/FORK-SOURCES.md)
+**[下载 v0.2.29-q5](https://github.com/qiuqing005/sub2api-ai-mod/releases/tag/v0.2.29-q5)** · [完整功能清单](docs/FORK-FEATURES.md) · [移植与参考项目](docs/FORK-SOURCES.md)
 
 </div>
 
@@ -16,6 +16,7 @@
 
 | 模块 | 主要改动 |
 | --- | --- |
+| 面板更新 | 从本仓库检查版本、下载和回滚，按数字识别 `-q` 修订号。 |
 | 混合分组 | 不同平台的账号可加入同一组。模型列表汇总组内可用模型，请求按账号支持的协议转发。 |
 | 请求诊断 | 实时查看正在处理的请求，分开显示收包、重试和首字耗时。可按账号、模型定位慢请求。 |
 | 内存优化 | 可调整请求体预算，为大文本和 Codex 工具结果开启分段转发、Zstd 分段压缩和加密磁盘暂存。 |
@@ -30,13 +31,13 @@
 
 | `uname -m` | 安装包 |
 | --- | --- |
-| `x86_64` | [Linux AMD64 · Intel / AMD](https://github.com/qiuqing005/sub2api-ai-mod/releases/download/v0.2.29-q4/sub2api_0.2.29-q4_linux_amd64.tar.gz) |
-| `aarch64` | [Linux ARM64](https://github.com/qiuqing005/sub2api-ai-mod/releases/download/v0.2.29-q4/sub2api_0.2.29-q4_linux_arm64.tar.gz) |
+| `x86_64` | [Linux AMD64 · Intel / AMD](https://github.com/qiuqing005/sub2api-ai-mod/releases/download/v0.2.29-q5/sub2api_0.2.29-q5_linux_amd64.tar.gz) |
+| `aarch64` | [Linux ARM64](https://github.com/qiuqing005/sub2api-ai-mod/releases/download/v0.2.29-q5/sub2api_0.2.29-q5_linux_arm64.tar.gz) |
 
 安装包已内嵌管理界面，另需 **PostgreSQL 和 Redis**。在空目录解压对应架构的安装包并启动。以下以 AMD64 为例。
 
 ```bash
-tar -xzf sub2api_0.2.29-q4_linux_amd64.tar.gz
+tar -xzf sub2api_0.2.29-q5_linux_amd64.tar.gz
 SERVER_HOST=127.0.0.1 SERVER_PORT=8080 ./sub2api
 ```
 
@@ -46,20 +47,26 @@ SERVER_HOST=127.0.0.1 SERVER_PORT=8080 ./sub2api
 <summary>用 Docker 构建二改版</summary>
 
 ```bash
-git clone --branch v0.2.29-q4 --depth 1 https://github.com/qiuqing005/sub2api-ai-mod.git
+git clone --branch v0.2.29-q5 --depth 1 https://github.com/qiuqing005/sub2api-ai-mod.git
 cd sub2api-ai-mod
-docker build -t sub2api-ai-mod:0.2.29-q4 .
+docker build -t sub2api-ai-mod:0.2.29-q5 .
 cd deploy
 cp -n .env.example .env
 ```
 
 1. 在 `.env` 中设置 `POSTGRES_PASSWORD`、`ADMIN_EMAIL` 和 `ADMIN_PASSWORD`。分别运行 `openssl rand -hex 32` 生成 `JWT_SECRET` 和 `TOTP_ENCRYPTION_KEY`，并妥善保存。
-2. 在 `docker-compose.yml` 中把 `services.sub2api.image` 从 `weishaw/sub2api:latest` 改为 `sub2api-ai-mod:0.2.29-q4`。仅本机访问时，在 `.env` 中设置 `BIND_HOST=127.0.0.1`。
+2. 在 `docker-compose.yml` 中把 `services.sub2api.image` 从 `weishaw/sub2api:latest` 改为 `sub2api-ai-mod:0.2.29-q5`。仅本机访问时，在 `.env` 中设置 `BIND_HOST=127.0.0.1`。
 3. 运行 `docker compose up -d`。首次启动会自动初始化 PostgreSQL、Redis 和管理员账号。
 
 </details>
 
-> **升级二改版** 请先备份数据库和配置，再从[本仓库发布页](https://github.com/qiuqing005/sub2api-ai-mod/releases)下载。面板内置更新和默认 Compose 镜像均指向上游版本。
+## 更新与回滚
+
+升级前请备份数据库和配置。**q3、q4 用户需先从[本仓库发布页](https://github.com/qiuqing005/sub2api-ai-mod/releases)手动升级一次**，保留配置和数据目录，替换程序与 `resources/` 后重启。回滚至这两个旧版本后，再次升级仍需手动操作。
+
+从 `v0.2.29-q5` 起，管理员点击面板的版本号即可检查本仓库的更新。Linux 发布版可在线更新或回滚至最近三个有对应架构安装包的旧版本。程序目录须可写，替换后需重启。前台运行时请手动重启，面板重启仅适用于配置了自动拉起的服务。回滚只替换程序，不会恢复数据库。
+
+Docker 部署请按目标标签重新构建镜像，并更新现有 Compose 配置。默认 Compose 镜像仍来自上游，容器内原地更新也不会改变镜像。
 
 ## 来源与许可
 

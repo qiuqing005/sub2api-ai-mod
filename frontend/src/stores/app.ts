@@ -266,9 +266,11 @@ export const useAppStore = defineStore('app', () => {
       hasUpdate.value = data.has_update
       buildType.value = data.build_type || 'source'
       releaseInfo.value = data.release_info || null
-      versionLoaded.value = true
+      // Retry a failed or stale GitHub check when the badge is mounted again.
+      versionLoaded.value = !data.warning && !data.pending_restart
       return data
     } catch (error) {
+      versionLoaded.value = false
       console.error('Failed to fetch version:', error)
       return null
     } finally {

@@ -23,6 +23,7 @@ export default {
     currentVersion: '当前版本',
     latestVersion: '最新版本',
     upToDate: '已是最新版本',
+    checkFailed: '检查更新失败',
     updateAvailable: '有新版本可用！',
     releaseNotes: '更新日志',
     noReleaseNotes: '暂无更新日志',
@@ -37,6 +38,10 @@ export default {
     updateComplete: '更新完成',
     updateFailed: '更新失败',
     restartRequired: '请重启服务以应用更新',
+    pendingVersion: '待重启生效 · v{version}',
+    restartManual: '直接运行 ./sub2api 时，请手动重启。面板重启会退出当前进程。',
+    restartManaged: '已配置服务退出后自动重启',
+    restartUnconfirmed: '尚未检测到目标版本，请检查服务是否已启动。',
     restartNow: '立即重启',
     restarting: '正在重启...',
     retry: '重试',
@@ -54,9 +59,10 @@ export default {
     loadVersionsFailed: '获取版本列表失败',
     rollbackSourceHint: '源码构建不支持在线回退',
     deployScript: '脚本部署',
+    deployPackage: '安装包',
     deployDocker: 'Docker',
-    dockerEditCompose: '修改 docker-compose.yml 中的镜像版本',
-    dockerRecreate: '重新创建容器'
+    dockerEditCompose: '将现有部署的 docker-compose.yml 中的镜像改为',
+    dockerRecreate: '在现有部署目录重新创建容器'
   },
 
   // Recharge / Subscription Page

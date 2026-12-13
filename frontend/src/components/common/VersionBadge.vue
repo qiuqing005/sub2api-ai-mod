@@ -10,7 +10,7 @@
             ? 'bg-amber-100 text-amber-700 hover:bg-amber-200 dark:bg-amber-900/30 dark:text-amber-400 dark:hover:bg-amber-900/50'
             : 'bg-gray-100 text-gray-600 hover:bg-gray-200 dark:bg-dark-800 dark:text-dark-400 dark:hover:bg-dark-700'
         ]"
-        :title="hasUpdate ? t('version.updateAvailable') : t('version.upToDate')"
+        :title="needRestart ? t('version.restartRequired') : versionCheckError ? t('version.checkFailed') : hasUpdate ? t('version.updateAvailable') : t('version.upToDate')"
       >
         <span v-if="currentVersion" class="font-medium">v{{ currentVersion }}</span>
         <span
@@ -44,7 +44,7 @@
             <button
               @click="refreshVersion(true)"
               class="rounded-lg p-1.5 text-gray-400 transition-colors hover:bg-gray-100 hover:text-gray-600 dark:hover:bg-dark-700 dark:hover:text-dark-200"
-              :disabled="loading"
+              :disabled="loading || needRestart || rollingBack || updating"
               :title="t('version.refresh')"
             >
               <Icon
@@ -89,7 +89,7 @@
                   <span v-else class="text-2xl font-bold text-gray-400 dark:text-dark-500">--</span>
                   <!-- Show check mark when up to date -->
                   <span
-                    v-if="!hasUpdate"
+                    v-if="!hasUpdate && !versionCheckError && !needRestart"
                     class="flex h-5 w-5 items-center justify-center rounded-full bg-green-100 dark:bg-green-900/30"
                   >
                     <svg
@@ -108,12 +108,20 @@
                 <p v-if="officialBaseline" class="mt-1 text-xs text-gray-500 dark:text-dark-400">
                   {{ t('version.officialBaseline') }}: v{{ officialBaseline }}
                 </p>
-                <p class="mt-1 text-xs text-gray-500 dark:text-dark-400">
+                <p v-if="needRestart" class="mt-1 text-xs text-amber-600 dark:text-amber-400">
+                  {{ pendingVersion ? t('version.pendingVersion', { version: pendingVersion }) : t('version.restartRequired') }}
+                </p>
+                <p v-else class="mt-1 text-xs text-gray-500 dark:text-dark-400">
                   {{
-                    hasUpdate
+                    versionCheckError
+                      ? t('version.checkFailed')
+                      : hasUpdate
                       ? t('version.latestVersion') + ': v' + latestVersion
                       : t('version.upToDate')
                   }}
+                </p>
+                <p v-if="versionCheckError && versionCheckError !== t('version.checkFailed')" class="mt-1 break-words text-xs text-red-600 dark:text-red-400">
+                  {{ versionCheckError }}
                 </p>
               </div>
 
@@ -184,10 +192,15 @@
                   </div>
                 </div>
 
-                <!-- Restart button with countdown -->
+                <p class="text-xs leading-5 text-gray-600 dark:text-dark-300">{{ t('version.restartManual') }}</p>
+                <label class="flex items-start gap-2 text-xs text-gray-600 dark:text-dark-300">
+                  <input v-model="supervised" type="checkbox" :disabled="restarting" class="mt-0.5" />
+                  {{ t('version.restartManaged') }}
+                </label>
+                <p v-if="restartFailed" class="text-xs text-red-600 dark:text-red-400">{{ t('version.restartUnconfirmed') }}</p>
                 <button
                   @click="handleRestart"
-                  :disabled="restarting"
+                  :disabled="restarting || !supervised"
                   class="flex w-full items-center justify-center gap-2 rounded-lg bg-green-500 px-4 py-2 text-sm font-medium text-white transition-colors hover:bg-green-600 disabled:cursor-not-allowed disabled:opacity-50"
                 >
                   <svg
@@ -524,7 +537,7 @@
                               {{ t('version.manualRollbackCommand') }}
                             </p>
 
-                            <!-- Terminal-style block with deploy-method tabs -->
+                            <!-- Package downloads and local image build -->
                             <div
                               class="overflow-hidden rounded-lg border border-gray-200 dark:border-dark-600"
                             >
@@ -561,7 +574,10 @@
                                   {{ copied ? t('version.copied') : t('version.copyCommand') }}
                                 </button>
                               </div>
-                              <code
+                              <div v-if="manualTab === 'package' && rollbackPackageUrls" class="space-y-2 bg-gray-50 p-2.5 text-xs dark:bg-dark-900">
+                                <a v-for="item in rollbackPackageUrls" :key="item.arch" :href="item.url" target="_blank" rel="noopener noreferrer" class="block break-all text-primary-600 hover:underline dark:text-primary-400">Linux {{ item.arch }}</a>
+                              </div>
+                              <code v-else
                                 class="block select-all whitespace-pre-wrap break-all bg-gray-50 p-2.5 font-mono text-[10px] leading-relaxed text-gray-600 dark:bg-dark-900 dark:text-dark-300"
                                 >{{ activeManualCommand }}</code
                               >
@@ -654,9 +670,7 @@ import {
 import { useClipboard } from '@/composables/useClipboard'
 import Icon from '@/components/icons/Icon.vue'
 
-const GITHUB_REPO = 'Wei-Shaw/sub2api'
-// Docker Hub image published by CI (tags carry no "v" prefix, e.g. weishaw/sub2api:0.1.146)
-const DOCKER_IMAGE = 'weishaw/sub2api'
+const GITHUB_REPO = 'qiuqing005/sub2api-ai-mod'
 
 const { t } = useI18n()
 
@@ -680,11 +694,15 @@ const latestVersion = computed(() => appStore.latestVersion)
 const hasUpdate = computed(() => appStore.hasUpdate)
 const releaseInfo = computed(() => appStore.releaseInfo)
 const buildType = computed(() => appStore.buildType)
+const versionCheckError = ref('')
 
 // Update process states (local to this component)
 const updating = ref(false)
 const restarting = ref(false)
 const needRestart = ref(false)
+const supervised = ref(false)
+const restartFailed = ref(false)
+const pendingVersion = ref('')
 const updateError = ref('')
 const updateSuccess = ref(false)
 const restartCountdown = ref(0)
@@ -702,34 +720,45 @@ const rollbackError = ref('')
 
 const { copied, copyToClipboard } = useClipboard()
 
-// Manual rollback methods differ by deployment: script installs use install.sh,
-// docker deployments pin the image tag instead
-const manualTab = ref<'script' | 'docker'>('script')
+const manualTab = ref<'package' | 'docker'>('package')
 
 const manualTabs = computed(() => [
-  { key: 'script' as const, label: t('version.deployScript') },
+  { key: 'package' as const, label: t('version.deployPackage') },
   { key: 'docker' as const, label: t('version.deployDocker') }
 ])
 
-const scriptRollbackCommand = computed(() => {
-  if (!selectedRollbackVersion.value) return ''
-  const tag = `v${selectedRollbackVersion.value}`
-  return `curl -sSL https://raw.githubusercontent.com/${GITHUB_REPO}/${tag}/deploy/install.sh | sudo bash -s -- rollback ${tag}`
+const safeRollbackVersion = computed(() =>
+  /^\d+\.\d+\.\d+(?:-q[1-9]\d*)?$/.test(selectedRollbackVersion.value)
+    ? selectedRollbackVersion.value
+    : ''
+)
+
+const rollbackPackageUrls = computed(() => {
+  const version = safeRollbackVersion.value
+  if (!version) return null
+  return ['amd64', 'arm64'].map((arch) => ({
+    arch,
+    url: `https://github.com/${GITHUB_REPO}/releases/download/v${version}/sub2api_${version}_linux_${arch}.tar.gz`
+  }))
 })
 
 const dockerRollbackCommand = computed(() => {
-  if (!selectedRollbackVersion.value) return ''
+  const version = safeRollbackVersion.value
+  if (!version) return ''
   return [
-    `# ${t('version.dockerEditCompose')}`,
-    `image: ${DOCKER_IMAGE}:${selectedRollbackVersion.value}`,
+    `git clone --branch v${version} --depth 1 https://github.com/${GITHUB_REPO}.git`,
+    'cd sub2api-ai-mod',
+    `docker build -t sub2api-ai-mod:${version} .`,
     '',
+    `# ${t('version.dockerEditCompose')}`,
+    `# image: sub2api-ai-mod:${version}`,
     `# ${t('version.dockerRecreate')}`,
-    'docker compose up -d'
+    '# docker compose up -d'
   ].join('\n')
 })
 
 const activeManualCommand = computed(() =>
-  manualTab.value === 'docker' ? dockerRollbackCommand.value : scriptRollbackCommand.value
+  manualTab.value === 'docker' ? dockerRollbackCommand.value : (rollbackPackageUrls.value || []).map(item => item.url).join('\n')
 )
 
 // Only show update check for release builds (binary/docker deployment)
@@ -744,7 +773,7 @@ function closeDropdown() {
 }
 
 async function refreshVersion(force = true) {
-  if (!isAdmin.value) return
+  if (!isAdmin.value || loading.value || needRestart.value || rollingBack.value || updating.value) return
 
   // Reset update states when refreshing
   updateError.value = ''
@@ -752,11 +781,21 @@ async function refreshVersion(force = true) {
   needRestart.value = false
   resetRollbackState()
 
-  await appStore.fetchVersion(force)
+  try {
+    const result = await appStore.fetchVersion(force)
+    versionCheckError.value = result ? (result.warning || '') : t('version.checkFailed')
+    if (result?.pending_restart) {
+      pendingVersion.value = result.pending_version || ''
+      updateSuccess.value = true
+      needRestart.value = true
+    }
+  } catch {
+    versionCheckError.value = t('version.checkFailed')
+  }
 }
 
 async function handleUpdate() {
-  if (updating.value) return
+  if (updating.value || needRestart.value) return
 
   updating.value = true
   updateError.value = ''
@@ -764,6 +803,7 @@ async function handleUpdate() {
 
   try {
     const result = await performUpdate()
+    pendingVersion.value = latestVersion.value
     successKind.value = 'update'
     updateSuccess.value = true
     needRestart.value = result.need_restart
@@ -783,7 +823,7 @@ function resetRollbackState() {
   rollbackVersionsError.value = ''
   selectedRollbackVersion.value = ''
   rollbackError.value = ''
-  manualTab.value = 'script'
+  manualTab.value = 'package'
 }
 
 async function toggleRollbackPanel() {
@@ -831,13 +871,14 @@ function formatPublishedAt(publishedAt: string): string {
 
 async function handleRollback() {
   if (!isAdmin.value) return
-  if (rollingBack.value || !selectedRollbackVersion.value) return
+  if (rollingBack.value || needRestart.value || !safeRollbackVersion.value) return
 
   rollingBack.value = true
   rollbackError.value = ''
 
   try {
     const result = await rollbackAPI(selectedRollbackVersion.value)
+    pendingVersion.value = selectedRollbackVersion.value
     successKind.value = 'rollback'
     updateSuccess.value = true
     needRestart.value = result.need_restart
@@ -853,8 +894,9 @@ async function handleRollback() {
 }
 
 async function handleRestart() {
-  if (restarting.value) return
+  if (restarting.value || !supervised.value || !needRestart.value) return
 
+  restartFailed.value = false
   restarting.value = true
   restartCountdown.value = 8
 
@@ -883,14 +925,17 @@ async function checkServiceAndReload() {
 
   for (let i = 0; i < maxRetries; i++) {
     try {
-      const response = await fetch('/health', {
+      const response = await fetch(`/api/v1/settings/public?restart=${Date.now()}`, {
         method: 'GET',
-        cache: 'no-cache'
+        cache: 'no-store',
+        signal: AbortSignal.timeout(4000)
       })
       if (response.ok) {
-        // Service is back, reload page
-        window.location.reload()
-        return
+        const version = (await response.json())?.data?.version
+        if (version && (pendingVersion.value ? version === pendingVersion.value : version !== currentVersion.value)) {
+          window.location.reload()
+          return
+        }
       }
     } catch {
       // Service not ready yet
@@ -901,8 +946,8 @@ async function checkServiceAndReload() {
     }
   }
 
-  // After retries, reload anyway
-  window.location.reload()
+  restarting.value = false
+  restartFailed.value = true
 }
 
 function handleClickOutside(event: MouseEvent) {
@@ -916,7 +961,7 @@ function handleClickOutside(event: MouseEvent) {
 onMounted(() => {
   if (isAdmin.value) {
     // Use cached version if available, otherwise fetch
-    appStore.fetchVersion(false)
+    refreshVersion(false)
   }
   document.addEventListener('click', handleClickOutside)
 })

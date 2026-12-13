@@ -18,6 +18,8 @@ export interface VersionInfo {
   release_info?: ReleaseInfo
   cached: boolean
   warning?: string
+  pending_restart?: boolean
+  pending_version?: string
   build_type: string // "source" for manual builds, "release" for CI builds
 }
 

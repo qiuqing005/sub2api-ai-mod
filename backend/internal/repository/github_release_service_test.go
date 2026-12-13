@@ -133,6 +133,22 @@ func TestGitHubReleaseClientDoesNotAuthorizeDownloads(t *testing.T) {
 	}
 }
 
+func TestGitHubReleaseClientAssetRedirect(t *testing.T) {
+	check := githubAssetRedirect(nil)
+	for _, target := range []string{"https://release-assets.githubusercontent.com/a?b=c", "https://objects.githubusercontent.com/a"} {
+		req, err := http.NewRequest(http.MethodGet, target, nil)
+		require.NoError(t, err)
+		require.NoError(t, check(req, nil))
+		require.Error(t, check(req, make([]*http.Request, 10)))
+	}
+	for _, target := range []string{"http://objects.githubusercontent.com/a", "https://github.com/other/repo",
+		"https://objects.githubusercontent.com.example.com/a", "https://user@release-assets.githubusercontent.com/a"} {
+		req, err := http.NewRequest(http.MethodGet, target, nil)
+		require.NoError(t, err)
+		require.Error(t, check(req, nil))
+	}
+}
+
 type githubReleaseRoundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f githubReleaseRoundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {

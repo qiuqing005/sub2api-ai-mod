@@ -61,11 +61,26 @@ func NewGitHubReleaseClient(proxyURL string, allowDirectOnProxyError bool) servi
 		downloadClient = &http.Client{Timeout: 10 * time.Minute}
 	}
 	downloadClient = cloneHTTPClient(downloadClient)
+	downloadClient.CheckRedirect = githubAssetRedirect(downloadClient.CheckRedirect)
 
 	return &githubReleaseClient{
 		httpClient:         apiClient,
 		downloadHTTPClient: downloadClient,
 		updateGitHubToken:  os.Getenv("UPDATE_GITHUB_TOKEN"),
+	}
+}
+
+func githubAssetRedirect(previous func(*http.Request, []*http.Request) error) func(*http.Request, []*http.Request) error {
+	return func(req *http.Request, via []*http.Request) error {
+		u := req.URL
+		if len(via) >= 10 || u.Scheme != "https" || u.User != nil ||
+			(u.Host != "release-assets.githubusercontent.com" && u.Host != "objects.githubusercontent.com") {
+			return fmt.Errorf("unexpected GitHub release redirect")
+		}
+		if previous != nil {
+			return previous(req, via)
+		}
+		return nil
 	}
 }
 

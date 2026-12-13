@@ -10,13 +10,15 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
@@ -24,17 +26,14 @@ import (
 
 var (
 	ErrNoUpdateAvailable         = infraerrors.Conflict("ALREADY_UP_TO_DATE", "no update available; current version is latest")
+	ErrUpdatePendingRestart      = infraerrors.Conflict("UPDATE_PENDING_RESTART", "restart the service before another update or rollback")
 	ErrRollbackVersionNotAllowed = infraerrors.BadRequest("ROLLBACK_VERSION_NOT_ALLOWED", "version is not in the allowed rollback list")
 )
 
 const (
-	updateCacheKey = "update_check_cache"
 	updateCacheTTL = 1200 // 20 minutes
-	githubRepo     = "Wei-Shaw/sub2api"
-
-	// Security: allowed download domains for updates
-	allowedDownloadHost = "github.com"
-	allowedAssetHost    = "objects.githubusercontent.com"
+	githubRepo     = "qiuqing005/sub2api-ai-mod"
+	releasesURL    = "https://github.com/" + githubRepo + "/releases"
 
 	// Security: max download size (500MB)
 	maxDownloadSize = 500 * 1024 * 1024
@@ -44,6 +43,9 @@ const (
 	// Fetch a few extra releases so filtering (current/newer/prerelease) still leaves enough candidates
 	rollbackFetchPageSize = 15
 )
+
+// Bound each component so it can also be compared on 32-bit builds.
+var releaseVersionPattern = regexp.MustCompile(`^[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}(-q[1-9][0-9]{0,8})?$`)
 
 // UpdateCache defines cache operations for update service
 type UpdateCache interface {
@@ -65,6 +67,8 @@ type UpdateService struct {
 	githubClient   GitHubReleaseClient
 	currentVersion string
 	buildType      string // "source" for manual builds, "release" for CI builds
+	installMu      sync.Mutex
+	pendingVersion atomic.Pointer[string] // non-nil after replacement, until this process exits
 }
 
 // NewUpdateService creates a new UpdateService
@@ -86,6 +90,8 @@ type UpdateInfo struct {
 	Cached         bool         `json:"cached"`
 	Warning        string       `json:"warning,omitempty"`
 	BuildType      string       `json:"build_type"` // "source" or "release"
+	PendingRestart bool         `json:"pending_restart,omitempty"`
+	PendingVersion string       `json:"pending_version,omitempty"`
 }
 
 // ReleaseInfo contains GitHub release details
@@ -131,6 +137,10 @@ type GitHubAsset struct {
 
 // CheckUpdate checks for available updates
 func (s *UpdateService) CheckUpdate(ctx context.Context, force bool) (*UpdateInfo, error) {
+	if pending := s.pendingVersion.Load(); pending != nil {
+		return &UpdateInfo{CurrentVersion: s.currentVersion, LatestVersion: s.currentVersion,
+			BuildType: s.buildType, PendingRestart: true, PendingVersion: *pending}, nil
+	}
 	// Try cache first
 	if !force {
 		if cached, err := s.getFromCache(ctx); err == nil && cached != nil {
@@ -163,48 +173,65 @@ func (s *UpdateService) CheckUpdate(ctx context.Context, force bool) (*UpdateInf
 // PerformUpdate downloads and applies the update
 // Uses atomic file replacement pattern for safe in-place updates
 func (s *UpdateService) PerformUpdate(ctx context.Context) error {
-	info, err := s.CheckUpdate(ctx, true)
+	if s.pendingVersion.Load() != nil {
+		return ErrUpdatePendingRestart
+	}
+	// Installs need fresh data. An unavailable release must not be reported
+	// as "already up to date" or fall back to an older cached binary.
+	info, err := s.fetchLatestRelease(ctx)
 	if err != nil {
 		return err
 	}
-
-	if !info.HasUpdate {
+	s.saveToCache(ctx, info)
+	if !info.HasUpdate || info.ReleaseInfo == nil {
 		return ErrNoUpdateAvailable
 	}
 
-	return s.applyReleaseAssets(ctx, info.ReleaseInfo.Assets)
+	return s.applyReleaseAssets(ctx, info.LatestVersion, info.ReleaseInfo.Assets)
 }
 
-// applyReleaseAssets downloads the platform archive from the given release assets,
-// verifies its checksum, and atomically swaps the running binary.
-// Shared by PerformUpdate (latest) and RollbackToVersion (specific older version).
-func (s *UpdateService) applyReleaseAssets(ctx context.Context, releaseAssets []Asset) error {
-	// Find matching archive and checksum for current platform
-	archiveName := s.getArchiveName()
-	var downloadURL string
+// Pin both the repository and tag. A matching filename or github.com host
+// alone could also refer to a different fork.
+func platformAssets(version string, assets []Asset) (Asset, string, error) {
+	if !releaseVersionPattern.MatchString(version) {
+		return Asset{}, "", fmt.Errorf("invalid release version")
+	}
+	name := fmt.Sprintf("sub2api_%s_%s_%s.tar.gz", version, runtime.GOOS, runtime.GOARCH)
+	prefix := releasesURL + "/download/v" + version + "/"
+	var archive Asset
 	var checksumURL string
-
-	for _, asset := range releaseAssets {
-		if strings.Contains(asset.Name, archiveName) && !strings.HasSuffix(asset.Name, ".txt") {
-			downloadURL = asset.DownloadURL
+	for _, asset := range assets {
+		if asset.Name != name && asset.Name != "checksums.txt" {
+			continue
 		}
-		if asset.Name == "checksums.txt" {
+		if asset.DownloadURL != prefix+asset.Name {
+			return Asset{}, "", fmt.Errorf("unexpected release URL for %s", asset.Name)
+		}
+		if asset.Name == name {
+			if archive.Name != "" || asset.Size <= 0 || asset.Size > maxDownloadSize {
+				return Asset{}, "", fmt.Errorf("invalid release archive for %s", version)
+			}
+			archive = asset
+		} else {
 			checksumURL = asset.DownloadURL
 		}
 	}
-
-	if downloadURL == "" {
-		return fmt.Errorf("no compatible release found for %s/%s", runtime.GOOS, runtime.GOARCH)
+	if archive.Name == "" {
+		return Asset{}, "", fmt.Errorf("no compatible release found for %s/%s", runtime.GOOS, runtime.GOARCH)
 	}
+	return archive, checksumURL, nil
+}
 
-	// SECURITY: Validate download URL is from trusted domain
-	if err := validateDownloadURL(downloadURL); err != nil {
-		return fmt.Errorf("invalid download URL: %w", err)
+// Shared by upgrades and explicit rollbacks, including cached results.
+func (s *UpdateService) applyReleaseAssets(ctx context.Context, version string, assets []Asset) error {
+	s.installMu.Lock()
+	defer s.installMu.Unlock()
+	if s.pendingVersion.Load() != nil {
+		return ErrUpdatePendingRestart
 	}
-	if checksumURL != "" {
-		if err := validateDownloadURL(checksumURL); err != nil {
-			return fmt.Errorf("invalid checksum URL: %w", err)
-		}
+	archive, checksumURL, err := platformAssets(version, assets)
+	if err != nil {
+		return err
 	}
 
 	// Get current executable path
@@ -228,9 +255,12 @@ func (s *UpdateService) applyReleaseAssets(ctx context.Context, releaseAssets []
 	defer func() { _ = os.RemoveAll(tempDir) }()
 
 	// Download archive
-	archivePath := filepath.Join(tempDir, filepath.Base(downloadURL))
-	if err := s.downloadFile(ctx, downloadURL, archivePath); err != nil {
+	archivePath := filepath.Join(tempDir, archive.Name)
+	if err := s.githubClient.DownloadFile(ctx, archive.DownloadURL, archivePath, archive.Size); err != nil {
 		return fmt.Errorf("download failed: %w", err)
+	}
+	if st, err := os.Stat(archivePath); err != nil || st.Size() != archive.Size {
+		return fmt.Errorf("incomplete release download")
 	}
 
 	// Verify checksum if available
@@ -274,13 +304,18 @@ func (s *UpdateService) applyReleaseAssets(ctx context.Context, releaseAssets []
 		return fmt.Errorf("replace failed (restored backup): %w", err)
 	}
 
-	// Success - backup file is kept for rollback capability
-	// It will be cleaned up on next successful update
+	// On Linux os.Executable now resolves to the renamed backup.
+	s.pendingVersion.Store(&version)
 	return nil
 }
 
 // Rollback restores the previous version
 func (s *UpdateService) Rollback() error {
+	s.installMu.Lock()
+	defer s.installMu.Unlock()
+	if s.pendingVersion.Load() != nil {
+		return ErrUpdatePendingRestart
+	}
 	exePath, err := os.Executable()
 	if err != nil {
 		return fmt.Errorf("failed to get executable path: %w", err)
@@ -299,7 +334,7 @@ func (s *UpdateService) Rollback() error {
 	if err := os.Rename(backupFile, exePath); err != nil {
 		return fmt.Errorf("rollback failed: %w", err)
 	}
-
+	s.pendingVersion.Store(new(string))
 	return nil
 }
 
@@ -327,6 +362,9 @@ func (s *UpdateService) ListRollbackVersions(ctx context.Context) ([]RollbackVer
 // The target must be one of the versions returned by ListRollbackVersions;
 // anything else (including the current version) is rejected.
 func (s *UpdateService) RollbackToVersion(ctx context.Context, version string) error {
+	if s.pendingVersion.Load() != nil {
+		return ErrUpdatePendingRestart
+	}
 	target := strings.TrimPrefix(strings.TrimSpace(version), "v")
 	if target == "" {
 		return ErrRollbackVersionNotAllowed
@@ -348,16 +386,26 @@ func (s *UpdateService) RollbackToVersion(ctx context.Context, version string) e
 		return ErrRollbackVersionNotAllowed
 	}
 
-	assets := make([]Asset, len(match.Assets))
-	for i, a := range match.Assets {
-		assets[i] = Asset{
-			Name:        a.Name,
-			DownloadURL: a.BrowserDownloadURL,
-			Size:        a.Size,
-		}
-	}
+	return s.applyReleaseAssets(ctx, target, match.assets())
+}
 
-	return s.applyReleaseAssets(ctx, assets)
+func (r *GitHubRelease) assets() []Asset {
+	assets := make([]Asset, 0, len(r.Assets))
+	for _, a := range r.Assets {
+		assets = append(assets, Asset{Name: a.Name, DownloadURL: a.BrowserDownloadURL, Size: a.Size})
+	}
+	return assets
+}
+
+func forkReleaseVersion(r *GitHubRelease) string {
+	if r == nil || r.Draft || r.Prerelease || !strings.HasPrefix(r.TagName, "v") {
+		return ""
+	}
+	v := strings.TrimPrefix(r.TagName, "v")
+	if !releaseVersionPattern.MatchString(v) || r.HTMLURL != releasesURL+"/tag/"+r.TagName {
+		return ""
+	}
+	return v
 }
 
 // fetchRollbackCandidates fetches recent releases and keeps the newest
@@ -371,15 +419,15 @@ func (s *UpdateService) fetchRollbackCandidates(ctx context.Context) ([]*GitHubR
 	seen := make(map[string]bool, len(releases))
 	candidates := make([]*GitHubRelease, 0, maxRollbackVersions)
 	for _, r := range releases {
-		if r == nil || r.Draft || r.Prerelease {
-			continue
-		}
-		v := strings.TrimPrefix(r.TagName, "v")
+		v := forkReleaseVersion(r)
 		if v == "" || seen[v] {
 			continue
 		}
 		// Only versions strictly older than current (also excludes current itself)
 		if compareVersions(v, s.currentVersion) >= 0 {
+			continue
+		}
+		if _, _, err := platformAssets(v, r.assets()); err != nil {
 			continue
 		}
 		seen[v] = true
@@ -405,14 +453,14 @@ func (s *UpdateService) fetchLatestRelease(ctx context.Context) (*UpdateInfo, er
 		return nil, err
 	}
 
-	latestVersion := strings.TrimPrefix(release.TagName, "v")
-
-	assets := make([]Asset, len(release.Assets))
-	for i, a := range release.Assets {
-		assets[i] = Asset{
-			Name:        a.Name,
-			DownloadURL: a.BrowserDownloadURL,
-			Size:        a.Size,
+	latestVersion := forkReleaseVersion(release)
+	if latestVersion == "" {
+		return nil, fmt.Errorf("invalid release from %s", githubRepo)
+	}
+	assets := release.assets()
+	if s.buildType == "release" && compareVersions(s.currentVersion, latestVersion) < 0 {
+		if _, _, err := platformAssets(latestVersion, assets); err != nil {
+			return nil, err
 		}
 	}
 
@@ -430,42 +478,6 @@ func (s *UpdateService) fetchLatestRelease(ctx context.Context) (*UpdateInfo, er
 		Cached:    false,
 		BuildType: s.buildType,
 	}, nil
-}
-
-func (s *UpdateService) downloadFile(ctx context.Context, downloadURL, dest string) error {
-	return s.githubClient.DownloadFile(ctx, downloadURL, dest, maxDownloadSize)
-}
-
-func (s *UpdateService) getArchiveName() string {
-	osName := runtime.GOOS
-	arch := runtime.GOARCH
-	return fmt.Sprintf("%s_%s", osName, arch)
-}
-
-// validateDownloadURL checks if the URL is from an allowed domain
-// SECURITY: This prevents SSRF and ensures downloads only come from trusted GitHub domains
-func validateDownloadURL(rawURL string) error {
-	parsedURL, err := url.Parse(rawURL)
-	if err != nil {
-		return fmt.Errorf("invalid URL: %w", err)
-	}
-
-	// Must be HTTPS
-	if parsedURL.Scheme != "https" {
-		return fmt.Errorf("only HTTPS URLs are allowed")
-	}
-
-	// Check against allowed hosts
-	host := parsedURL.Host
-	// GitHub release URLs can be from github.com or objects.githubusercontent.com
-	if host != allowedDownloadHost &&
-		!strings.HasSuffix(host, "."+allowedDownloadHost) &&
-		host != allowedAssetHost &&
-		!strings.HasSuffix(host, "."+allowedAssetHost) {
-		return fmt.Errorf("download from untrusted host: %s", host)
-	}
-
-	return nil
 }
 
 func (s *UpdateService) verifyChecksum(ctx context.Context, filePath, checksumURL string) error {
@@ -611,6 +623,15 @@ func (s *UpdateService) getFromCache(ctx context.Context) (*UpdateInfo, error) {
 	if time.Now().Unix()-cached.Timestamp > updateCacheTTL {
 		return nil, fmt.Errorf("cache expired")
 	}
+	if !releaseVersionPattern.MatchString(cached.Latest) || cached.ReleaseInfo == nil ||
+		cached.ReleaseInfo.HTMLURL != releasesURL+"/tag/v"+cached.Latest {
+		return nil, fmt.Errorf("invalid cached release for %s", githubRepo)
+	}
+	if s.buildType == "release" && compareVersions(s.currentVersion, cached.Latest) < 0 {
+		if _, _, err := platformAssets(cached.Latest, cached.ReleaseInfo.Assets); err != nil {
+			return nil, err
+		}
+	}
 
 	return &UpdateInfo{
 		CurrentVersion: s.currentVersion,
@@ -637,12 +658,12 @@ func (s *UpdateService) saveToCache(ctx context.Context, info *UpdateInfo) {
 	_ = s.cache.SetUpdateInfo(ctx, string(data), time.Duration(updateCacheTTL)*time.Second)
 }
 
-// compareVersions compares two semantic versions
+// Compare the upstream base first, then the numeric fork revision (q10 > q9).
 func compareVersions(current, latest string) int {
 	currentParts := parseVersion(current)
 	latestParts := parseVersion(latest)
 
-	for i := 0; i < 3; i++ {
+	for i := range currentParts {
 		if currentParts[i] < latestParts[i] {
 			return -1
 		}
@@ -653,13 +674,15 @@ func compareVersions(current, latest string) int {
 	return 0
 }
 
-func parseVersion(v string) [3]int {
-	v = strings.TrimPrefix(v, "v")
-	if idx := strings.IndexByte(v, '-'); idx != -1 {
-		v = v[:idx]
+func parseVersion(v string) [4]int {
+	base, revision, _ := strings.Cut(strings.TrimPrefix(v, "v"), "-")
+	var result [4]int
+	if number, ok := strings.CutPrefix(revision, "q"); ok {
+		if n, err := strconv.Atoi(number); err == nil && n > 0 {
+			result[3] = n
+		}
 	}
-	parts := strings.Split(v, ".")
-	result := [3]int{0, 0, 0}
+	parts := strings.Split(base, ".")
 	for i := 0; i < len(parts) && i < 3; i++ {
 		if parsed, err := strconv.Atoi(parts[i]); err == nil {
 			result[i] = parsed

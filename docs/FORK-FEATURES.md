@@ -1,6 +1,11 @@
 # Sub2API 二改功能清单
 
-[0.2.29-q4](../backend/cmd/server/VERSION) · 基于官方 v0.2.29 · [功能来源与致谢](FORK-SOURCES.md)
+[0.2.29-q5](../backend/cmd/server/VERSION) · 基于官方 v0.2.29 · [功能来源与致谢](FORK-SOURCES.md)
+
+## 版本管理
+
+- 从本仓库检查更新、下载 Linux 安装包和回滚，按数字比较 `-q` 修订号
+- 仅列出有当前架构安装包的旧版本，提供按标签构建 Docker 镜像的命令
 
 ## 路由与协议
 
