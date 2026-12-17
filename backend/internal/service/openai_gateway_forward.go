@@ -27,6 +27,11 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 // ForwardWithStreamCommit runs onCommit synchronously after the first visible
 // HTTP Responses flush, when neither a reset nor an account switch can replay.
 func (s *OpenAIGatewayService) ForwardWithStreamCommit(ctx context.Context, c *gin.Context, account *Account, body []byte, onCommit func()) (*OpenAIForwardResult, error) {
+	return s.ForwardWithIngress(ctx, c, account, body, onCommit, nil)
+}
+
+// ForwardWithIngress copies read-only routing fields, never a patched view.
+func (s *OpenAIGatewayService) ForwardWithIngress(ctx context.Context, c *gin.Context, account *Account, body []byte, onCommit func(), fields *OpenAIResponsesIngress) (*OpenAIForwardResult, error) {
 	ingress := body
 	BeginOpsGatewayLatencyObservation(c)
 	beginUpstreamResponseModelObservation(c)
@@ -38,7 +43,12 @@ func (s *OpenAIGatewayService) ForwardWithStreamCommit(ctx context.Context, c *g
 		SetActualOpenAIUpstreamEndpoint(c, "/v1/chat/completions")
 	}
 	if account.IsOpenAI() {
-		requested := gjson.GetBytes(body, "model").String()
+		var requested string
+		if fields != nil && fields.ModelValid && fields.view.matches(body) {
+			requested = fields.Model
+		} else {
+			requested = gjson.GetBytes(body, "model").String()
+		}
 		compact := isOpenAIResponsesCompactPath(c) && !shouldForwardOpenAIResponsesViaRawChatCompletions(account)
 		model := resolveOpenAIAccountUpstreamModelForRequest(account, requested, compact)
 		if compact {
@@ -58,7 +68,7 @@ func (s *OpenAIGatewayService) ForwardWithStreamCommit(ctx context.Context, c *g
 		}
 		body = normalized
 	}
-	filteredBody, filterErr := filterOpenAIResponsesNoneReasoningEffortForAccount(account, body)
+	filteredBody, filterErr := filterOpenAIResponsesNoneReasoningEffort(account, body, fields)
 	if filterErr != nil {
 		return nil, filterErr
 	}
@@ -67,7 +77,11 @@ func (s *OpenAIGatewayService) ForwardWithStreamCommit(ctx context.Context, c *g
 	clearOpenAIResponsesClientToolMapping(c)
 	clearOpenAIResponsesNamespaceNames(c)
 	setCodexToolNameReverse(c, nil)
-	rememberOpenAIResponsesClientInstructions(c, body)
+	if fields != nil && fields.view.matches(body) {
+		rememberOpenAIInstructionsRaw(c, fields.view.InstructionsRaw)
+	} else {
+		rememberOpenAIResponsesClientInstructions(c, body)
+	}
 	if _, err := s.prepareCodexAccountIdentitySource(ctx, c, account); err != nil {
 		return nil, err
 	}
@@ -117,7 +131,9 @@ func (s *OpenAIGatewayService) ForwardWithStreamCommit(ctx context.Context, c *g
 	}
 	bodyValidated := isOpenAIRequestBodyJSONValidated(c)
 	var requestView openAIRequestView
-	if len(body) >= largeOpenAIRequestBytes && account.UsesOpenAICodexProtocol() &&
+	if fields != nil && fields.view.matches(body) && bodyValidated && account.UsesOpenAICodexProtocol() {
+		requestView = fields.view
+	} else if len(body) >= largeOpenAIRequestBytes && account.UsesOpenAICodexProtocol() &&
 		parseRawJSONView(body).IsObject() && (bodyValidated || gjson.ValidBytes(body)) {
 		requestView = newOpenAIRequestView(body)
 		bodyValidated = true
@@ -286,7 +302,7 @@ func (s *OpenAIGatewayService) ForwardWithStreamCommit(ctx context.Context, c *g
 	SetActualOpenAIUpstreamEndpoint(c, openAIResponsesUpstreamEndpoint)
 	var toolMemory bool
 	if account.IsOpenAI() && (account.IsOpenAIApiKey() || account.TargetsChatGPTCodexUpstream()) {
-		normalizedReasoningBody, reasoningChanged, reasoningErr := normalizeOpenAIResponsesReasoningContentReplayWithInput(body, requestView.Input)
+		normalizedReasoningBody, reasoningChanged, reasoningErr := normalizeOpenAIResponsesReasoningReplay(body, requestView.Input, fields)
 		if reasoningErr != nil {
 			return nil, fmt.Errorf("normalize OpenAI Responses reasoning content replay: %w", reasoningErr)
 		}
@@ -297,13 +313,14 @@ func (s *OpenAIGatewayService) ForwardWithStreamCommit(ctx context.Context, c *g
 			reqModel, reqStream, promptCacheKey = requestView.Model, requestView.Stream, requestView.PromptCacheKey
 			originalModel = reqModel
 		}
-		// Isolated 8 MiB tool results showed higher peak RSS on Linux.
+		// Keep smaller isolated requests on the original path. A full 8 MiB
+		// tool result can now stay borrowed even when it contains escapes.
 		toolMemory = len(body) >= segmentMinBytes && account.Type == AccountTypeOAuth && extensionEnabled(extToolMemory) &&
 			bodyValidated && requestView.streamIsTrue && !compactPath && !responsesLite &&
 			wsDecision.Transport != OpenAIUpstreamTransportResponsesWebsocketV2 && requestView.matches(ingress) &&
 			(requestView.toolEnvelope || bytes.Contains(body, []byte(`"function_call_output"`))) &&
-			(len(body) > segmentToolSharedOnlyBytes || httputil.HasOtherBodyReservations(ctx))
-		sanitizedBody, changed, sanitizeErr := sanitizeOpenAIResponsesInputIDs(body, requestView.Input, toolMemory)
+			(len(body) >= segmentToolStandaloneMin || httputil.HasOtherBodyReservations(ctx))
+		sanitizedBody, changed, sanitizeErr := sanitizeOpenAIResponsesInputIDsWithIngress(body, requestView.Input, toolMemory, fields)
 		if sanitizeErr != nil {
 			return nil, fmt.Errorf("sanitize OpenAI Responses input item IDs: %w", sanitizeErr)
 		}
@@ -659,14 +676,10 @@ func (s *OpenAIGatewayService) ForwardWithStreamCommit(ctx context.Context, c *g
 			segmentedResponsesEnabled(account, len(body)) && requestView.segmentEditsAllowed() &&
 			(requestView.HasPatches() || !requestView.StoreIsFalse) &&
 			!s.pluginManager.ShouldRouteOpenAIOAuth(account) && !c.GetBool(openAINativeCompactionV2Key) &&
-			openAIResponsesRequestPathSuffix(c) == "" && openAIImagesWireTarget(ctx) == "" &&
-			canReuseOpenAIJSONWire(body) {
-			decoded, decodeErr := decodeOpenAIHTTPHistoryForSegments(requestView.body, allowTools)
-			if decodeErr != nil {
-				return nil, decodeErr
-			}
-			segmentCandidate = plainResponsesText(decoded) || (allowTools && plainResponsesTools(decoded))
-			if segmentCandidate || allowTools {
+			openAIResponsesRequestPathSuffix(c) == "" && openAIImagesWireTarget(ctx) == "" {
+			decoded, eligible := decodeOpenAISegmentCandidate(requestView.body, allowTools)
+			segmentCandidate = eligible
+			if decoded != nil {
 				// The wire validator ruled out duplicate keys and invalid UTF-8.
 				// Mirror only the three scalar edits admitted by segmentEditsAllowed.
 				// A shape miss still uses the normal patch writer, but does not
@@ -831,7 +844,7 @@ func (s *OpenAIGatewayService) ForwardWithStreamCommit(ctx context.Context, c *g
 		!account.IsOpenAIApiKey() && requestView.HasPreviousResponseID {
 		markPatchDelete("previous_response_id")
 	}
-	if openAIRequestBodyMayContainEmptyBase64InputImage(body) {
+	if openAIRequestBodyMayContainEmptyImage(body, fields) {
 		decoded, decodeErr := ensureReqBody()
 		if decodeErr != nil {
 			return nil, decodeErr
@@ -923,6 +936,12 @@ func (s *OpenAIGatewayService) ForwardWithStreamCommit(ctx context.Context, c *g
 			decoded, decodeErr := ensureReqBody()
 			if decodeErr != nil {
 				return nil, decodeErr
+			}
+			// A late account or policy change can still force a full rewrite.
+			if segmentCandidate {
+				if err := materializeHistoryText(decoded); err != nil {
+					return nil, fmt.Errorf("decode segmented history: %w", err)
+				}
 			}
 			var marshalErr error
 			body, marshalErr = marshalOpenAIRequestBody(decoded, len(body))
@@ -1907,8 +1926,14 @@ func (s *OpenAIGatewayService) buildUpstreamRequestWithSegments(ctx context.Cont
 		// 桥的判定：/v1/messages 入口置位的上下文键，或请求体里的桥标记（两层 sub2api 串联时前一层的桥
 		// 请求直连到这里的 /v1/responses）。双开账号不按请求体嗅探：真客户端每条 /responses 都无条件带
 		// originator / version，出站身份不能随请求体内容（<todo-guard> 字面量、anthropic-* 缓存键）变形。
-		compatMessagesBridge := isOpenAICompatMessagesBridgeContext(c) ||
-			(!codexDeviceWireProfileEnabled(c, account) && isOpenAICompatMessagesBridgeBody(body))
+		compatMessagesBridge := isOpenAICompatMessagesBridgeContext(c)
+		if !compatMessagesBridge && !codexDeviceWireProfileEnabled(c, account) {
+			if segments != nil {
+				compatMessagesBridge = segments.hasBridgeMarker()
+			} else {
+				compatMessagesBridge = isOpenAICompatMessagesBridgeBody(body)
+			}
+		}
 		// 清除客户端透传的 session 头，后续用隔离后的值重新设置，防止跨用户会话碰撞。
 		clientConversationID := strings.TrimSpace(req.Header.Get("conversation_id"))
 		req.Header.Del("conversation_id")

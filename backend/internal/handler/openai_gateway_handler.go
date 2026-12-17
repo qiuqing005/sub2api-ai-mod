@@ -16,7 +16,6 @@ import (
 	"sync/atomic"
 	"time"
 	"unicode/utf8"
-	"unsafe"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/domain"
@@ -473,12 +472,15 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 
 	setOpsRequestContext(c, "", false)
 	sessionHashBody := body
-	body, ok = h.normalizeOpenAIResponsesCompactRequest(c, reqLog, body)
-	if !ok {
-		return
+	hasTrigger := isBareOpenAIResponsesPath(c) && service.HasCompactionTriggerInInput(body)
+	if hasTrigger || isOpenAILegacyCompactPath(c) {
+		body, ok = h.normalizeOpenAIResponsesCompactRequest(c, reqLog, body)
+		if !ok {
+			return
+		}
 	}
 	legacyCompact := service.IsOpenAIResponsesCompactPath(c)
-	nativeV2 := isBareOpenAIResponsesPath(c) && isOpenAIRemoteCompactionV2Request(body)
+	nativeV2 := hasTrigger && isBareOpenAIResponsesPath(c) && isOpenAIRemoteCompactionV2Request(body)
 	if nativeV2 {
 		// 原生 v2 压缩出站前补注 x-codex-beta-features: remote_compaction_v2，
 		// 与真实 Codex 线型一致（网关链剥头后本级负责恢复，#5586）。
@@ -513,7 +515,6 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", "Model is not supported by this OpenAI-compatible endpoint for composite groups")
 		return
 	}
-	ingressBodyChanged := false
 	if cappedBody, changed, err := applyOpenAIReasoningEffortPolicyForRequestWithFields(
 		c, apiKey, body, reqModel,
 		ingressFields.ReasoningEffort, ingressFields.ReasoningEffortTop, ingressFields.OutputConfigEffort,
@@ -522,32 +523,27 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 		return
 	} else if changed {
 		body = cappedBody
-		ingressBodyChanged = true
-	}
-	if normalizedBody, changed := normalizeCodexUntrustedContext(body); changed {
-		body = normalizedBody
-		ingressBodyChanged = true
-		reqLog.Info("openai.codex_untrusted_context_normalized",
-			zap.String("normalization", "call_output_to_user_message"),
-		)
-	}
-	if normalizedBody, changed := normalizeCodexAutomationBootstrap(body); changed {
-		body = normalizedBody
-		ingressBodyChanged = true
-		reqLog.Info("openai.codex_automation_bootstrap_normalized",
-			zap.String("normalization", "call_output_to_user_message"),
-		)
-	}
-	if normalizedBody, changed := normalizeCodexDelegationBootstrap(body); changed {
-		body = normalizedBody
-		ingressBodyChanged = true
-		reqLog.Info("openai.codex_delegation_bootstrap_normalized",
-			zap.String("normalization", "call_output_to_user_message"),
-		)
-	}
-	if ingressBodyChanged {
 		ingressFields = parseOpenAIResponsesIngressFields(body)
 	}
+	toolChecks := ingressFields.CheckToolOutputs()
+	normalize := func(candidate bool, apply func([]byte) ([]byte, bool), event string) {
+		if !candidate {
+			return
+		}
+		normalizedBody, changed := apply(body)
+		if !changed {
+			return
+		}
+		body = normalizedBody
+		ingressFields = parseOpenAIResponsesIngressFields(body)
+		toolChecks = ingressFields.CheckToolOutputs()
+		reqLog.Info(event,
+			zap.String("normalization", "call_output_to_user_message"),
+		)
+	}
+	normalize(toolChecks.Agent, normalizeCodexUntrustedContext, "openai.codex_untrusted_context_normalized")
+	normalize(toolChecks.Automation, normalizeCodexAutomationBootstrap, "openai.codex_automation_bootstrap_normalized")
+	normalize(toolChecks.Delegation, normalizeCodexDelegationBootstrap, "openai.codex_delegation_bootstrap_normalized")
 
 	if !ingressFields.StreamValid {
 		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", invalidStreamFieldTypeMessage)
@@ -643,7 +639,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 	))
 
 	// 提前校验 function_call_output 是否具备可关联上下文，避免上游 400。
-	if !h.validateFunctionCallOutputRequest(c, body, reqLog) {
+	if !h.validateFunctionCallOutputChecks(c, toolChecks.Validation, previousResponseID, reqLog) {
 		return
 	}
 
@@ -770,6 +766,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 				getRequestPayloadHash()
 			}
 			forwardBody = nil
+			ingressFields = service.OpenAIResponsesIngress{}
 			pkghttputil.ForgetCommittedBody(c.Request)
 			auditBody = service.RetainStreamAuditBody(sessionHashBody, !requestPayloadHashComputed)
 			if auditBody != nil || requestPayloadHashComputed {
@@ -1022,7 +1019,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 			if isPoolAttempt {
 				forwardCtx = attemptPolicy.AttemptCtx
 			}
-			return h.gatewayService.ForwardWithStreamCommit(forwardCtx, c, account, attemptBody, onStreamCommit)
+			return h.gatewayService.ForwardWithIngress(forwardCtx, c, account, attemptBody, onStreamCommit, &ingressFields)
 		}()
 		if h.handleForwardRequestBodyMemoryOverload(c, err, streamStarted) {
 			return
@@ -1983,109 +1980,20 @@ func (h *OpenAIGatewayHandler) ensureAnthropicErrorResponse(c *gin.Context, stre
 	return true
 }
 
-type openAIResponsesIngressFields struct {
-	Model              string
-	ModelValid         bool
-	Stream             bool
-	StreamValid        bool
-	ServiceTier        gjson.Result
-	PreviousResponseID string
-	ReasoningEffort    string
-	ReasoningEffortTop string
-	OutputConfigEffort string
-}
-
-// parseOpenAIResponsesIngressFields 单次只读扫描 /v1/responses 顶层入口字段，
-// 提取出的字符串全部 clone 断开对原始请求体的引用；ServiceTier 仅在本次同步校验期间使用。
-func parseOpenAIResponsesIngressFields(body []byte) openAIResponsesIngressFields {
-	fields := openAIResponsesIngressFields{StreamValid: true}
-	if len(body) == 0 {
-		return fields
-	}
-	root := gjson.Parse(unsafe.String(unsafe.SliceData(body), len(body)))
-	if !root.IsObject() {
-		return fields
-	}
-	const (
-		seenModel uint8 = 1 << iota
-		seenStream
-		seenServiceTier
-		seenPrevRespID
-		seenReasoning
-		seenReasoningTop
-		seenOutputConfig
-		seenAll = seenModel | seenStream | seenServiceTier | seenPrevRespID |
-			seenReasoning | seenReasoningTop | seenOutputConfig
-	)
-	var seen uint8
-	root.ForEach(func(key, value gjson.Result) bool {
-		switch key.Str {
-		case "model":
-			if seen&seenModel == 0 {
-				seen |= seenModel
-				if value.Type == gjson.String && value.String() != "" {
-					fields.ModelValid = true
-					fields.Model = strings.Clone(value.String())
-				}
-			}
-		case "stream":
-			if seen&seenStream == 0 {
-				seen |= seenStream
-				if value.Type != gjson.True && value.Type != gjson.False {
-					fields.StreamValid = false
-				} else {
-					fields.Stream = value.Bool()
-				}
-			}
-		case "service_tier":
-			if seen&seenServiceTier == 0 {
-				seen |= seenServiceTier
-				fields.ServiceTier = value
-			}
-		case "previous_response_id":
-			if seen&seenPrevRespID == 0 {
-				seen |= seenPrevRespID
-				fields.PreviousResponseID = strings.Clone(strings.TrimSpace(value.String()))
-			}
-		case "reasoning":
-			if seen&seenReasoning == 0 {
-				if effort := value.Get("effort"); effort.Exists() {
-					seen |= seenReasoning
-					fields.ReasoningEffort = strings.Clone(strings.TrimSpace(effort.String()))
-				}
-			}
-		case "reasoning_effort":
-			if seen&seenReasoningTop == 0 {
-				seen |= seenReasoningTop
-				fields.ReasoningEffortTop = strings.Clone(strings.TrimSpace(value.String()))
-			}
-		case "output_config":
-			if seen&seenOutputConfig == 0 {
-				if effort := value.Get("effort"); effort.Exists() {
-					seen |= seenOutputConfig
-					fields.OutputConfigEffort = strings.Clone(strings.TrimSpace(effort.String()))
-				}
-			}
-		}
-		return seen != seenAll
-	})
-	return fields
+func parseOpenAIResponsesIngressFields(body []byte) service.OpenAIResponsesIngress {
+	return service.ParseOpenAIResponsesIngress(body)
 }
 
 func (h *OpenAIGatewayHandler) validateFunctionCallOutputRequest(c *gin.Context, body []byte, reqLog *zap.Logger) bool {
-	if !bytes.Contains(body, []byte("function_call_output")) && !service.JSONMayEscapePlainASCII(body) {
-		return true
-	}
-	if !gjson.GetBytes(body, `input.#(type=="function_call_output")`).Exists() {
-		return true
-	}
+	fields := parseOpenAIResponsesIngressFields(body)
+	return h.validateFunctionCallOutputChecks(c, fields.CheckToolOutputs().Validation, fields.PreviousResponseID, reqLog)
+}
 
-	validation := service.ValidateFunctionCallOutputContextBytes(body)
+func (h *OpenAIGatewayHandler) validateFunctionCallOutputChecks(c *gin.Context, validation service.FunctionCallOutputValidation, previousResponseID string, reqLog *zap.Logger) bool {
 	if !validation.HasFunctionCallOutput {
 		return true
 	}
 
-	previousResponseID := gjson.GetBytes(body, "previous_response_id").String()
 	if strings.TrimSpace(previousResponseID) != "" || validation.HasToolCallContext {
 		return true
 	}

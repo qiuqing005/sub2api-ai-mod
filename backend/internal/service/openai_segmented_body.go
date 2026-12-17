@@ -15,9 +15,9 @@ import (
 )
 
 const (
-	segmentMinBytes            = 2 << 20
-	segmentMaxEnvelope         = 128 << 10
-	segmentToolSharedOnlyBytes = 8 << 20
+	segmentMinBytes          = 2 << 20
+	segmentMaxEnvelope       = 128 << 10
+	segmentToolStandaloneMin = 8 << 20
 	// Above the default Zstd window, EncodeAll and ResetContentSize both
 	// produce a non-single-segment frame with a content size and CRC.
 	segmentZstdWindow = 8 << 20
@@ -46,6 +46,22 @@ func (v *openAIRequestView) segmentEditsAllowed() bool {
 		}
 	}
 	return true
+}
+
+// This type is private to an HTTP attempt. No raw string, base64, or empty
+// placeholder may leak into a materialized request.
+type borrowedHistoryText struct{ quoted []byte }
+
+func (borrowedHistoryText) MarshalJSON() ([]byte, error) {
+	return nil, errors.New("unresolved segmented history text")
+}
+
+func isHistoryString(v any) bool {
+	switch v.(type) {
+	case string, borrowedHistoryText:
+		return true
+	}
+	return false
 }
 
 func plainResponsesText(decoded map[string]any) bool {
@@ -79,14 +95,14 @@ func plainResponseMessage(message map[string]any) bool {
 		}
 	}
 	switch content := message["content"].(type) {
-	case string:
+	case string, borrowedHistoryText:
 	case []any:
 		for _, part := range content {
 			m, _ := part.(map[string]any)
 			if len(m) != 2 || (m["type"] != "input_text" && m["type"] != "output_text") {
 				return false
 			}
-			if _, ok := m["text"].(string); !ok {
+			if !isHistoryString(m["text"]) {
 				return false
 			}
 		}
@@ -173,7 +189,7 @@ func plainResponsesTools(decoded map[string]any) bool {
 			pending[id] = true
 			outstanding++
 		} else {
-			if _, ok := item["output"].(string); !ok || len(item) != 3 || !pending[id] {
+			if !isHistoryString(item["output"]) || len(item) != 3 || !pending[id] {
 				return false
 			}
 			pending[id] = false
@@ -292,6 +308,18 @@ func (b *segmentedOpenAIBody) size() int64 {
 	return size
 }
 
+// The segment allowlist excludes prompt_cache_key. Each edited scalar and
+// each borrowed value is emitted whole; only the final wire's markers count.
+func (b *segmentedOpenAIBody) hasBridgeMarker() bool {
+	for _, part := range b.parts {
+		if bytes.Contains(part, []byte(openAICompatClaudeCodeTodoGuardMarker)) ||
+			bytes.Contains(part, []byte(openAICompatClaudeCodeTodoGuardLegacyMarker)) {
+			return true
+		}
+	}
+	return false
+}
+
 func (b *segmentedOpenAIBody) reader() io.Reader {
 	readers := make([]io.Reader, len(b.parts))
 	for i, p := range b.parts {
@@ -322,9 +350,36 @@ func (b *segmentedOpenAIBody) bind(req *http.Request) bool {
 
 var segmentZstdEncoders sync.Pool
 
-func (b *segmentedOpenAIBody) encodeZstd(ctx context.Context) ([]byte, error) {
+// The encoder reuses its scratch space. Own each block once, without growing
+// a contiguous buffer or retaining the request through a pooled encoder.
+type zstdWireBlocks [][]byte
+
+func (w *zstdWireBlocks) Write(p []byte) (int, error) {
+	n := len(p)
+	for len(p) > 0 {
+		i := len(*w) - 1
+		if i < 0 || len((*w)[i]) == cap((*w)[i]) {
+			size := 128 << 10
+			if i < 0 {
+				size = 16 << 10
+			}
+			*w = append(*w, make([]byte, 0, size))
+			i++
+		}
+		block := (*w)[i]
+		take := min(len(p), cap(block)-len(block))
+		(*w)[i] = append(block, p[:take]...)
+		p = p[take:]
+	}
+	return n, nil
+}
+
+func (b *segmentedOpenAIBody) encodeZstd(ctx context.Context) (*segmentedOpenAIBody, error) {
 	if b.size() <= segmentZstdWindow {
 		return nil, errors.New("single-segment Zstd frame required")
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	encoder, _ := segmentZstdEncoders.Get().(*zstd.Encoder)
 	if encoder == nil {
@@ -337,8 +392,12 @@ func (b *segmentedOpenAIBody) encodeZstd(ctx context.Context) ([]byte, error) {
 			return nil, err
 		}
 	}
-	var dst bytes.Buffer
+	var dst zstdWireBlocks
 	encoder.ResetContentSize(&dst, b.size())
+	defer func() {
+		encoder.Reset(nil)
+		segmentZstdEncoders.Put(encoder)
+	}()
 	for _, part := range b.parts {
 		for len(part) > 0 {
 			if err := ctx.Err(); err != nil {
@@ -354,7 +413,8 @@ func (b *segmentedOpenAIBody) encodeZstd(ctx context.Context) ([]byte, error) {
 	if err := encoder.Close(); err != nil {
 		return nil, err
 	}
-	encoder.Reset(nil)
-	segmentZstdEncoders.Put(encoder)
-	return dst.Bytes(), nil
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return &segmentedOpenAIBody{parts: dst}, nil
 }

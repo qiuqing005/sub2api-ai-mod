@@ -6,11 +6,22 @@
 
 多平台 AI 网关 · 混合分组 · 实时请求 · 额度与计费
 
-**[下载 v0.2.29-q5](https://github.com/qiuqing005/sub2api-ai-mod/releases/tag/v0.2.29-q5)** · [完整功能清单](docs/FORK-FEATURES.md) · [移植与参考项目](docs/FORK-SOURCES.md)
+**[下载 v0.2.29-q6](https://github.com/qiuqing005/sub2api-ai-mod/releases/tag/v0.2.29-q6)** · [完整功能清单](docs/FORK-FEATURES.md) · [移植与参考项目](docs/FORK-SOURCES.md)
 
 </div>
 
 基于 [Wei-Shaw/sub2api](https://github.com/Wei-Shaw/sub2api) `v0.2.29` 的社区二改版，使用 AI 辅助开发。
+
+## q6 请求处理优化
+
+减少工具结果和多轮对话的重复解析与复制，分块生成 Zstd 请求。**系统设置 → 扩展功能 → 内存优化** 新增两个默认关闭的选项。
+
+- **智能资源调节** 根据 CPU、内存和磁盘压力调整已启用的流式原文压缩与加密暂存，不改变请求并发或账号调度。
+- **Rust 请求加速** 加速大包 JSON 扫描和反转义。Linux AMD64 安装包内置 Rust 模块，ARM64 安装包与默认 Docker 构建使用 Go。
+
+本地 Linux 模拟上游测得，第一阶段在 4 并发连续处理 8、32、64 MiB 工具请求时，混合构建合计 CPU 时间比 q5 低 33.9%。第二阶段以第一阶段为基线，64 MiB、8 并发的峰值 RSS 从 2,099 降至 1,472 MiB，首字 P95 从 2,436 降至 2,026 ms。32 MiB、8 并发的峰值 RSS 上升了 2.2%。
+
+[CPU 测试与构建说明](docs/FORK-CPU-20261217.md) · [工具和多轮历史内存测试](docs/FORK-HISTORY-MEMORY-20261217.md)
 
 ## 峰值内存对比
 
@@ -49,13 +60,13 @@
 
 | `uname -m` | 安装包 |
 | --- | --- |
-| `x86_64` | [Linux AMD64 · Intel / AMD](https://github.com/qiuqing005/sub2api-ai-mod/releases/download/v0.2.29-q5/sub2api_0.2.29-q5_linux_amd64.tar.gz) |
-| `aarch64` | [Linux ARM64](https://github.com/qiuqing005/sub2api-ai-mod/releases/download/v0.2.29-q5/sub2api_0.2.29-q5_linux_arm64.tar.gz) |
+| `x86_64` | [Linux AMD64 · Intel / AMD](https://github.com/qiuqing005/sub2api-ai-mod/releases/download/v0.2.29-q6/sub2api_0.2.29-q6_linux_amd64.tar.gz) |
+| `aarch64` | [Linux ARM64](https://github.com/qiuqing005/sub2api-ai-mod/releases/download/v0.2.29-q6/sub2api_0.2.29-q6_linux_arm64.tar.gz) |
 
 安装包已内嵌管理界面，另需 **PostgreSQL 和 Redis**。在空目录解压对应架构的安装包并启动。以下以 AMD64 为例。
 
 ```bash
-tar -xzf sub2api_0.2.29-q5_linux_amd64.tar.gz
+tar -xzf sub2api_0.2.29-q6_linux_amd64.tar.gz
 SERVER_HOST=127.0.0.1 SERVER_PORT=8080 ./sub2api
 ```
 
@@ -65,15 +76,15 @@ SERVER_HOST=127.0.0.1 SERVER_PORT=8080 ./sub2api
 <summary>用 Docker 构建二改版</summary>
 
 ```bash
-git clone --branch v0.2.29-q5 --depth 1 https://github.com/qiuqing005/sub2api-ai-mod.git
+git clone --branch v0.2.29-q6 --depth 1 https://github.com/qiuqing005/sub2api-ai-mod.git
 cd sub2api-ai-mod
-docker build -t sub2api-ai-mod:0.2.29-q5 .
+docker build -t sub2api-ai-mod:0.2.29-q6 .
 cd deploy
 cp -n .env.example .env
 ```
 
 1. 在 `.env` 中设置 `POSTGRES_PASSWORD`、`ADMIN_EMAIL` 和 `ADMIN_PASSWORD`。分别运行 `openssl rand -hex 32` 生成 `JWT_SECRET` 和 `TOTP_ENCRYPTION_KEY`，并妥善保存。
-2. 在 `docker-compose.yml` 中把 `services.sub2api.image` 从 `weishaw/sub2api:latest` 改为 `sub2api-ai-mod:0.2.29-q5`。仅本机访问时，在 `.env` 中设置 `BIND_HOST=127.0.0.1`。
+2. 在 `docker-compose.yml` 中把 `services.sub2api.image` 从 `weishaw/sub2api:latest` 改为 `sub2api-ai-mod:0.2.29-q6`。仅本机访问时，在 `.env` 中设置 `BIND_HOST=127.0.0.1`。
 3. 运行 `docker compose up -d`。首次启动会自动初始化 PostgreSQL、Redis 和管理员账号。
 
 </details>

@@ -85,11 +85,15 @@ func sanitizeOpenAIResponsesInputItemIDsWithInput(body []byte, input gjson.Resul
 }
 
 func sanitizeOpenAIResponsesInputIDs(body []byte, input gjson.Result, toolMemory bool) ([]byte, bool, error) {
+	return sanitizeOpenAIResponsesInputIDsWithIngress(body, input, toolMemory, nil)
+}
+
+func sanitizeOpenAIResponsesInputIDsWithIngress(body []byte, input gjson.Result, toolMemory bool, fields *OpenAIResponsesIngress) ([]byte, bool, error) {
 	if !input.IsArray() {
 		return body, false, nil
 	}
 	inputBytes := unsafe.Slice(unsafe.StringData(input.Raw), len(input.Raw))
-	if !bytes.Contains(inputBytes, openAIResponsesIDFieldBytes) && !bytes.Contains(inputBytes, openAIResponsesCallIDFieldBytes) && !JSONMayEscapePlainASCII(inputBytes) {
+	if !bytes.Contains(inputBytes, openAIResponsesIDFieldBytes) && !bytes.Contains(inputBytes, openAIResponsesCallIDFieldBytes) && !fields.inputMayEscape(body, inputBytes) {
 		return body, false, nil
 	}
 

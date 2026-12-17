@@ -589,7 +589,7 @@ func normalizeCodexMessageContentText(input []any) ([]any, bool) {
 			if !hasText {
 				continue
 			}
-			if _, ok := text.(string); ok {
+			if isHistoryString(text) {
 				continue
 			}
 

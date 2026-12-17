@@ -104,18 +104,27 @@ func (s *File) Finish() error {
 		return os.ErrClosed
 	}
 	s.finished = true
-	return s.flush()
+	err := s.flush()
+	// Staged audit bodies usually live for the rest of a long stream
+	// without a read. Do not pin a scratch block for each open file.
+	clear(s.buf[:cap(s.buf)])
+	s.buf = nil
+	return err
 }
 
 func (s *File) Bytes() ([]byte, error) {
+	scratch := s.buf
 	if err := s.Finish(); err != nil {
 		return nil, err
+	}
+	if scratch == nil && s.size > 0 {
+		scratch = make([]byte, min(blockSize, int(s.size))+s.aead.Overhead())
 	}
 	dst := make([]byte, int(s.size))
 	var reader cursor
 	for pos := 0; pos < len(dst); pos += blockSize {
 		n := min(blockSize, len(dst)-pos)
-		frame := s.buf[:n+s.aead.Overhead()]
+		frame := scratch[:n+s.aead.Overhead()]
 		if err := reader.transfer(&s.lease, frame, false); err != nil {
 			return nil, err
 		}

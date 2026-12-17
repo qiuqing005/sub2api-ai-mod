@@ -59,6 +59,7 @@ func applyCodexRequestCompression(req *http.Request, account *Account) error {
 	}
 
 	var body, compressed []byte
+	var frame *segmentedOpenAIBody
 	upload, _ := req.Body.(*openAIStreamUpload)
 	if upload != nil {
 		// The transport has not started yet. Compress the immutable wire input directly.
@@ -66,7 +67,7 @@ func applyCodexRequestCompression(req *http.Request, account *Account) error {
 			body = upload.data
 		} else {
 			var err error
-			compressed, err = upload.segments.encodeZstd(req.Context())
+			frame, err = upload.segments.encodeZstd(req.Context())
 			if err != nil {
 				if req.Context().Err() != nil {
 					return req.Context().Err()
@@ -85,8 +86,7 @@ func applyCodexRequestCompression(req *http.Request, account *Account) error {
 			return fmt.Errorf("read codex request body for compression: %w", err)
 		}
 	}
-	segmented := compressed != nil
-	if compressed == nil {
+	if frame == nil {
 		if len(body) == 0 {
 			return nil
 		}
@@ -100,16 +100,19 @@ func applyCodexRequestCompression(req *http.Request, account *Account) error {
 	if req.Body != nil {
 		_ = req.Body.Close()
 	}
-	if upload != nil {
+	req.ContentLength = int64(len(compressed))
+	if frame != nil {
+		wire := &openAIStreamUpload{segments: frame, reader: frame.reader()}
+		req.Body, req.GetBody = wire, wire.replay
+		req.ContentLength = frame.size()
+	} else if upload != nil {
 		bindOpenAIStreamUpload(req, compressed)
-		req.Body.(*openAIStreamUpload).segmentedZstd = segmented
 	} else {
 		req.Body = io.NopCloser(bytes.NewReader(compressed))
 		req.GetBody = func() (io.ReadCloser, error) {
 			return io.NopCloser(bytes.NewReader(compressed)), nil
 		}
 	}
-	req.ContentLength = int64(len(compressed))
 	req.TransferEncoding = nil
 	req.Header.Del("Transfer-Encoding")
 	req.Header.Del("Content-Length")

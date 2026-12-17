@@ -23,19 +23,23 @@ const (
 	extSegmentedJSON   = "responses_segmented_json_enabled"
 	extSegmentedZstd   = "responses_segmented_zstd_enabled"
 	extToolMemory      = "responses_tool_memory_enabled"
+	extSmartResources  = "smart_resources_enabled"
+	extRustCore        = "rust_core_enabled"
 )
 
 var extensionKeys = []string{
 	extBrowserIdentity, extCodexStrategy, extAntigravity, extCodexZstd,
 	extClaudeGzip, extLiveUsage, extInspection,
 	extStreamBodyZstd, extStreamBodyDisk, extExportDisk, extSegmentedJSON, extSegmentedZstd, extToolMemory,
+	extSmartResources, extRustCore,
 }
 
 type ExtensionFlags map[string]bool
 
 func extensionDefault(key string) bool {
 	switch key {
-	case extStreamBodyZstd, extStreamBodyDisk, extExportDisk, extSegmentedJSON, extSegmentedZstd, extToolMemory:
+	case extStreamBodyZstd, extStreamBodyDisk, extExportDisk, extSegmentedJSON, extSegmentedZstd, extToolMemory,
+		extSmartResources, extRustCore:
 		return false
 	default:
 		return true

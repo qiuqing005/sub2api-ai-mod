@@ -88,6 +88,39 @@ func responsesMatrixInput(size int, tools bool) string {
 	return b.String()
 }
 
+// Exercise escaped history independently of the tool switch. Keep both chat
+// representations in each turn and include the mixed case with tool results.
+func historyMatrixInput(size int, tools bool) string {
+	const prefix = `{"model":"gpt-5.1","stream":true,"input":[`
+	const suffix = `{"role":"user","content":"Continue."}]}`
+	const sample = `\"build\": \"C:\\src\\main.go\"\n\tok \u4e2d\ud83c\udf10 `
+	const user = `{"role":"user","content":"`
+	const assistant = `"},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"`
+	const end = `"}]},`
+	var b strings.Builder
+	b.Grow(size)
+	if tools {
+		tool := toolResultMatrixInput(size/2, false)
+		b.WriteString(strings.TrimSuffix(tool, `]}`))
+		b.WriteByte(',')
+	} else {
+		b.WriteString(prefix)
+	}
+	for i := 0; i < 16; i++ {
+		available := (size-b.Len()-len(suffix))/(16-i) - len(user) - len(assistant) - len(end)
+		for _, head := range []string{user, assistant} {
+			b.WriteString(head)
+			for j := 0; j < available/2/len(sample); j++ {
+				b.WriteString(sample)
+			}
+		}
+		b.WriteString(strings.Repeat("x", available%(2*len(sample))))
+		b.WriteString(end)
+	}
+	b.WriteString(suffix)
+	return b.String()
+}
+
 // Each configuration runs in its own Linux process. Sample retention with all
 // streams open separately from latency so the artificial hold never enters TTFT.
 func TestResponsesLinuxMatrix(t *testing.T) {
@@ -105,23 +138,39 @@ func TestResponsesLinuxMatrix(t *testing.T) {
 	nsamples, err := strconv.Atoi(os.Getenv("MATRIX_SAMPLES"))
 	require.NoError(t, err)
 	require.Positive(t, nsamples)
+	var interval time.Duration
+	if value := os.Getenv("MATRIX_BATCH_INTERVAL"); value != "" {
+		interval, err = time.ParseDuration(value)
+		require.NoError(t, err)
+		require.Positive(t, interval)
+	}
 	kind := os.Getenv("MATRIX_KIND")
 	var body string
 	toolResults := strings.HasPrefix(kind, "result")
 	compression := strings.HasSuffix(kind, "zstd")
-	if toolResults {
+	if strings.Contains(kind, "history") {
+		require.GreaterOrEqual(t, size, 1<<20)
+		body = historyMatrixInput(size, toolResults)
+	} else if toolResults {
 		body = toolResultMatrixInput(size, strings.Contains(kind, "legacy"))
 	} else {
 		body = responsesMatrixInput(size, kind == "tools")
 	}
+	require.Len(t, body, size)
 	if mode != "before" && mode != "default" {
 		settings := service.NewSettingService(&contentModerationHandlerSettingRepo{}, &config.Config{})
 		flags := service.ExtensionFlags{"responses_segmented_json_enabled": true, "responses_segmented_zstd_enabled": true}
 		if mode == "optimized" {
 			flags["responses_tool_memory_enabled"] = true
 		}
-		if mode == "storage" {
+		if mode == "storage" || mode == "optimized" {
 			flags["stream_body_zstd_enabled"], flags["stream_body_disk_enabled"] = true, true
+		}
+		if os.Getenv("MATRIX_RUST") == "1" {
+			flags["rust_core_enabled"] = true
+		}
+		if os.Getenv("MATRIX_SMART") == "1" {
+			flags["smart_resources_enabled"] = true
 		}
 		set := func() {
 			require.NoError(t, settings.UpdateSettings(context.Background(), &service.SystemSettings{ExtensionFlags: flags}))
@@ -213,18 +262,30 @@ func TestResponsesLinuxMatrix(t *testing.T) {
 	runtime.ReadMemStats(&before)
 	require.NoError(t, syscall.Getrusage(syscall.RUSAGE_SELF, &cpu0))
 	start := time.Now()
+	late := 0
 	for len(firsts) < nsamples {
 		batch(false)
+		if interval > 0 {
+			// Hold the same arrival schedule without including idle time in TTFT.
+			until := time.Until(start.Add(time.Duration(len(firsts)/streams) * interval))
+			if until < 0 {
+				late++
+			}
+			time.Sleep(until)
+		}
 	}
 	elapsed := time.Since(start)
 	require.NoError(t, syscall.Getrusage(syscall.RUSAGE_SELF, &cpu1))
 	runtime.ReadMemStats(&after)
+	if interval > 0 {
+		t.Logf("interval %s, late batches %d", interval, late)
+	}
 	slices.Sort(firsts)
 	slices.Sort(totals)
 	percentile := func(a []time.Duration, pct int) float64 {
 		return float64(a[(len(a)*pct+99)/100-1]) / 1e6
 	}
-	if toolResults {
+	if toolResults || os.Getenv("MATRIX_DETAILS") == "1" {
 		require.EqualValues(t, len(firsts), up.calls.Load())
 		if compression {
 			require.Equal(t, up.calls.Load(), up.compressed.Load())
@@ -237,7 +298,7 @@ func TestResponsesLinuxMatrix(t *testing.T) {
 			reason = "disabled"
 		case size < 2<<20:
 			reason = "small"
-		case size <= 8<<20 && up.hits.Load() < up.calls.Load() && !strings.Contains(kind, "legacy"):
+		case toolResults && size <= 8<<20 && up.hits.Load() < up.calls.Load() && !strings.Contains(kind, "legacy"):
 			reason = "isolated_budget"
 		case strings.Contains(kind, "legacy"):
 			reason = "call_id_rewrite"

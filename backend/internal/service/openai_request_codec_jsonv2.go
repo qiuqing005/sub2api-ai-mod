@@ -36,10 +36,27 @@ func decodeOpenAIRequestMap(body []byte, dst *map[string]any) error {
 // Only Forward's synchronous HTTP attempt borrows values from its immutable
 // input. Model names, metadata, and small strings that may escape stay owned.
 func decodeOpenAIHTTPHistory(body []byte) (map[string]any, error) {
-	return decodeOpenAIHTTPHistoryForSegments(body, false)
+	return decodeOpenAIHistoryFields(body, false, false)
 }
 
-func decodeOpenAIHTTPHistoryForSegments(body []byte, tools bool) (map[string]any, error) {
+// Use a single strict decode to validate the wire and collect the tree. A nil
+// tree requests the original compatibility decoder (including v1 duplicate
+// name and invalid Unicode handling). Never publish a partial strict decode.
+func decodeOpenAISegmentCandidate(body []byte, tools bool) (map[string]any, bool) {
+	decoded, err := decodeOpenAIHistoryFields(body, true, tools)
+	if err != nil {
+		return nil, false
+	}
+	if plainResponsesText(decoded) || (tools && plainResponsesTools(decoded)) {
+		return decoded, true
+	}
+	if materializeHistoryText(decoded) != nil {
+		return nil, false
+	}
+	return decoded, false
+}
+
+func decodeOpenAIHistoryFields(body []byte, segmented, tools bool) (map[string]any, error) {
 	history := jsonv2.UnmarshalFromFunc(func(dec *jsontext.Decoder, dst *any) error {
 		if dec.PeekKind() != '"' {
 			return errors.ErrUnsupported
@@ -52,19 +69,16 @@ func decodeOpenAIHTTPHistoryForSegments(body []byte, tools bool) (map[string]any
 		if end := dec.InputOffset(); end-start >= 4096 && end <= int64(len(body)) {
 			field := body[start:end]
 			pos := bytes.IndexByte(field, '"')
-			if pos >= 0 && pos < len(field)-1 && isOpenAIHistoryTextPath(string(dec.StackPointer())) {
+			path := string(dec.StackPointer())
+			if pos >= 0 && pos < len(field)-1 && isOpenAIHistoryTextPath(path) {
 				data := field[pos+1 : len(field)-1]
+				if len(data) >= 4096 && segmented && canBorrowHistoryText(dec, path, tools) {
+					*dst = borrowedHistoryText{quoted: field[pos:len(field):len(field)]}
+					return nil
+				}
 				if len(data) >= 4096 && bytes.IndexByte(data, '\\') < 0 && utf8.Valid(data) {
 					*dst = openAIWSPayloadStringView(data)
 					return nil
-				}
-				// Keep a single owned decode for the normal compatibility passes.
-				// The original quoted bytes remain untouched for wire replay.
-				if tools && len(data) >= 4096 && strings.HasSuffix(string(dec.StackPointer()), "/output") {
-					if text, err := jsontext.AppendUnquote(nil, field[pos:]); err == nil {
-						*dst = openAIWSPayloadStringView(text)
-						return nil
-					}
 				}
 			}
 		}
@@ -72,8 +86,83 @@ func decodeOpenAIHTTPHistoryForSegments(body []byte, tools bool) (map[string]any
 		return nil
 	})
 	var decoded map[string]any
-	err := jsonv2.Unmarshal(body, &decoded, json.DefaultOptionsV1(), jsonv2.WithUnmarshalers(jsonv2.JoinUnmarshalers(history, openAINumberDecoder)))
+	options := jsonv2.WithUnmarshalers(jsonv2.JoinUnmarshalers(history, openAINumberDecoder))
+	if segmented {
+		// The target only contains maps, slices, JSON numbers and scalars.
+		// Strict v2 defaults also enforce EOF, UTF-8 and unique object names.
+		err := jsonv2.Unmarshal(body, &decoded, options)
+		return decoded, err
+	}
+	err := jsonv2.Unmarshal(body, &decoded, json.DefaultOptionsV1(), options)
 	return decoded, err
+}
+
+func canBorrowHistoryText(dec *jsontext.Decoder, path string, tools bool) bool {
+	// A JSON Pointer alone cannot distinguish an array index from a numeric
+	// object key. Keep this in sync with the bounded walk below.
+	if kind, _ := dec.StackIndex(2); kind != '[' {
+		return false
+	}
+	switch dec.StackDepth() {
+	case 3:
+		return strings.HasSuffix(path, "/content") || (tools && strings.HasSuffix(path, "/output"))
+	case 5:
+		kind, _ := dec.StackIndex(4)
+		return kind == '[' && strings.HasSuffix(path, "/text")
+	}
+	return false
+}
+
+func materializeHistoryText(decoded map[string]any) error {
+	restore := func(item map[string]any, key string) error {
+		value, ok := item[key].(borrowedHistoryText)
+		if !ok {
+			return nil
+		}
+		text := value.quoted[1 : len(value.quoted)-1]
+		if bytes.IndexByte(text, '\\') >= 0 {
+			var err error
+			text, err = unquoteToolOutput(value.quoted)
+			if err != nil {
+				return err
+			}
+		}
+		item[key] = openAIWSPayloadStringView(text)
+		return nil
+	}
+	items, _ := decoded["input"].([]any)
+	for _, raw := range items {
+		item, _ := raw.(map[string]any)
+		if err := restore(item, "output"); err != nil {
+			return err
+		}
+		if err := restore(item, "content"); err != nil {
+			return err
+		}
+		parts, _ := item["content"].([]any)
+		for _, part := range parts {
+			p, _ := part.(map[string]any)
+			if err := restore(p, "text"); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func unquoteToolOutput(quoted []byte) ([]byte, error) {
+	if len(quoted) < nativeJSONMin || !nativeCoreEnabled() {
+		return jsontext.AppendUnquote(nil, quoted)
+	}
+	// AppendUnquote reserves len(quoted), including both quotes, on fallback.
+	out := make([]byte, len(quoted)-2, len(quoted))
+	if n, ok := nativeUnquote(quoted, out); ok && n >= 0 && n <= len(out) {
+		nativeDecodeHits.Add(1)
+		return out[:n], nil
+	}
+	nativeDecodeFallbacks.Add(1)
+	// Discard any partial result and reuse only its capacity.
+	return jsontext.AppendUnquote(out[:0], quoted)
 }
 
 func isOpenAIHistoryTextPath(path string) bool {

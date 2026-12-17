@@ -54,3 +54,22 @@ func TestSealedTempUnavailableReleasesReservation(t *testing.T) {
 	require.ErrorIs(t, err, errCapacity)
 	require.Equal(t, before, Snapshot().Used)
 }
+
+func TestSealedTempFinishedStreamDoesNotRetainScratch(t *testing.T) {
+	for _, n := range []int{0, 7, blockSize, blockSize + 1} {
+		f, err := New(int64(n + 1))
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = f.Close() })
+		want := bytes.Repeat([]byte{0x5c}, n)
+		_, err = f.Write(want)
+		require.NoError(t, err)
+		require.NoError(t, f.Finish())
+		require.Nil(t, f.buf)
+		for range 2 {
+			got, err := f.Bytes()
+			require.NoError(t, err)
+			require.Equal(t, want, got)
+			require.Nil(t, f.buf)
+		}
+	}
+}

@@ -87,6 +87,7 @@ vi.mock("@/api", () => ({
       getSettings,
       getMemoryStats: vi.fn(async () => ({
         startup_bytes: 1987 * 1048576, limit_bytes: 1987 * 1048576, used_bytes: 0,
+        resources: { strategy: "limited", disk_busy: true, rust: "fallback", scans: 0, decodes: 0, fallbacks: 0 },
         disk: { state: "on_demand", locked_bytes: 0, used_bytes: 0, overflow_bytes: 0, peak_bytes: 0, fallbacks: 0 },
       })),
       updateSettings,
@@ -1551,7 +1552,7 @@ describe("admin SettingsView payment visible method controls", () => {
     const get = (id: string) => wrapper.get<HTMLInputElement>(`[data-testid="extension-${id}"]`);
     expect(get("browser_identity_enabled").element.checked).toBe(false);
     expect(get("codex_zstd_enabled").element.checked).toBe(true);
-    for (const key of ["stream_body_zstd_enabled", "stream_body_disk_enabled", "usage_export_disk_enabled", "responses_segmented_json_enabled", "responses_segmented_zstd_enabled", "responses_tool_memory_enabled"]) {
+    for (const key of ["smart_resources_enabled", "rust_core_enabled", "stream_body_zstd_enabled", "stream_body_disk_enabled", "usage_export_disk_enabled", "responses_segmented_json_enabled", "responses_segmented_zstd_enabled", "responses_tool_memory_enabled"]) {
       expect(get(key).element.checked).toBe(false);
     }
     await get("codex_zstd_enabled").setValue(false);
@@ -1572,6 +1573,9 @@ describe("admin SettingsView payment visible method controls", () => {
     await flushPromises();
     const control = (id: string) => wrapper.get<HTMLInputElement>(`[data-testid="${id}"]`);
     expect(control("memory-settings").text()).toContain("1.94 GiB");
+    expect(control("resource-status").text()).toContain("core_fallback");
+    expect(control("resource-status").text()).toContain("policy_limited");
+    expect(control("resource-status").text()).toContain("diskBusy");
     expect(control("disk-extra_mib").element.disabled).toBe(true);
     const save = async () => {
       await wrapper.get("form").trigger("submit.prevent");
@@ -1607,6 +1611,7 @@ describe("admin SettingsView payment visible method controls", () => {
     await flushPromises();
     await wrapper.get("#settings-tab-extensions").trigger("click");
     const flags = {
+      smart_resources_enabled: true, rust_core_enabled: true,
       stream_body_zstd_enabled: true, stream_body_disk_enabled: true, usage_export_disk_enabled: true,
       responses_segmented_json_enabled: true, responses_segmented_zstd_enabled: true, responses_tool_memory_enabled: true,
     };

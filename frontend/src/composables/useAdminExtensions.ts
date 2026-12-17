@@ -2,6 +2,7 @@ import { inject, onMounted, onUnmounted, provide, ref, type InjectionKey, type R
 import { apiClient } from '@/api/client'
 
 const optInKeys = [
+  'smart_resources_enabled', 'rust_core_enabled',
   'stream_body_zstd_enabled', 'stream_body_disk_enabled', 'usage_export_disk_enabled',
   'responses_segmented_json_enabled', 'responses_segmented_zstd_enabled', 'responses_tool_memory_enabled'
 ] as const

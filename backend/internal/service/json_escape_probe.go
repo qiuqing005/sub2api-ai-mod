@@ -18,6 +18,29 @@ import "bytes"
 // Escapes are consumed pairwise, so an escaped backslash followed by a literal
 // u (Windows paths, regexes, code samples) is plain text, not an escape.
 func JSONMayEscapePlainASCII(body []byte) bool {
+	if len(body) >= nativeJSONMin && nativeCoreEnabled() && nativeNoUnicode(body) {
+		return false
+	}
+	return goJSONMayEscapePlainASCII(body)
+}
+
+func goJSONMayEscapePlainASCII(body []byte) bool {
+	// Most terminal transcripts contain many backslashes but no Unicode
+	// escapes. Search for the pair and count quoting backslashes only on hits.
+	if len(body) >= 512 {
+		for i := 0; ; {
+			j := bytes.Index(body[i:], []byte(`\u`))
+			if j < 0 {
+				return oddBackslashesBefore(body, len(body))
+			}
+			i += j
+			if !oddBackslashesBefore(body, i) {
+				body = body[i:]
+				break
+			}
+			i += 2
+		}
+	}
 	for i := 0; ; {
 		j := bytes.IndexByte(body[i:], '\\')
 		if j < 0 {
@@ -40,6 +63,14 @@ func JSONMayEscapePlainASCII(body []byte) bool {
 		}
 		i = next + 5
 	}
+}
+
+func oddBackslashesBefore(body []byte, end int) bool {
+	i := end
+	for i > 0 && body[i-1] == '\\' {
+		i--
+	}
+	return (end-i)&1 != 0
 }
 
 func parseJSONHex4(b []byte) (rune, bool) {

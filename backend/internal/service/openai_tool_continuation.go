@@ -1,6 +1,7 @@
 package service
 
 import (
+	"bytes"
 	"strings"
 
 	"github.com/tidwall/gjson"
@@ -168,12 +169,37 @@ func AnalyzeToolContinuationSignals(reqBody map[string]any) ToolContinuationSign
 
 // ValidateFunctionCallOutputContextBytes 基于 raw JSON 校验工具输出续链，避免 handler 预校验阶段全量解码大 input。
 func ValidateFunctionCallOutputContextBytes(body []byte) FunctionCallOutputValidation {
-	result := FunctionCallOutputValidation{}
-	if len(body) == 0 {
-		return result
+	return scanFunctionCallOutputs(parseRawJSONView(body).Get("input"), nil)
+}
+
+type ResponsesToolChecks struct {
+	Agent, Automation, Delegation bool
+	Validation                    FunctionCallOutputValidation
+	exact, checkAgent, checkNames bool
+}
+
+// CheckToolOutputs only inspects metadata. A literal match in a declaration
+// or transcript must not trigger a bootstrap rewrite or an HTTP rejection.
+func (f *OpenAIResponsesIngress) CheckToolOutputs() ResponsesToolChecks {
+	body := f.view.body
+	var checks ResponsesToolChecks
+	if !f.view.Input.IsArray() || (!f.escapes && !bytes.Contains(body, []byte("function_call_output"))) {
+		return checks
 	}
-	// handler 热路径只读扫描 input，避免 GetBytes 为大 Responses body 复制整段 JSON。
-	input := parseRawJSONView(body).Get("input")
+	checks.checkAgent = f.escapes || bytes.Contains(body, []byte("agent"))
+	checks.checkNames = f.escapes || bytes.Contains(body, []byte("automation_update")) ||
+		bytes.Contains(body, []byte("create_thread")) || bytes.Contains(body, []byte("send_message_to_thread"))
+	validation := scanFunctionCallOutputs(f.view.Input, &checks)
+	// Preserve the exact HTTP gate. Other output kinds are relevant for
+	// pairing only when an actual function_call_output also exists.
+	if checks.exact {
+		checks.Validation = validation
+	}
+	return checks
+}
+
+func scanFunctionCallOutputs(input gjson.Result, checks *ResponsesToolChecks) FunctionCallOutputValidation {
+	result := FunctionCallOutputValidation{}
 	if !input.IsArray() {
 		return result
 	}
@@ -185,6 +211,22 @@ func ValidateFunctionCallOutputContextBytes(body []byte) FunctionCallOutputValid
 			return true
 		}
 		itemType := item.Get("type").String()
+		if checks != nil && itemType == "function_call_output" {
+			checks.exact = true
+			if checks.checkAgent && strings.TrimSpace(item.Get("call_id").String()) == "" &&
+				item.Get("namespace").String() == "agent" {
+				checks.Agent = true
+			}
+			if checks.checkNames {
+				name := item.Get("name").String()
+				checks.Automation = checks.Automation || strings.HasPrefix(name, "automation_update")
+				checks.Delegation = checks.Delegation || strings.HasPrefix(name, "create_thread") ||
+					strings.HasPrefix(name, "send_message_to_thread")
+			}
+		}
+		if result.HasFunctionCallOutput && result.HasToolCallContext {
+			return checks != nil && (!checks.exact || checks.checkAgent || checks.checkNames)
+		}
 		switch {
 		case isCodexToolCallOutputItemType(itemType):
 			result.HasFunctionCallOutput = true
@@ -211,7 +253,8 @@ func ValidateFunctionCallOutputContextBytes(body []byte) FunctionCallOutputValid
 			}
 			referenceIDs[idValue] = struct{}{}
 		}
-		return !result.HasFunctionCallOutput || !result.HasToolCallContext
+		return !result.HasFunctionCallOutput || !result.HasToolCallContext ||
+			(checks != nil && (!checks.exact || checks.checkAgent || checks.checkNames))
 	})
 	if !result.HasFunctionCallOutput || result.HasToolCallContext || len(callIDs) == 0 || len(referenceIDs) == 0 {
 		return result

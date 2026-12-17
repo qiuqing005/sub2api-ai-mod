@@ -118,10 +118,14 @@ func isOpenAIRequestBodyJSONValidated(c *gin.Context) bool {
 // non-reasoning model. Treat that catalog-only "none" value as omission for
 // compatible upstreams, while preserving official OpenAI request semantics.
 func filterOpenAIResponsesNoneReasoningEffortForAccount(account *Account, body []byte) ([]byte, error) {
+	return filterOpenAIResponsesNoneReasoningEffort(account, body, nil)
+}
+
+func filterOpenAIResponsesNoneReasoningEffort(account *Account, body []byte, fields *OpenAIResponsesIngress) ([]byte, error) {
 	if len(body) == 0 || shouldPreserveOpenAIResponsesNoneReasoningEffort(account) {
 		return body, nil
 	}
-	mayEscape := JSONMayEscapePlainASCII(body)
+	mayEscape := fields.mayEscape(body)
 	seenReasoning := !bytes.Contains(body, []byte(`"reasoning"`)) && !mayEscape
 	seenNestedEffort := seenReasoning
 	seenReasoningEffort := !bytes.Contains(body, []byte(`"reasoning_effort"`)) && !mayEscape
@@ -855,11 +859,15 @@ func normalizeOpenAIResponsesReasoningContentReplay(body []byte) ([]byte, bool, 
 }
 
 func normalizeOpenAIResponsesReasoningContentReplayWithInput(body []byte, input gjson.Result) ([]byte, bool, error) {
+	return normalizeOpenAIResponsesReasoningReplay(body, input, nil)
+}
+
+func normalizeOpenAIResponsesReasoningReplay(body []byte, input gjson.Result, fields *OpenAIResponsesIngress) ([]byte, bool, error) {
 	if !input.IsArray() {
 		return body, false, nil
 	}
 	inputBytes := unsafe.Slice(unsafe.StringData(input.Raw), len(input.Raw))
-	if !bytes.Contains(inputBytes, []byte("reasoning")) && !JSONMayEscapePlainASCII(inputBytes) {
+	if !bytes.Contains(inputBytes, []byte("reasoning")) && !fields.inputMayEscape(body, inputBytes) {
 		return body, false, nil
 	}
 
@@ -1277,7 +1285,52 @@ type openAIRequestPatch struct {
 	value  any
 }
 
+// OpenAIResponsesIngress borrows immutable wire data only for this HTTP request.
+// Never attach it to gin.Context or copy an attempt's patches back into it.
+type OpenAIResponsesIngress struct {
+	Model              string
+	PreviousResponseID string
+	ReasoningEffort    string
+	ReasoningEffortTop string
+	OutputConfigEffort string
+	ModelValid         bool
+	Stream             bool
+	StreamValid        bool
+	ServiceTier        gjson.Result
+	view               openAIRequestView
+	escapes            bool
+}
+
+func ParseOpenAIResponsesIngress(body []byte) OpenAIResponsesIngress {
+	fields := OpenAIResponsesIngress{StreamValid: true}
+	fields.view = scanOpenAIRequestView(body, &fields)
+	fields.PreviousResponseID = fields.view.PreviousResponseID
+	fields.ReasoningEffort = fields.view.ReasoningEffort
+	fields.ReasoningEffortTop = fields.view.ReasoningEffortTop
+	fields.Stream = fields.StreamValid && fields.view.Stream
+	fields.escapes = JSONMayEscapePlainASCII(body)
+	return fields
+}
+
+func (f *OpenAIResponsesIngress) mayEscape(body []byte) bool {
+	if f != nil && f.view.matches(body) {
+		return f.escapes
+	}
+	return JSONMayEscapePlainASCII(body)
+}
+
+func (f *OpenAIResponsesIngress) inputMayEscape(body, input []byte) bool {
+	if f != nil && f.view.matches(body) && !f.escapes {
+		return false
+	}
+	return JSONMayEscapePlainASCII(input)
+}
+
 func newOpenAIRequestView(body []byte) openAIRequestView {
+	return scanOpenAIRequestView(body, nil)
+}
+
+func scanOpenAIRequestView(body []byte, ingress *OpenAIResponsesIngress) openAIRequestView {
 	if len(body) == 0 {
 		return openAIRequestView{InstructionsEmpty: true}
 	}
@@ -1304,6 +1357,7 @@ func newOpenAIRequestView(body []byte) openAIRequestView {
 		safetyIdentifierField
 		promptCacheOptionsField
 		inputField
+		outputConfigField
 	)
 
 	view := openAIRequestView{body: body, InstructionsEmpty: true}
@@ -1344,12 +1398,22 @@ func newOpenAIRequestView(body []byte) openAIRequestView {
 		case "model":
 			if seen&modelField == 0 {
 				view.Model = field(value)
+				if ingress != nil && value.Type == gjson.String && value.Str != "" {
+					ingress.ModelValid = true
+					ingress.Model = view.Model
+					if len(view.Model) != len(value.Str) {
+						ingress.Model = strings.Clone(value.Str)
+					}
+				}
 				seen |= modelField
 			}
 		case "stream":
 			if seen&streamField == 0 {
 				view.Stream = value.Bool()
 				view.streamIsTrue = value.Type == gjson.True
+				if ingress != nil {
+					ingress.StreamValid = view.streamIsTrue || value.Type == gjson.False
+				}
 				seen |= streamField
 			}
 		case "prompt_cache_key":
@@ -1366,7 +1430,17 @@ func newOpenAIRequestView(body []byte) openAIRequestView {
 		case "service_tier":
 			if seen&serviceTierField == 0 {
 				view.ServiceTier = field(value)
+				if ingress != nil {
+					ingress.ServiceTier = value
+				}
 				seen |= serviceTierField
+			}
+		case "output_config":
+			if ingress != nil && seen&outputConfigField == 0 {
+				if effort := value.Get("effort"); effort.Exists() {
+					ingress.OutputConfigEffort = field(effort)
+					seen |= outputConfigField
+				}
 			}
 		case "reasoning":
 			if value.Get("mode").Exists() {
@@ -3092,8 +3166,15 @@ func openAIJSONValueMayContainImageInput(value gjson.Result) bool {
 var openAIBase64PrefixBytes = []byte("base64,")
 
 func openAIRequestBodyMayContainEmptyBase64InputImage(body []byte) bool {
-	if len(body) == 0 || !openAIRequestBodyMayContainEmptyBase64DataURI(body) || !openAIRequestBodyMayContainInputImageToken(body) {
+	return openAIRequestBodyMayContainEmptyImage(body, nil)
+}
+
+func openAIRequestBodyMayContainEmptyImage(body []byte, fields *OpenAIResponsesIngress) bool {
+	if len(body) == 0 || (!fields.mayEscape(body) && (!hasEmptyBase64DataURI(body) || !bytes.Contains(body, []byte("input_image")))) {
 		return false
+	}
+	if fields != nil && fields.view.matches(body) {
+		return openAIJSONValueMayContainEmptyBase64InputImage(fields.view.Input)
 	}
 	input := parseRawJSONView(body).Get("input")
 	if !input.Exists() {
@@ -3106,9 +3187,10 @@ func openAIRequestBodyMayContainEmptyBase64InputImage(body []byte) bool {
 // 非空 base64 图片在 "base64," 后紧跟 ASCII base64 字符，单字节即可跳过；
 // 仅当存在 \u 平面 ASCII 转义、或某个 "base64," 后紧跟纯空白/转义并以引号结束时返回 true。
 func openAIRequestBodyMayContainEmptyBase64DataURI(body []byte) bool {
-	if JSONMayEscapePlainASCII(body) {
-		return true
-	}
+	return JSONMayEscapePlainASCII(body) || hasEmptyBase64DataURI(body)
+}
+
+func hasEmptyBase64DataURI(body []byte) bool {
 	rest := body
 	for {
 		idx := bytes.Index(rest, openAIBase64PrefixBytes)
@@ -3152,15 +3234,6 @@ func openAIRequestBodyMayContainEmptyBase64DataURI(body []byte) bool {
 	nextMatch:
 		rest = rest[idx+len(openAIBase64PrefixBytes):]
 	}
-}
-
-func openAIRequestBodyMayContainInputImageToken(body []byte) bool {
-	if bytes.Contains(body, []byte("input_image")) {
-		return true
-	}
-	// JSON 字符串任意字符都可能被 unicode escape；只有能拼出可见 ASCII 字符的 \u
-	// 才可能藏住 input_image，此时交给 gjson 解码后的结构扫描兜底。
-	return JSONMayEscapePlainASCII(body)
 }
 
 func openAIJSONValueMayContainEmptyBase64InputImage(value gjson.Result) bool {

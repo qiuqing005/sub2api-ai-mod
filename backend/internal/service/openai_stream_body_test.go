@@ -137,7 +137,7 @@ func TestOpenAIStreamUploadKeepsInFlightReaderAndPrecommitReplay(t *testing.T) {
 		}
 		replay, err := r.GetBody()
 		require.NoError(t, err)
-		require.Equal(t, closeFirst, u.commit())
+		require.False(t, u.commit())
 		if !closeFirst {
 			n, err := io.Copy(io.Discard, u)
 			require.NoError(t, err)
@@ -148,10 +148,34 @@ func TestOpenAIStreamUploadKeepsInFlightReaderAndPrecommitReplay(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, int64(len(input)), n)
 		require.NoError(t, replay.Close())
+		require.True(t, u.commit())
 		require.Nil(t, u.data)
 		_, err = r.GetBody()
 		require.ErrorIs(t, err, http.ErrBodyReadAfterClose)
 	}
+}
+
+func TestOpenAIStreamUploadRedirectRetainsReplayUntilClose(t *testing.T) {
+	original := &http.Request{}
+	bindOpenAIStreamUpload(original, []byte("original"))
+	require.NoError(t, original.Body.Close())
+	wire := &http.Request{}
+	bindOpenAIStreamUpload(wire, []byte("wire"))
+	require.NoError(t, wire.Body.Close())
+	replay, err := wire.GetBody()
+	require.NoError(t, err)
+	sent := &http.Request{Body: replay}
+	require.False(t, commitOpenAIUploads(original, sent))
+	for _, req := range []*http.Request{original, wire} {
+		_, err := req.GetBody()
+		require.ErrorIs(t, err, http.ErrBodyReadAfterClose)
+	}
+	require.Equal(t, "wire", string(readRequestBody(t, replay)))
+	require.NoError(t, replay.Close())
+	require.NoError(t, replay.Close())
+	_, err = replay.Read(make([]byte, 1))
+	require.ErrorIs(t, err, http.ErrBodyReadAfterClose)
+	require.True(t, commitOpenAIUploads(original, sent))
 }
 
 func TestStreamAuditBodySkipsLargeIncompressibleTail(t *testing.T) {
@@ -161,6 +185,72 @@ func TestStreamAuditBodySkipsLargeIncompressibleTail(t *testing.T) {
 	b.compress()
 	require.Nil(t, b.packed)
 	require.Same(t, &input[0], &b.raw[0])
+}
+
+func TestStreamAuditFramesOwnedAndBounded(t *testing.T) {
+	old := runtimeExtensions.Swap(nil)
+	defer runtimeExtensions.Store(old)
+	publishExtensionUpdates(map[string]string{extStreamBodyZstd: "true"})
+	raw := make([]byte, streamCompressMin+91)
+	rng := rand.New(rand.NewSource(45))
+	for off := 0; off < len(raw); off += streamWindow {
+		_, err := rng.Read(raw[off:min(off+streamWindow/3, len(raw))])
+		require.NoError(t, err)
+	}
+	b := RetainStreamAuditBody(raw, true)
+	require.NotNil(t, b)
+	defer b.Close()
+	<-b.done
+	require.Nil(t, b.raw)
+	require.Len(t, b.packed, streamCompressMin/streamWindow+1)
+	other := &StreamAuditBody{raw: make([]byte, len(raw)), size: len(raw)}
+	other.compress()
+	for range 2 {
+		got, err := b.Bytes()
+		require.NoError(t, err)
+		require.True(t, bytes.Equal(raw, got))
+	}
+	b.packed[1] = b.packed[len(b.packed)-1]
+	_, err := b.Bytes()
+	require.Error(t, err)
+}
+
+func TestStreamAuditBusySlotRetryAndClose(t *testing.T) {
+	old := runtimeExtensions.Swap(nil)
+	defer runtimeExtensions.Store(old)
+	publishExtensionUpdates(map[string]string{extStreamBodyZstd: "true"})
+	raw := bytes.Repeat([]byte("a"), streamCompressMin)
+	for _, mode := range []string{"slot freed", "client done", "still busy", "disabled"} {
+		t.Run(mode, func(t *testing.T) {
+			publishExtensionUpdates(map[string]string{extStreamBodyZstd: "true"})
+			require.Zero(t, streamBodyWorkers.Load())
+			streamBodyWorkers.Store(maxStreamWorkers)
+			defer streamBodyWorkers.Store(0)
+			b := RetainStreamAuditBody(raw, true)
+			require.NotNil(t, b)
+			defer b.Close()
+			require.Eventually(t, func() bool { return len(streamBodyWaiters) == 1 }, 2*time.Second, time.Millisecond)
+			switch mode {
+			case "slot freed":
+				streamBodyWorkers.Add(-1)
+			case "client done":
+				b.finish()
+			case "disabled":
+				publishExtensionUpdates(map[string]string{extStreamBodyZstd: "false"})
+				streamBodyWorkers.Add(-1)
+			}
+			select {
+			case <-b.done:
+			case <-time.After(2 * time.Second):
+				t.Fatal("busy slot did not finish")
+			}
+			require.Empty(t, streamBodyWaiters)
+			require.Equal(t, mode == "slot freed", b.packed != nil)
+			got, err := b.Bytes()
+			require.NoError(t, err)
+			require.True(t, bytes.Equal(raw, got))
+		})
+	}
 }
 
 func TestOpenAILargeStreamCommitAfterRetry(t *testing.T) {

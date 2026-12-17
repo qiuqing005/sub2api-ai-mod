@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"math/rand"
 	"net/http"
 	"strconv"
 	"strings"
@@ -58,9 +59,11 @@ func TestSegmentedResponsesWireAndPrecommitReplay(t *testing.T) {
 			require.True(t, bytes.Equal(want, readRequestBody(t, req.Body)))
 			require.NoError(t, req.Body.Close())
 			u := req.Body.(*openAIStreamUpload)
-			require.True(t, u.commit())
+			require.False(t, u.commit(), "the replay reader is still in flight")
 			require.Nil(t, u.segments)
 			require.True(t, bytes.Equal(want, readRequestBody(t, replay)))
+			require.NoError(t, replay.Close())
+			require.True(t, u.commit())
 			_, err = req.GetBody()
 			require.ErrorIs(t, err, http.ErrBodyReadAfterClose)
 		})
@@ -105,6 +108,9 @@ func TestSegmentedResponsesForward(t *testing.T) {
 		require.Equal(t, []bool{wantSegments, wantSegments}, up.segmented)
 		require.Len(t, up.bodies, 2)
 		require.True(t, bytes.Equal(up.bodies[0], up.bodies[1]))
+		if !isOpenAICompatMessagesBridgeBody(up.bodies[0]) {
+			require.NotEmpty(t, up.requests[0].Header.Get("originator"))
+		}
 		require.Equal(t, "model="+gjson.GetBytes(up.bodies[0], "model").String(), up.requests[0].Header.Get(openAICodexRoutingHintHeader))
 		return up.bodies[0]
 	}
@@ -116,6 +122,7 @@ func TestSegmentedResponsesForward(t *testing.T) {
 		{"ordinary", "", true},
 		{"already instructed", `"instructions":"keep",`, true},
 		{"explicit store", `"store":true,`, true},
+		{"replaced legacy marker", `"instructions":["<sub2api-claude-code-todo-guard>"],`, true},
 		{"tools", `"tools":[{"type":"function","name":"test","parameters":{"type":"object"}}],`, false},
 		{"duplicate", `"model":"gpt-5.1",`, false},
 		{"metadata", `"metadata":{"key":"value"},`, false},
@@ -177,6 +184,7 @@ func TestSegmentedResponsesZstd(t *testing.T) {
 	require.NoError(t, err)
 	defer replay.Close()
 	require.True(t, bytes.Equal(wire, readRequestBody(t, replay)))
+	require.NoError(t, replay.Close())
 	legacy, err := codexRequestZstdEncoder()
 	require.NoError(t, err)
 	var h, ref zstd.Header
@@ -219,6 +227,28 @@ func TestSegmentedResponsesRejectChangedWire(t *testing.T) {
 		require.NoError(t, req.Body.Close())
 	}
 	require.Equal(t, "gpt-5.4", gjson.GetBytes(b.bytes(), "model").Str)
+}
+
+func TestSegmentedZstdBlocksSurviveEncoderReuse(t *testing.T) {
+	raw := make([]byte, segmentZstdWindow+321)
+	_, err := rand.New(rand.NewSource(24)).Read(raw)
+	require.NoError(t, err)
+	in := &segmentedOpenAIBody{parts: [][]byte{raw[:17], raw[17:]}}
+	frame, err := in.encodeZstd(context.Background())
+	require.NoError(t, err)
+	require.Greater(t, len(frame.parts), 2)
+	require.Nil(t, frame.source)
+	for _, part := range frame.parts {
+		require.LessOrEqual(t, cap(part), 128<<10)
+	}
+	replay := frame.reader()
+	other := &segmentedOpenAIBody{parts: [][]byte{make([]byte, len(raw))}}
+	_, err = other.encodeZstd(context.Background())
+	require.NoError(t, err)
+	got, err := io.ReadAll(replay)
+	require.NoError(t, err)
+	require.Equal(t, frame.size(), int64(len(got)))
+	require.True(t, bytes.Equal(raw, decodeZstd(t, got)))
 }
 
 func TestSegmentedResponsesBudgetAndOutputBoundary(t *testing.T) {

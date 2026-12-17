@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"sync"
+	"time"
 
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/httputil"
@@ -148,13 +149,54 @@ type MemoryStats struct {
 	LimitBytes   int64            `json:"limit_bytes"`
 	UsedBytes    int64            `json:"used_bytes"`
 	Disk         sealedtemp.Stats `json:"disk"`
+	Resources    ResourceStats    `json:"resources"`
+}
+
+type ResourceStats struct {
+	Strategy  string `json:"strategy"`
+	DiskBusy  bool   `json:"disk_busy"`
+	Rust      string `json:"rust"`
+	Scans     uint64 `json:"scans"`
+	Decodes   uint64 `json:"decodes"`
+	Fallbacks uint64 `json:"fallbacks"`
+}
+
+func resourceStats() ResourceStats {
+	result := ResourceStats{
+		Strategy: "static", Rust: "go",
+		Scans: nativeScanHits.Load(), Decodes: nativeDecodeHits.Load(), Fallbacks: nativeDecodeFallbacks.Load(),
+	}
+	if extensionEnabled(extRustCore) {
+		result.Rust = "fallback"
+		if nativeCoreReady {
+			result.Rust = "active"
+		}
+	}
+	if extensionEnabled(extSmartResources) {
+		p := auditResources.current(time.Now())
+		result.DiskBusy = p.disk
+		switch {
+		case p.at.IsZero() || (!extensionEnabled(extStreamBodyZstd) && !extensionEnabled(extStreamBodyDisk)):
+			result.Strategy = "idle"
+			result.DiskBusy = false
+		case p.cpu && p.memory:
+			result.Strategy = "limited"
+		case p.cpu:
+			result.Strategy = "paused"
+		case p.memory:
+			result.Strategy = "early"
+		default:
+			result.Strategy = "balanced"
+		}
+	}
+	return result
 }
 
 func (s *SettingService) MemoryStats() MemoryStats {
 	m := &s.memory
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	stats := MemoryStats{StartupBytes: m.startup, Disk: sealedtemp.Snapshot()}
+	stats := MemoryStats{StartupBytes: m.startup, Disk: sealedtemp.Snapshot(), Resources: resourceStats()}
 	if m.budget != nil {
 		stats.LimitBytes, stats.UsedBytes = m.budget.Snapshot()
 	}

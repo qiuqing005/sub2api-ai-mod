@@ -799,6 +799,14 @@ export interface MemorySettings {
 }
 
 export interface MemoryStats {
+  resources?: {
+    strategy: "static" | "idle" | "limited" | "paused" | "early" | "balanced";
+    disk_busy: boolean;
+    rust: "go" | "active" | "fallback";
+    scans: number;
+    decodes: number;
+    fallbacks: number;
+  };
   startup_bytes: number;
   limit_bytes: number;
   used_bytes: number;

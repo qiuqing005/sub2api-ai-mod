@@ -62,8 +62,15 @@ func rememberOpenAIResponsesClientInstructions(c *gin.Context, body []byte) {
 	raw := ""
 	if bytes.Contains(body, openAIResponsesInstructionsFieldMarker) || JSONMayEscapePlainASCII(body) {
 		if value := gjson.GetBytes(body, "instructions"); value.Exists() {
-			raw = compactOpenAIResponsesInstructionsRaw(value.Raw)
+			raw = value.Raw
 		}
+	}
+	rememberOpenAIInstructionsRaw(c, raw)
+}
+
+func rememberOpenAIInstructionsRaw(c *gin.Context, raw string) {
+	if raw != "" {
+		raw = compactOpenAIResponsesInstructionsRaw(raw)
 	}
 	c.Set(openAIResponsesClientInstructionsKey, openAIResponsesClientInstructions{raw: raw})
 	c.Set(openAIResponsesInstructionsEchoRestoreKey, "")

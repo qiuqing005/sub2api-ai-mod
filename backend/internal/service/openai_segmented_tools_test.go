@@ -30,9 +30,10 @@ func toolSegmentFixture(size int) string {
 func TestSegmentedToolsDifferential(t *testing.T) {
 	old := runtimeExtensions.Swap(nil)
 	t.Cleanup(func() { runtimeExtensions.Store(old) })
-	run := func(t *testing.T, raw []byte, enabled, zipped, eligible, cli bool) []byte {
+	run := func(t *testing.T, raw []byte, enabled, zipped, eligible, cli, lateEdit bool) []byte {
 		t.Helper()
 		publishExtensionUpdates(map[string]string{
+			extRustCore:   strconv.FormatBool(enabled),
 			extToolMemory: strconv.FormatBool(enabled), extSegmentedJSON: strconv.FormatBool(!zipped),
 			extSegmentedZstd: strconv.FormatBool(zipped),
 		})
@@ -52,7 +53,16 @@ func TestSegmentedToolsDifferential(t *testing.T) {
 		}
 		a := newOpenAIResetRetryAccount()
 		a.Extra = map[string]any{"codex_request_compression": zipped}
-		result, err := svc.Forward(c.Request.Context(), c, a, raw)
+		if lateEdit {
+			a.Extra["openai_device_id"] = "local-test-device"
+		}
+		var fields *OpenAIResponsesIngress
+		if enabled {
+			MarkOpenAIRequestBodyJSONValidated(c)
+			parsed := ParseOpenAIResponsesIngress(raw)
+			fields = &parsed
+		}
+		result, err := svc.ForwardWithIngress(c.Request.Context(), c, a, raw, nil, fields)
 		require.NoError(t, err)
 		require.Equal(t, 5, result.Usage.InputTokens)
 		require.Len(t, up.bodies, 1)
@@ -71,6 +81,10 @@ func TestSegmentedToolsDifferential(t *testing.T) {
 		hit            bool
 	}{
 		{"parallel", "", "", true},
+		{"native escaped output", `\u4e2d\ud83c\udf10`, `abcdef012345678901`, true},
+		{"escaped chat", `"role":"user","content":"read"`, `"type":"message","role":"user","content":[{"type":"input_text","text":"` + strings.Repeat(`a\n\u4e2d`, 1024) + `"}]`, true},
+		{"late account edit", `"content":"ok"`, `"content":"` + strings.Repeat(`\n\"\\\u4e2d`, 1024) + `"`, false},
+		{"system promotion", `"role":"user","content":"read"`, `"role":"system","content":"` + strings.Repeat(`a\n\u4e2d`, 1024) + `"`, false},
 		{"cli parallel", "", "", true},
 		{"cli zstd", "", "", true},
 		{"declaration", "", "", true},
@@ -152,8 +166,9 @@ func TestSegmentedToolsDifferential(t *testing.T) {
 			}
 			raw := []byte(fixture)
 			cli := strings.HasPrefix(tc.name, "cli ")
-			want := run(t, raw, false, zipped, false, cli)
-			got := run(t, raw, true, zipped, tc.hit, cli)
+			late := tc.name == "late account edit"
+			want := run(t, raw, false, zipped, false, cli, late)
+			got := run(t, raw, true, zipped, tc.hit, cli, late)
 			require.True(t, bytes.Equal(want, got), "wire differs, legacy=%d optimized=%d", len(want), len(got))
 			if tc.hit {
 				for _, key := range []string{"input", "tools"} {
@@ -168,12 +183,59 @@ func TestSegmentedToolsDifferential(t *testing.T) {
 	}
 }
 
+func TestSegmentedHistoryStrictDecode(t *testing.T) {
+	text := strings.Repeat(`\u4e2d\ud83c\udf10\"\\\n`, 3100)
+	for _, input := range []string{
+		`{"role":"user","content":"` + text + `"}`,
+		`{"role":"assistant","content":[{"type":"output_text","te\u0078t":"` + text + `"}]}`,
+		`{"role":"developer","content":"` + text + `"}`,
+		`{"role":"user","content":{"0":{"text":"` + text + `"}}}`,
+		`{"type":"function_call","name":"run","call_id":"fc_a","arguments":"{\"arg\":\"` + text + `\"}"}`,
+		`{"type":"custom_tool_call_output","call_id":"other","output":"` + text + `"}`,
+		`{"role":"user","content":"` + text + `","metadata":[-0,1.50e+34,9007199254740993,null]}`,
+	} {
+		raw := []byte(`{"model":"test","input":[` + input + `]}`)
+		want, err := decodeOpenAIHTTPHistory(raw)
+		require.NoError(t, err)
+		got, eligible := decodeOpenAISegmentCandidate(raw, true)
+		require.Equal(t, plainResponsesText(want) || plainResponsesTools(want), eligible)
+		if eligible {
+			_, err = marshalOpenAIUpstreamJSON(got)
+			require.ErrorContains(t, err, "unresolved segmented history text")
+			require.NoError(t, materializeHistoryText(got))
+		}
+		require.Equal(t, want, got)
+		if !eligible {
+			withoutTools, hit := decodeOpenAISegmentCandidate(raw, false)
+			require.False(t, hit)
+			require.Equal(t, want, withoutTools)
+		}
+	}
+	for _, s := range []string{
+		`{"input":[],"in\u0070ut":[]}`,
+		`{"input":[{"role":"user","content":"first","content":"last"}]}`,
+		`{"input":[{"role":"user","content":"` + text + `\ud800"}]}`,
+		`{"input":[{"role":"user","content":"` + text + "\xff" + `"}]}`,
+		`{"input":[{"role":"user","content":"` + text + `"}]} null`,
+		`{"input":[{"role":"user","content":"` + text + `"}`,
+	} {
+		raw := []byte(s)
+		require.False(t, canReuseOpenAIJSONWire(raw))
+		got, eligible := decodeOpenAISegmentCandidate(raw, true)
+		require.False(t, eligible)
+		require.Nil(t, got)
+	}
+}
+
 func TestSegmentedToolsBorrowAndDecode(t *testing.T) {
 	raw := []byte(toolSegmentFixture(segmentZstdWindow))
 	want, err := decodeOpenAIHTTPHistory(raw)
 	require.NoError(t, err)
-	got, err := decodeOpenAIHTTPHistoryForSegments(raw, true)
-	require.NoError(t, err)
+	got, eligible := decodeOpenAISegmentCandidate(raw, true)
+	require.True(t, eligible)
+	borrowed := got["input"].([]any)[8].(map[string]any)["output"].(borrowedHistoryText)
+	require.Same(t, &raw[bytes.LastIndex(raw, []byte(`"output":`))+len(`"output":`)], &borrowed.quoted[0])
+	require.NoError(t, materializeHistoryText(got))
 	require.Equal(t, want, got)
 	view := newOpenAIRequestView(raw)
 	view.MarkPatchSet("store", false)

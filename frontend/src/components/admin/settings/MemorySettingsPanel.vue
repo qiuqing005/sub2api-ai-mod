@@ -1,5 +1,22 @@
 <template>
   <div class="space-y-3 py-4 text-sm text-gray-800 dark:text-gray-100" data-testid="memory-settings">
+    <dl v-if="stats?.resources && !failed" data-testid="resource-status"
+      class="grid gap-3 border-b border-gray-100 pb-4 text-xs sm:grid-cols-2 dark:border-dark-700">
+      <div>
+        <dt class="text-gray-500 dark:text-gray-400">{{ label('backgroundTasks') }}</dt>
+        <dd class="mt-1 font-medium">{{ label(`policy_${stats.resources.strategy}`) }}</dd>
+        <dd v-if="stats.resources.disk_busy" class="mt-1 text-amber-700 dark:text-amber-400">{{ label('diskBusy') }}</dd>
+      </div>
+      <div>
+        <dt class="text-gray-500 dark:text-gray-400">{{ label('jsonCore') }}</dt>
+        <dd class="mt-1 font-medium" :class="{ 'text-amber-700 dark:text-amber-400': stats.resources.rust === 'fallback' }">
+          {{ label(`core_${stats.resources.rust}`) }}
+        </dd>
+        <dd v-if="stats.resources.rust === 'active'" class="mt-1 break-words tabular-nums text-gray-500 dark:text-gray-400">
+          {{ t('admin.settings.extensions.pool.coreCounts', stats.resources) }}
+        </dd>
+      </div>
+    </dl>
     <div class="flex flex-wrap items-center justify-between gap-3">
       <div>
         <h4 id="body-budget-label" class="font-medium">{{ label('budget') }}</h4>

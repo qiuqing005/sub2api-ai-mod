@@ -87,6 +87,7 @@ func TestResponsesToolStreamLifecycle(t *testing.T) {
 	}
 	defer set(prev)
 	set(service.ExtensionFlags{"responses_segmented_json_enabled": true, "responses_segmented_zstd_enabled": true,
+		"smart_resources_enabled": true, "rust_core_enabled": true,
 		"responses_tool_memory_enabled": true, "stream_body_disk_enabled": true, "stream_body_zstd_enabled": true})
 	dec, err := zstd.NewReader(nil, zstd.WithDecoderConcurrency(1))
 	require.NoError(t, err)
