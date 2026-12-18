@@ -260,12 +260,12 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketRawRelay(
 				result := turnResult(turn.RequestModel)
 				result.RequestID = turn.RequestID
 				result.Usage = OpenAIUsage{
-					InputTokens:              turn.Usage.InputTokens,
-					OutputTokens:             turn.Usage.OutputTokens,
-					CacheCreationInputTokens: turn.Usage.CacheCreationInputTokens,
-					CacheReadInputTokens:     turn.Usage.CacheReadInputTokens,
-					ImageOutputTokens:        turn.Usage.ImageOutputTokens,
+					InputTokens:          turn.Usage.InputTokens,
+					OutputTokens:         turn.Usage.OutputTokens,
+					CacheReadInputTokens: turn.Usage.CacheReadInputTokens,
+					ImageOutputTokens:    turn.Usage.ImageOutputTokens,
 				}
+				result.Usage.setCacheWrites(turn.Usage.CacheCreationInputTokens, turn.Usage.CacheWriteBreakdown)
 				result.UpstreamResponseModel = turn.ResponseModel
 				result.UpstreamResponseModelConflict = turn.ResponseModelConflict
 				result.UpstreamResponseServiceTier = normalizeObservedOpenAIServiceTier(turn.ResponseServiceTier)

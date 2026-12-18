@@ -32,7 +32,7 @@
           <dl v-if="block.pairs.length" class="pairs grid grid-cols-2 gap-x-4 gap-y-3 tabular-nums">
             <div v-for="key in block.pairs" :key="key" :data-field="key"
               :class="{ 'col-span-2': ['endpoint', 'agent', 'detail', 'upstream', 'settled'].includes(key) }">
-              <dt class="text-xs text-gray-500 dark:text-gray-400">{{ label(key) }}</dt>
+              <dt class="text-xs text-gray-500 dark:text-gray-400">{{ label(key === 'first' ? 'visibleFirst' : key) }}</dt>
               <dd class="mt-1" :class="[block.id === 'focus' && 'text-base font-semibold', health(key)]">
                 {{ value(key) }}
                 <div v-if="key === 'settled' && event?.settlement" class="mt-1 text-xs">

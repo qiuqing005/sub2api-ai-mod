@@ -87,7 +87,7 @@ vi.mock('xlsx', () => ({
 
 vi.mock('@/api/admin/ops', () => ({
   listErrorLogs,
-  getDashboardOverview: vi.fn().mockResolvedValue({ system_metrics: null }),
+  getUsageResources: vi.fn().mockResolvedValue(null),
 }))
 vi.mock('@/stores/auth', () => ({ useAuthStore: () => ({ user: { id: 27, role: 'admin' }, isAdmin: true }) }))
 vi.mock('@/stores/adminSettings', () => ({ useAdminSettingsStore: () => ({ opsMonitoringEnabled: true }) }))
@@ -145,7 +145,7 @@ const UsageFiltersStub = defineComponent({
 })
 const UsageTableStub = {
   props: ['display'],
-  emits: ['userClick'],
+  emits: ['userClick', 'reorder'],
   template: '<div data-test="usage-table"><button class="user-click" @click="$emit(\'userClick\', 2)">user</button></div>',
 }
 const UserTokenRankingStub = {
@@ -529,7 +529,7 @@ describe('admin UsageView request ID column visibility', () => {
 
     const usageTable = wrapper.findComponent(UsageTableStub)
     expect(usageTable.props('display')).not.toContain('id')
-    expect(usageTable.props('display')).toHaveLength(25)
+    expect(usageTable.props('display')).toEqual(expect.arrayContaining(['username', 'model', 'effort', 'cost', 'standardCost', 'cacheWrite']))
     await wrapper.get('[data-testid=usage-display-settings]').trigger('click')
     await wrapper.get('input[value=id]').setValue(true)
     expect(usageTable.props('display')).not.toContain('id')
@@ -602,10 +602,16 @@ describe('admin UsageView request ID column visibility', () => {
 
     const usageTable = wrapper.findComponent(UsageTableStub)
     expect(usageTable.props('display')).toContain('username')
+    const rest = usageTable.props('display').filter((k: string) => k !== 'model')
+    usageTable.vm.$emit('reorder', ['model', ...rest])
+    await wrapper.vm.$nextTick()
+    expect(usageTable.props('display')[0]).toBe('model')
     await wrapper.get('[data-testid=usage-display-settings]').trigger('click')
     await wrapper.get('input[value=username]').setValue(false)
+    expect(usageTable.props('display')).toContain('username')
     await wrapper.get('[data-testid=apply-display]').trigger('click')
     expect(usageTable.props('display')).not.toContain('username')
+    expect(usageTable.props('display')[0]).toBe('model')
   })
 })
 

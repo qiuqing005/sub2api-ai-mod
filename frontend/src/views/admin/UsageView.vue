@@ -1,7 +1,8 @@
 <template>
   <AppLayout>
     <div class="min-w-0 space-y-3">
-      <UsageStatsCards :stats="usageStats" :display="summaryDisplay" :snapshot="snapshot" :complete-rows="completeRows" />
+      <UsageStatsCards :stats="usageStats" :display="summaryDisplay" :snapshot="snapshot" :complete-rows="completeRows"
+        :interval="interval" @interval="setIntervalSeconds" />
       <!-- Charts Section -->
       <div>
           <div class="flex flex-wrap items-center gap-2">
@@ -105,6 +106,7 @@
             :data="usageLogs"
             :loading="loading"
             :display="usageDisplay"
+            @reorder="reorder('usage', $event)"
             :report="reportDisplay"
             @settings="editing = 'report'"
             :server-side-sort="true"
@@ -122,6 +124,7 @@
             :rows="errRows" :total="errTotal" :loading="errLoading"
             :page="errPage" :page-size="errPageSize"
             :display="errorDisplay"
+            @reorder="reorder('error', $event)"
             :report="canInspect ? reportDisplay : undefined"
             @settings="editing = 'report'"
             user-clickable
@@ -177,12 +180,12 @@ import { provideAdminExtensions } from '@/composables/useAdminExtensions'
 import { usageCSVLine } from '@/utils/usageExport'
 import BackgroundExport from '@/components/usage/BackgroundExport.vue'
 import AccountPerformance from '@/components/admin/usage/AccountPerformance.vue'
-import { ref, reactive, computed, onMounted, onUnmounted, watch } from 'vue'
+import { ref, reactive, computed, onMounted, onUnmounted, onActivated, onDeactivated, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useAuthStore } from '@/stores/auth'
 import { useAdminSettingsStore } from '@/stores/adminSettings'
 import UsageDisplaySettings from '@/components/admin/usage/UsageDisplaySettings.vue'
-import { activeDisplay, displayKey, loadDisplay, resource, saveDisplay, type Preferences, type Scope } from '@/components/admin/usage/usageDisplay'
+import { activeDisplay, displayKey, loadDisplay, reorderColumns, resource, saveDisplay, type Preferences, type Scope } from '@/components/admin/usage/usageDisplay'
 import { useDisplayLabels } from '@/components/admin/usage/usageDisplayLabels'
 import { useUsageDisplaySnapshot } from '@/components/admin/usage/useUsageDisplaySnapshot'
 import { saveAs } from 'file-saver'
@@ -669,9 +672,12 @@ const editing = ref<Scope | null>(null)
 const usageDisplay = computed(() => activeDisplay('usage', preferences.value.usage).order)
 const errorDisplay = computed(() => activeDisplay('error', preferences.value.error).order)
 const reportDisplay = computed(() => activeDisplay('report', preferences.value.report))
-const { snapshot, showResources, refreshSnapshot } = useUsageDisplaySnapshot(
+const pageActive = ref(true)
+onActivated(() => { pageActive.value = true })
+onDeactivated(() => { pageActive.value = false })
+const { snapshot, showResources, refreshSnapshot, interval, setIntervalSeconds } = useUsageDisplaySnapshot(
   computed(() => auth.isAdmin && adminSettings.opsMonitoringEnabled ? key.value : ''),
-  computed(() => preferences.value.summary.fields.some(resource)),
+  computed(() => pageActive.value && preferences.value.summary.fields.some(resource)),
 )
 const summaryDisplay = computed(() => activeDisplay('summary', preferences.value.summary).order
   .filter(k => !resource(k) || showResources.value))
@@ -683,6 +689,10 @@ function applyDisplay(value: Preferences) {
   preferences.value = value
   editing.value = null
   if (!saveDisplay(key.value, value)) appStore.showWarning(label('local'))
+}
+function reorder(scope: 'usage' | 'error', fields: string[]) {
+  const value = preferences.value
+  applyDisplay({ ...value, [scope]: reorderColumns(value[scope], fields) })
 }
 
 // Detail tabs

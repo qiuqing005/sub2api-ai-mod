@@ -37,6 +37,7 @@ func ParseInflightFilter(q url.Values, owner int64) (int64, service.UsageInfligh
 	filter := service.UsageInflightFilter{
 		PageSize: 10, Model: strings.TrimSpace(q.Get("model")), RequestID: strings.TrimSpace(q.Get("request_id")),
 		RequestType: q.Get("request_type"), OldestFirst: q.Get("sort_order") == "asc",
+		CountOnly: q.Get("count_only") == "true",
 	}
 	if size, err := strconv.Atoi(q.Get("page_size")); err == nil && size > 0 {
 		filter.PageSize = min(size, 100)

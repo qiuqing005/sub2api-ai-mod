@@ -80,7 +80,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, toRaw, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import Icon from '@/components/icons/Icon.vue'
 import { activeDisplay, fieldGroups, moveField, preset, resource, scopes, selectFields, type Preferences, type Scope } from './usageDisplay'
 import { useDisplayLabels } from './usageDisplayLabels'
@@ -89,7 +89,11 @@ const props = defineProps<{ initial: Scope; value: Preferences; inspect: boolean
 const emit = defineEmits<{ close: []; apply: [value: Preferences] }>()
 const label = useDisplayLabels()
 const dialog = ref<HTMLDialogElement>()
-const draft = ref(structuredClone(toRaw(props.value)))
+// A reordered layout can still have reactive arrays below the top-level object.
+const draft = ref<Preferences>(Object.fromEntries(scopes.map(s => {
+  const { order, fields } = props.value[s]
+  return [s, { order: [...order], fields: [...fields] }]
+})) as Preferences)
 const scope = ref(props.initial)
 const query = ref('')
 const ordering = ref(false)

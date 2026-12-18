@@ -15,6 +15,7 @@ import (
 	coderws "github.com/coder/websocket"
 	"github.com/tidwall/gjson"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/xai"
 )
 
@@ -29,6 +30,7 @@ type Usage struct {
 	ImageInputTokens         int
 	OutputTokens             int
 	CacheCreationInputTokens int
+	CacheWriteBreakdown      apicompat.CacheWriteBreakdown
 	CacheReadInputTokens     int
 	ImageOutputTokens        int
 }
@@ -1197,13 +1199,13 @@ func parseUsageAndAccumulate(
 		))
 	}
 	parsedUsage := Usage{
-		InputTokens:              inputTokens,
-		ImageInputTokens:         int(imageInputTokens),
-		OutputTokens:             outputTokens,
-		CacheCreationInputTokens: openAICacheCreationTokensFromUsage(usageResult),
-		CacheReadInputTokens:     cachedTokens,
-		ImageOutputTokens:        int(imageTokens),
+		InputTokens:          inputTokens,
+		ImageInputTokens:     int(imageInputTokens),
+		OutputTokens:         outputTokens,
+		CacheReadInputTokens: cachedTokens,
+		ImageOutputTokens:    int(imageTokens),
 	}
+	parsedUsage.CacheCreationInputTokens, parsedUsage.CacheWriteBreakdown = apicompat.ParseCacheWrites(usageResult)
 
 	if isTerminalEvent(strings.TrimSpace(eventType)) {
 		if relayUsageHasTokens(parsedUsage) || !relayUsageHasTokens(state.turnUsage) {
@@ -1234,6 +1236,7 @@ func mergeRelayUsageNonZero(dst *Usage, src Usage) {
 	}
 	if src.CacheCreationInputTokens > 0 {
 		dst.CacheCreationInputTokens = src.CacheCreationInputTokens
+		dst.CacheWriteBreakdown = src.CacheWriteBreakdown
 	}
 	if src.CacheReadInputTokens > 0 {
 		dst.CacheReadInputTokens = src.CacheReadInputTokens
@@ -1255,6 +1258,10 @@ func finalizeRelayTurnUsage(state *relayState) Usage {
 	state.usage.ImageInputTokens += turnUsage.ImageInputTokens
 	state.usage.OutputTokens += turnUsage.OutputTokens
 	state.usage.CacheCreationInputTokens += turnUsage.CacheCreationInputTokens
+	state.usage.CacheWriteBreakdown.Tokens5m += turnUsage.CacheWriteBreakdown.Tokens5m
+	state.usage.CacheWriteBreakdown.Tokens1h += turnUsage.CacheWriteBreakdown.Tokens1h
+	state.usage.CacheWriteBreakdown.Tokens30m += turnUsage.CacheWriteBreakdown.Tokens30m
+	state.usage.CacheWriteBreakdown.Tokens12h += turnUsage.CacheWriteBreakdown.Tokens12h
 	state.usage.CacheReadInputTokens += turnUsage.CacheReadInputTokens
 	state.usage.ImageOutputTokens += turnUsage.ImageOutputTokens
 	state.turnUsage = Usage{}
@@ -1269,31 +1276,6 @@ func parseUsageIntField(value gjson.Result, required bool) (int, bool) {
 		return 0, false
 	}
 	return int(value.Int()), true
-}
-
-func openAICacheCreationTokensFromUsage(value gjson.Result) int {
-	for _, field := range []string{
-		"input_tokens_details.cache_write_tokens",
-		"prompt_tokens_details.cache_write_tokens",
-		"input_tokens_details.cache_creation_tokens",
-		"prompt_tokens_details.cache_creation_tokens",
-	} {
-		result := value.Get(field)
-		if result.Exists() {
-			return max(int(result.Int()), 0)
-		}
-	}
-	for _, field := range []string{
-		"cache_write_tokens",
-		"cache_creation_input_tokens",
-		"cache_write_input_tokens",
-		"cache_creation_tokens",
-	} {
-		if tokens := int(value.Get(field).Int()); tokens > 0 {
-			return tokens
-		}
-	}
-	return 0
 }
 
 func enrichResult(result *RelayResult, state *relayState, duration time.Duration) {

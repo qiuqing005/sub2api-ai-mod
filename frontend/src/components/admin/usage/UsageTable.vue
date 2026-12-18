@@ -27,6 +27,7 @@
         :default-sort-key="defaultSortKey"
         :default-sort-order="defaultSortOrder"
         @sort="(key, order) => $emit('sort', key, order)"
+        @reorder="emit('reorder', $event)"
         @settings="emit('settings')"
       >
         <template #diagnosis="{ row, close }">
@@ -70,12 +71,12 @@
                    class="break-all"
                    :class="i === 0 ? 'font-medium text-gray-900 dark:text-white' : 'text-gray-500 dark:text-gray-400'"
                    :style="i > 0 ? `padding-left: ${i * 0.75}rem` : ''">
-                <span v-if="i > 0" class="mr-0.5">↳</span>{{ step }}
+                <span v-if="i > 0" class="mr-0.5">↳</span>{{ step.trim() }}{{ i === 0 ? effortSuffix(row) : '' }}
               </div>
             </div>
             <div v-else-if="row.upstream_model && row.upstream_model !== row.model" class="space-y-0.5">
               <div class="break-all font-medium text-gray-900 dark:text-white">
-                {{ row.model }}
+                {{ row.model }}{{ effortSuffix(row) }}
               </div>
               <div class="break-all text-gray-500 dark:text-gray-400">
                 <span class="mr-0.5">↳</span>{{ row.upstream_model }}
@@ -83,13 +84,16 @@
             </div>
             <div v-else-if="row.response_model && row.response_model !== row.model" class="space-y-0.5">
               <div class="break-all font-medium text-gray-900 dark:text-white">
-                {{ row.model }}
+                {{ row.model }}{{ effortSuffix(row) }}
               </div>
               <div class="break-all text-gray-500 dark:text-gray-400" :title="t('usage.responseModel')">
                 <span class="mr-0.5">↳</span>{{ row.response_model }}
               </div>
             </div>
-            <span v-else class="font-medium text-gray-900 dark:text-white">{{ row.model }}</span>
+            <span v-else class="font-medium text-gray-900 dark:text-white">{{ row.model }}{{ effortSuffix(row) }}</span>
+            <div v-if="display?.includes('effort') && hasReasoningEffortMapping(row)" class="text-gray-500 dark:text-gray-400">
+              ↳ {{ t('usage.sentUpstreamModel') }} · {{ formatReasoningEffort(row.upstream_reasoning_effort) }}
+            </div>
             <div
               v-if="row.upstream_model_mismatch === true && row.upstream_response_model"
               class="break-all pl-3 text-[11px]"
@@ -701,6 +705,7 @@ const props = withDefaults(defineProps<Props>(), {
   flat: false
 })
 const emit = defineEmits<{
+  reorder: [fields: string[]]
   userClick: [userID: number, email?: string]
   sort: [key: string, order: 'asc' | 'desc']
   ipGeoBatchFailed: []
@@ -729,6 +734,11 @@ const hasReasoningEffortMapping = (row: AdminUsageLog): boolean => {
   const requested = row.reasoning_effort?.trim() || ''
   const forwarded = row.upstream_reasoning_effort?.trim() || ''
   return requested !== '' && forwarded !== '' && !reasoningEffortValuesEqual(requested, forwarded)
+}
+
+function effortSuffix(row: AdminUsageLog) {
+  const effort = row.reasoning_effort?.trim() || row.upstream_reasoning_effort?.trim()
+  return props.display?.includes('effort') && effort ? `-(${effort})` : ''
 }
 
 const sentUpstreamModel = (row: AdminUsageLog): string => row.upstream_model?.trim() || row.model?.trim() || ''

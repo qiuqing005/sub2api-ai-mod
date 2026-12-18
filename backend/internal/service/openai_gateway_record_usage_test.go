@@ -293,6 +293,25 @@ func max(a, b int) int {
 	return b
 }
 
+func TestOpenAIGatewayServiceRecordUsage_CacheWritesMatchInputBuckets(t *testing.T) {
+	for _, test := range []struct{ reported, want int }{{0, 30}, {40, 40}} {
+		repo := &openAIRecordUsageLogRepoStub{inserted: true}
+		svc := newOpenAIRecordUsageServiceForTest(repo, &openAIRecordUsageUserRepoStub{}, &openAIRecordUsageSubRepoStub{}, nil)
+		err := svc.RecordUsage(context.Background(), &OpenAIRecordUsageInput{
+			Result: &OpenAIForwardResult{
+				RequestID: "cache_writes", Model: "gpt-5.1",
+				Usage: OpenAIUsage{InputTokens: 100, OutputTokens: 5, CacheReadInputTokens: 7,
+					CacheCreationInputTokens: test.reported, CacheCreation5mTokens: 10, CacheCreation1hTokens: 20},
+			},
+			APIKey: &APIKey{ID: 1}, User: &User{ID: 2}, Account: &Account{ID: 3, Platform: PlatformOpenAI},
+		})
+		require.NoError(t, err)
+		require.NotNil(t, repo.lastLog)
+		require.Equal(t, test.want, repo.lastLog.CacheCreationTokens)
+		require.Equal(t, 105, repo.lastLog.TotalTokens())
+	}
+}
+
 func TestOpenAIGatewayServiceRecordUsage_ZeroUsageStillWritesUsageLog(t *testing.T) {
 	usageRepo := &openAIRecordUsageLogRepoStub{inserted: true}
 	billingRepo := &openAIRecordUsageBillingRepoStub{result: &UsageBillingApplyResult{Applied: true}}

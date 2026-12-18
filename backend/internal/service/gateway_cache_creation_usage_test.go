@@ -288,7 +288,11 @@ func assertAnthropicCacheCreationOverrideCosts(t *testing.T, result *ForwardResu
 		}))
 		require.NotNil(t, usageRepo.lastLog)
 		require.Equal(t, wantOverridden, usageRepo.lastLog.CacheTTLOverridden)
-		require.Equal(t, result.Usage.CacheCreationInputTokens, usageRepo.lastLog.CacheCreationTokens)
+		wantWrites := result.Usage.CacheCreationInputTokens
+		if wantWrites == 0 {
+			wantWrites = result.Usage.CacheCreation5mTokens + result.Usage.CacheCreation1hTokens
+		}
+		require.Equal(t, wantWrites, usageRepo.lastLog.CacheCreationTokens)
 		require.Equal(t, result.Usage.CacheCreation5mTokens, usageRepo.lastLog.CacheCreation5mTokens)
 		require.Equal(t, result.Usage.CacheCreation1hTokens, usageRepo.lastLog.CacheCreation1hTokens)
 		require.InDelta(t, wantCacheCost, usageRepo.lastLog.CacheCreationCost, 1e-12)

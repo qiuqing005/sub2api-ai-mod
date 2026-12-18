@@ -15,6 +15,7 @@
         default-sort-order="desc"
         @sort="onSort"
         @settings="emit('settings')"
+        @reorder="emit('reorder', $event)"
         @rowClick="(row: OpsErrorLog) => emit('openErrorDetail', row.id)"
       >
         <template #diagnosis="{ row, close }">
@@ -352,6 +353,7 @@ interface Props {
 }
 
 interface Emits {
+  (e: 'reorder', fields: string[]): void
   (e: 'settings'): void
   (e: 'openErrorDetail', id: number): void
   (e: 'update:page', value: number): void

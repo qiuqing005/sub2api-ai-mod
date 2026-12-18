@@ -1,27 +1,36 @@
 <template>
   <div v-if="display" v-show="display.length" class="display-overview">
     <section v-if="totals.length" class="totals" :aria-label="label('stats')">
-      <div v-for="k in totals" :key="k" :data-stat="k" class="min-w-0 px-3 py-2">
-        <span>{{ label(k) }}</span>
-        <strong :class="k === 'hit' && 'text-primary-600 dark:text-primary-400'">{{ metrics[k].value }}</strong>
-        <small v-if="metrics[k].note">{{ metrics[k].note }}</small>
+      <div v-for="k in totals" :key="k" :data-stat="k" class="metric">
+        <span class="metric-title"><Icon :name="icons[k]" size="sm" />{{ label(k) }}</span>
+        <strong :title="metrics[k].exact">{{ metrics[k].value }}</strong>
+        <small v-if="metrics[k].note" :title="metrics[k].detail">{{ metrics[k].note }}</small>
       </div>
     </section>
     <section v-if="resources.length" class="resources" :aria-label="label('resources')">
-      <div class="flex flex-wrap items-center justify-between gap-1">
+      <div class="flex flex-wrap items-center gap-x-2 gap-y-1">
         <b>{{ label('resources') }}</b>
-        <time v-if="sampleTime" :datetime="snapshot?.created_at" :title="sampleTime.toLocaleString()">{{ sampleTime.toLocaleTimeString([], { hour12: false }) }}</time>
+        <time v-if="sampleTime" class="text-[11px]" :datetime="snapshot?.created_at" :title="sampleTime.toLocaleString()">{{ sampleTime.toLocaleTimeString([], { hour12: false }) }}</time>
         <span v-else>{{ label('missing') }}</span>
         <span v-if="expired" class="text-amber-700 dark:text-amber-400">{{ label('stale') }}</span>
+        <label class="relative ml-auto flex items-center gap-1 rounded px-1 py-1 text-primary-600 hover:bg-primary-50 focus-within:ring-2 dark:text-primary-400 dark:hover:bg-dark-700" :title="label('refreshInterval')">
+          <Icon name="refresh" size="xs" />{{ interval }}s<Icon name="chevronDown" size="xs" />
+          <select :aria-label="label('refreshInterval')" :value="interval" class="absolute inset-0 w-full cursor-pointer opacity-0"
+            @change="emit('interval', Number(($event.target as HTMLSelectElement).value))">
+            <option v-for="n in snapshotIntervals" :key="n" :value="n">{{ n }}s</option>
+          </select>
+        </label>
       </div>
       <div v-for="k in resources" :key="k" :data-stat="k" class="resource-row">
-        <span>{{ label(k) }} · {{ source(k) }}</span>
-        <span class="h-1.5 overflow-hidden rounded bg-gray-200 dark:bg-dark-600">
-          <span class="block h-full rounded" :class="k === 'cpu' ? 'bg-teal-500' : 'bg-sky-500'"
-            :style="{ width: `${Math.max(0, Math.min(100, usage(k) ?? 0))}%` }"></span>
+        <span>{{ label(k) }}<span v-if="k !== 'cacheDisk'" class="source"> · {{ source(k) }}</span></span>
+        <span class="h-1.5 overflow-hidden rounded bg-gray-200 dark:bg-dark-600" aria-hidden="true">
+          <span class="meter" :style="{ width: `${Math.max(0, Math.min(100, usage(k) ?? 0))}%` }"></span>
         </span>
-        <b>{{ percent(usage(k)) }}</b>
-        <small v-if="k === 'memory'" class="col-span-3">{{ capacity }}</small>
+        <b v-if="k === 'cacheDisk'" :title="label('diskLegend')">{{ disk }}</b>
+        <b v-else>{{ percent(usage(k)) }}</b>
+        <small v-if="k === 'memory'" class="col-span-3" :title="label('memoryLegend')">
+          <span class="sr-only">{{ label('memoryLegend') }}: </span>{{ capacity }}
+        </small>
       </div>
     </section>
   </div>
@@ -120,7 +129,7 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 import { duration, hitRate, resource } from './usageDisplay'
-import type { Snapshot } from './useUsageDisplaySnapshot'
+import { snapshotIntervals, type Snapshot } from './useUsageDisplaySnapshot'
 import { useDisplayLabels } from './usageDisplayLabels'
 import { useI18n } from 'vue-i18n'
 import type { AdminUsageStatsResponse } from '@/api/admin/usage'
@@ -133,13 +142,19 @@ const props = withDefaults(defineProps<{
   display?: string[]
   completeRows?: Pick<AdminUsageLog, 'first_token_ms' | 'retry_count'>[]
   snapshot?: Snapshot | null
+  interval?: number
   showAccountCost?: boolean
   strikeStandardCost?: boolean
 }>(), {
   showAccountCost: true,
   strikeStandardCost: false,
+  interval: 1,
 })
 
+const emit = defineEmits<{ interval: [seconds: number] }>()
+const icons: Record<string, InstanceType<typeof Icon>['$props']['name']> = {
+  requests: 'chartBar', tokenSum: 'cube', hit: 'database', spend: 'creditCard', p50: 'bolt', avg: 'clock'
+}
 const { t } = useI18n()
 const label = useDisplayLabels()
 const totals = computed(() => props.display?.filter(k => !resource(k)) ?? [])
@@ -149,9 +164,8 @@ const sampleTime = computed(() => {
   return Number.isFinite(time) ? new Date(time) : null
 })
 const expired = ref(false)
-watch(sampleTime, (time, _, cleanup) => {
-  // Snapshots normally arrive every minute. Re-evaluate expiry without polling Ops.
-  const remaining = time ? time.getTime() + 5 * 60_000 - Date.now() : null
+watch([sampleTime, () => props.interval], ([time, interval], _, cleanup) => {
+  const remaining = time ? time.getTime() + Math.max(5000, interval * 3000) - Date.now() : null
   expired.value = remaining != null && remaining <= 0
   if (remaining != null && remaining > 0 && remaining < 2_147_483_647) {
     const timer = window.setTimeout(() => { expired.value = true }, remaining)
@@ -165,15 +179,27 @@ function source(key: string) {
 function usage(key: string) {
   const s = props.snapshot
   if (key === 'cpu') return s?.cpu_usage_percent
+  if (key === 'cacheDisk') {
+    const limit = s?.cache_disk_limit_bytes
+    return limit && limit > 0 && s.cache_disk_used_bytes != null ? s.cache_disk_used_bytes / limit * 100 : null
+  }
   return s?.memory_usage_percent ?? (s?.memory_used_mb != null && s.memory_total_mb && s.memory_total_mb > 0
     ? s.memory_used_mb / s.memory_total_mb * 100 : null)
 }
+function formatBytes(bytes?: number | null) {
+  if (bytes == null || !Number.isFinite(bytes) || bytes < 0) return '-'
+  if (bytes < 1024) return `${bytes} B`
+  if (bytes < 1024 ** 2) return `${+(bytes / 1024).toFixed(1)} KiB`
+  if (bytes < 1024 ** 3) return `${+(bytes / 1024 ** 2).toFixed(1)} MiB`
+  return `${+(bytes / 1024 ** 3).toFixed(2)} GiB`
+}
 const capacity = computed(() => {
-  const used = props.snapshot?.memory_used_mb
-  const total = props.snapshot?.memory_total_mb
-  if (used == null || total == null || total <= 0) return '- / - GiB'
-  return `${+(used / 1024).toFixed(2)} / ${+(total / 1024).toFixed(2)} GiB`
+  const s = props.snapshot
+  const container = s?.container_memory_mb
+  const gib = (mb?: number | null) => mb == null ? '-' : +(mb / 1024).toFixed(2)
+  return `${formatBytes(container == null ? null : container * 1024 ** 2)} / ${gib(s?.memory_used_mb)} / ${gib(s?.memory_total_mb)} GiB`
 })
+const disk = computed(() => `${formatBytes(props.snapshot?.cache_disk_used_bytes)} / ${formatBytes(props.snapshot?.cache_disk_limit_bytes)}`)
 const percent = (n?: number | null) => n == null || !Number.isFinite(n) ? '-' : `${n.toFixed(1)}%`
 const count = (n?: number | null) => n?.toLocaleString('en-US') ?? '-'
 const money = (n?: number | null) => n != null ? `$${n.toFixed(4)}` : '-'
@@ -187,14 +213,19 @@ const fallback = computed(() => {
   const retries = rows.every(row => Number.isFinite(row.retry_count)) ? rows.reduce((n, row) => n + row.retry_count, 0) : null
   return { p50, retries }
 })
-const metrics = computed<Record<string, { value: string; note?: string }>>(() => {
+const shortCount = (n?: number | null) => n == null ? '-' : n < 10000 ? count(n) : formatTokens(n).replace(/\.00(?=[KMB])/, '')
+const metrics = computed<Record<string, { value: string; note?: string; exact?: string; detail?: string }>>(() => {
   const s = props.stats as (AdminUsageStatsResponse & {
     total_retries?: number; total_retry_count?: number; first_token_p50_ms?: number; ttft_p50_ms?: number
   }) | null
   return {
     requests: { value: count(s?.total_requests), note: `${label('retry')} ${count(s?.total_retries ?? s?.total_retry_count ?? fallback.value.retries)}` },
-    tokenSum: { value: count(s?.total_tokens), note: `${label('in')} ${count(s?.total_input_tokens)} · ${label('out')} ${count(s?.total_output_tokens)}` },
-    hit: { value: cacheHitRate.value == null ? '-' : `${cacheHitRate.value}%`, note: `${label('read')} ${count(s?.total_cache_read_tokens)} · ${label('write')} ${count(s?.total_cache_creation_tokens)}` },
+    tokenSum: { value: shortCount(s?.total_tokens), exact: count(s?.total_tokens),
+      note: `${label('in')} ${shortCount(s?.total_input_tokens)} · ${label('out')} ${shortCount(s?.total_output_tokens)}`,
+      detail: `${label('in')} ${count(s?.total_input_tokens)} · ${label('out')} ${count(s?.total_output_tokens)}` },
+    hit: { value: cacheHitRate.value == null ? '-' : `${cacheHitRate.value}%`,
+      note: `${label('read')} ${shortCount(s?.total_cache_read_tokens)} · ${label('write')} ${shortCount(s?.total_cache_creation_tokens)}`,
+      detail: `${label('read')} ${count(s?.total_cache_read_tokens)} · ${label('write')} ${count(s?.total_cache_creation_tokens)}` },
     spend: { value: money(s?.total_actual_cost), note: props.showAccountCost ? `${label('accountCost')} ${money(s?.total_account_cost)}` : undefined },
     p50: { value: duration(s?.first_token_p50_ms ?? s?.ttft_p50_ms ?? fallback.value.p50) },
     avg: { value: duration(s?.average_duration_ms) },
@@ -227,17 +258,39 @@ const cacheDetailLabel = () => t('usage.cacheBreakdown')
 </script>
 
 <style scoped>
-.display-overview { @apply flex flex-wrap items-stretch gap-2 text-xs text-gray-600 dark:text-gray-300; font-variant-numeric: tabular-nums; }
-.totals { @apply grid items-center gap-y-2; flex: 5 1 690px; grid-template-columns: repeat(auto-fit, minmax(108px, 1fr)); }
-.totals > div { @apply border-l border-gray-200 dark:border-dark-700; overflow-wrap: anywhere; }
-.totals strong { @apply my-1 block text-lg; }
-.totals strong:not([data-stat=hit] strong), .resources b { @apply text-gray-900 dark:text-gray-100; }
-.display-overview small { font-size: 11px; }
-.resources { @apply grid content-center gap-1.5 rounded-lg border border-gray-200 bg-gray-50 px-3 py-2 dark:border-dark-700 dark:bg-dark-800; flex: 1 1 256px; }
-.resource-row { @apply grid items-center gap-x-2; grid-template-columns: auto minmax(32px,1fr) auto; }
-@media (max-width: 639px) {
+.display-overview {
+  @apply flex flex-wrap items-stretch border-y border-gray-200 bg-white text-xs text-gray-600 dark:border-dark-700 dark:bg-dark-800 dark:text-gray-300;
+  font-variant-numeric: tabular-nums;
+  container-type: inline-size;
+}
+.totals { @apply grid content-center gap-y-3 py-4; flex: 4 1 530px; grid-template-columns: repeat(auto-fit, minmax(116px, 1fr)); }
+.metric { @apply min-w-0 px-3; overflow-wrap: anywhere; }
+.metric + .metric { @apply border-l border-gray-100 dark:border-dark-700; }
+.metric-title { @apply flex items-center gap-1.5 font-medium; }
+.metric-title :deep(svg) { @apply shrink-0 text-sky-600 dark:text-sky-400; }
+[data-stat=hit] .metric-title :deep(svg), [data-stat=hit] strong { @apply text-teal-600 dark:text-teal-400; }
+[data-stat=spend] .metric-title :deep(svg) { @apply text-amber-600 dark:text-amber-400; }
+[data-stat=p50] .metric-title :deep(svg), [data-stat=avg] .metric-title :deep(svg) { @apply text-indigo-500 dark:text-indigo-400; }
+.totals strong { @apply my-1.5 block text-xl font-semibold leading-6; }
+.totals .metric:not([data-stat=hit]) strong, .resources b { @apply text-gray-900 dark:text-gray-100; }
+.display-overview small, .source { @apply text-[11px] text-gray-500 dark:text-gray-400; }
+.metric small { text-wrap: balance; }
+.resources { @apply grid content-center gap-1.5 bg-gray-50 px-4 py-2.5 dark:bg-dark-900/50; flex: 1 1 306px; min-width: 0; }
+.resource-row { @apply grid items-center gap-x-2; grid-template-columns: auto minmax(16px,1fr) auto; }
+.resource-row small { @apply text-right; }
+.meter { @apply block h-full rounded bg-sky-500 motion-safe:transition-[width]; }
+[data-stat=cpu] .meter { @apply bg-teal-500; }
+[data-stat=cacheDisk] .meter { @apply bg-amber-500; }
+@container (max-width: 1070px) {
+  .totals { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .metric:nth-child(3n+1) { border-left: 0; }
+}
+@container (max-width: 520px) {
   .totals { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .totals strong { font-size: 16px; }
+  .metric:nth-child(odd) { border-left: 0; }
+  .metric:nth-child(even) { border-left-width: 1px; }
+  .totals strong { font-size: 17px; }
+  .resources { @apply px-3; }
 }
 .usage-overview > .card { @apply min-w-0 gap-2 rounded-lg px-3 py-2.5; }
 .usage-overview > .card > div:last-child { @apply min-w-0 break-words; }

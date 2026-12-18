@@ -497,7 +497,8 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 	}
 
 	// Create usage log
-	firstMs, durationMs := input.UsageMetrics.logTiming(result.FirstTokenMs, int(result.Duration.Milliseconds()))
+	// Keep the configured TTFT mode. Ingress-to-flush timing belongs to the traffic trace.
+	durationMs := int(result.Duration.Milliseconds())
 	accountRateMultiplier := account.BillingRateMultiplier()
 	requestID := resolveUsageBillingRequestID(ctx, result.RequestID)
 	if result.HasDeepSeekMediaReceipt() {
@@ -564,7 +565,7 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 		UpstreamEndpoint:         optionalTrimmedStringPtr(input.UpstreamEndpoint),
 		InputTokens:              actualInputTokens,
 		OutputTokens:             result.Usage.OutputTokens,
-		CacheCreationTokens:      result.Usage.CacheCreationInputTokens,
+		CacheCreationTokens:      tokens.CacheCreationTokens,
 		CacheCreation5mTokens:    result.Usage.CacheCreation5mTokens,
 		CacheCreation1hTokens:    result.Usage.CacheCreation1hTokens,
 		CacheCreation30mTokens:   result.Usage.CacheCreation30mInputTokens,
@@ -626,7 +627,7 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 	}
 	usageLog.OpenAIWSMode = result.OpenAIWSMode
 	usageLog.DurationMs = &durationMs
-	usageLog.FirstTokenMs = firstMs
+	usageLog.FirstTokenMs = result.FirstTokenMs
 	usageLog.RetryCount = input.UsageMetrics.RetryCount
 	usageLog.RetryDurationMs = input.UsageMetrics.RetryDurationMs
 	if result.failedDelivery == nil {

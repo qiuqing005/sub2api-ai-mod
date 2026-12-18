@@ -24,6 +24,15 @@ func (s *pagingInflightStore) ListUser(context.Context, int64) ([]UsageInflightS
 	return slices.Clone(s.rows), nil
 }
 
+func TestInflightDisabledQueryIsNotAnEmptyMeasurement(t *testing.T) {
+	old := runtimeExtensions.Swap(&ExtensionFlags{extLiveUsage: false})
+	t.Cleanup(func() { runtimeExtensions.Store(old) })
+	for _, countOnly := range []bool{true, false} {
+		_, _, err := QueryUsageInflight(t.Context(), 1, 1, UsageInflightFilter{CountOnly: countOnly})
+		require.Error(t, err)
+	}
+}
+
 func TestInflightFilterBeforePagination(t *testing.T) {
 	store := &pagingInflightStore{}
 	for i := range 40 {

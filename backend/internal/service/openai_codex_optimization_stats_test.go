@@ -108,3 +108,38 @@ func TestCodexOptimizationSizeBoundaries(t *testing.T) {
 	}
 	require.WithinDuration(t, time.Now(), SnapshotCodexOptimizations().SampledAt, time.Second)
 }
+
+func TestCodexIngressScanReasons(t *testing.T) {
+	old := runtimeExtensions.Swap(nil)
+	defer runtimeExtensions.Store(old)
+	publishExtensionUpdates(map[string]string{extRustCore: "true"})
+	for _, tc := range []struct {
+		name, value          string
+		needsGo, hidesLetter bool
+	}{
+		{"utf8", "中文", false, false},
+		{"line_break", `\n`, false, false},
+		{"unicode_escape", `\u4e2d`, true, false},
+		{"literal_slash", `C:\\users`, true, false},
+		{"terminal_color", `\u001b[32m`, true, false},
+		{"html_safe", `\u003c`, true, false},
+		{"ascii_escape", `\u0061`, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := []byte(`{"input":"` + strings.Repeat("x", nativeJSONMin) + tc.value + `"}`)
+			before := codexTestBucket(len(body)).RustScan
+			escaped, hit := codexIngressMayEscape(body)
+			after := codexTestBucket(len(body)).RustScan
+			require.Equal(t, tc.hidesLetter, escaped)
+			require.Equal(t, nativeCoreReady && !tc.needsGo, hit)
+			require.EqualValues(t, 0, after.Failures-before.Failures)
+			if !nativeCoreReady {
+				require.EqualValues(t, 1, after.Reasons["unavailable"]-before.Reasons["unavailable"])
+			} else if tc.needsGo {
+				require.EqualValues(t, 1, after.Reasons["needs_go_scan"]-before.Reasons["needs_go_scan"])
+			} else {
+				require.EqualValues(t, 1, after.Hits-before.Hits)
+			}
+		})
+	}
+}

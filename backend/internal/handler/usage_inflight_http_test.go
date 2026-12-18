@@ -27,6 +27,44 @@ func (s inflightHttpFixture) ListUser(_ context.Context, _ int64) ([]service.Usa
 	}, s.err
 }
 
+// Embedding a nil store ensures the count path never calls either list method.
+type inflightCountFixture struct {
+	service.UsageInflightStore
+	owner  int64
+	filter service.UsageInflightFilter
+	err    error
+}
+
+func (s *inflightCountFixture) Count(_ context.Context, owner int64, filter service.UsageInflightFilter) (int, error) {
+	s.owner, s.filter = owner, filter
+	return 23, s.err
+}
+
+func TestUsageInflightCountOnlyHTTP(t *testing.T) {
+	store := &inflightCountFixture{}
+	service.SetUsageInflightStore(store)
+	t.Cleanup(func() { service.SetUsageInflightStore(nil) })
+	h := &UsageHandler{}
+	r := gin.New()
+	r.GET("/usage/inflight", func(c *gin.Context) {
+		c.Set(string(middleware.ContextKeyUser), middleware.AuthSubject{UserID: 11})
+		h.Inflight(c)
+	})
+	query := "/usage/inflight?count_only=true&page_size=1&user_id=12&account_id=1&api_key_id=5&model=m"
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, query, nil))
+	require.Equal(t, http.StatusOK, w.Code)
+	require.Equal(t, "no-store", w.Header().Get("Cache-Control"))
+	require.EqualValues(t, 11, store.owner)
+	require.Equal(t, service.UsageInflightFilter{CountOnly: true, PageSize: 1, APIKeyID: 5, Model: "m"}, store.filter)
+	require.Contains(t, w.Body.String(), `"items":[]`)
+	require.Contains(t, w.Body.String(), `"total":23`)
+	store.err = errors.New("incomplete")
+	w = httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, query, nil))
+	require.Equal(t, http.StatusServiceUnavailable, w.Code)
+}
+
 func TestUsageInflightUserHTTP(t *testing.T) {
 	h := &UsageHandler{}
 	t.Cleanup(func() { service.SetUsageInflightStore(nil) })

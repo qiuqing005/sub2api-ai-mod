@@ -535,8 +535,31 @@ func TestDeferredFailureClassificationAndUsage(t *testing.T) {
 func TestOpenAICacheCreationTokensFromUsageNestedZeroWins(t *testing.T) {
 	t.Parallel()
 
-	usage := gjson.Parse(`{"input_tokens_details":{"cache_write_tokens":0},"cache_creation_input_tokens":19}`)
-	require.Zero(t, openAICacheCreationTokensFromUsage(usage))
+	usage := parseUsageAndAccumulate(&relayState{}, []byte(`{"usage":{"input_tokens":20,"output_tokens":1,"input_tokens_details":{"cache_write_tokens":0},"cache_creation_input_tokens":19}}`), "response.completed", nil)
+	require.Equal(t, 20, usage.InputTokens)
+	require.Zero(t, usage.CacheCreationInputTokens)
+}
+
+func TestRelayUsageExplicitCacheWrites(t *testing.T) {
+	state := &relayState{}
+	for range 2 {
+		parseUsageAndAccumulate(state, []byte(`{"response":{"usage":{"input_tokens":100,"cache_creation":{"ephemeral_5m_input_tokens":7,"ephemeral_1h_input_tokens":11}}}}`), "response.in_progress", nil)
+	}
+	first := finalizeRelayTurnUsage(state)
+	require.Equal(t, 18, first.CacheCreationInputTokens)
+	require.Equal(t, 7, first.CacheWriteBreakdown.Tokens5m)
+	require.Equal(t, 11, first.CacheWriteBreakdown.Tokens1h)
+
+	parseUsageAndAccumulate(state, []byte(`{"response":{"usage":{"input_tokens":70,"output_tokens":4,"input_tokens_details":{"cached_tokens":15,"cache_write_tokens_details":{"ttl_30m_tokens":3,"ttl_12h_tokens":10}}}}}`), "response.done", nil)
+	second := finalizeRelayTurnUsage(state)
+	require.Equal(t, 13, second.CacheCreationInputTokens)
+	require.Zero(t, second.CacheWriteBreakdown.Tokens1h)
+	require.Equal(t, 31, state.usage.CacheCreationInputTokens)
+	require.Equal(t, 15, state.usage.CacheReadInputTokens)
+	require.Equal(t, 7, state.usage.CacheWriteBreakdown.Tokens5m)
+	require.Equal(t, 11, state.usage.CacheWriteBreakdown.Tokens1h)
+	require.Equal(t, 3, state.usage.CacheWriteBreakdown.Tokens30m)
+	require.Equal(t, 10, state.usage.CacheWriteBreakdown.Tokens12h)
 }
 
 func TestEmitTurnCompleteCoverage(t *testing.T) {

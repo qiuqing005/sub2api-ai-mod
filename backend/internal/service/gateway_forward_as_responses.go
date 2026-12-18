@@ -481,17 +481,26 @@ func mergeAnthropicUsage(dst *ClaudeUsage, src apicompat.AnthropicUsage, models 
 }
 
 func normalizeAnthropicPromptTotal(usage *ClaudeUsage, promptTokens int, promptCacheMissTokens *int) {
-	if promptCacheMissTokens != nil {
-		usage.promptTotalPresent = false
-		usage.InputTokens = max(*promptCacheMissTokens, 0)
-		return
-	}
 	if promptTokens > 0 {
 		usage.promptTotalTokens = promptTokens
 		usage.promptTotalPresent = true
+		usage.promptMissLimit = nil
+	}
+	if promptCacheMissTokens != nil {
+		miss := max(*promptCacheMissTokens, 0)
+		if !usage.promptTotalPresent {
+			usage.InputTokens = miss
+			return
+		}
+		usage.promptMissLimit = &miss
 	}
 	if usage.promptTotalPresent {
+		// A miss may include cache creation. Never bill it again as ordinary
+		// input, even when a later stream event supplies the write breakdown.
 		usage.InputTokens = max(usage.promptTotalTokens-usage.CacheReadInputTokens-usage.CacheCreationInputTokens, 0)
+		if usage.promptMissLimit != nil {
+			usage.InputTokens = min(usage.InputTokens, *usage.promptMissLimit)
+		}
 	}
 }
 
@@ -521,6 +530,10 @@ func mergeRawAnthropicCacheCreationUsage(node gjson.Result, dst *ClaudeUsage) {
 		CacheCreationInputTokens:        int(aggregate.Int()),
 		CacheCreationInputTokensPresent: aggregate.Exists() && aggregate.Type != gjson.Null,
 		CacheCreation:                   &apicompat.AnthropicCacheCreation{},
+	}
+	if !usage.CacheCreationInputTokensPresent {
+		usage.CacheCreationInputTokens = apicompat.CacheWriteAlias(node)
+		usage.CacheCreationInputTokensPresent = usage.CacheCreationInputTokens > 0
 	}
 	if tokens := node.Get("cache_creation.ephemeral_5m_input_tokens"); tokens.Exists() && tokens.Type != gjson.Null {
 		value := int(tokens.Int())

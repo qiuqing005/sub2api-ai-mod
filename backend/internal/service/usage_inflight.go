@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"math"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -51,6 +52,7 @@ type UsageInflightStore interface {
 	Delete(ctx context.Context, userID int64, requestID string) error
 	ListUser(ctx context.Context, userID int64) ([]UsageInflightSnapshot, error)
 	ListAll(ctx context.Context) ([]UsageInflightSnapshot, error)
+	Count(ctx context.Context, userID int64, filter UsageInflightFilter) (int, error)
 }
 
 type usageInflightBox struct {
@@ -80,6 +82,11 @@ func currentUsageInflightStore() UsageInflightStore {
 }
 
 func ListUsageInflightPage(ctx context.Context, userID int64, page int) ([]UsageInflightSnapshot, int, error) {
+	// Keep the legacy empty-list contract. The HTTP query needs to distinguish
+	// disabled telemetry from a measured zero during a settings change.
+	if !extensionEnabled(extLiveUsage) {
+		return []UsageInflightSnapshot{}, 0, nil
+	}
 	return QueryUsageInflight(ctx, userID, page, UsageInflightFilter{})
 }
 
@@ -88,9 +95,14 @@ type UsageInflightFilter struct {
 	Model, RequestID, RequestType string
 	PageSize                      int
 	OldestFirst                   bool
+	CountOnly                     bool
 }
 
-func (f UsageInflightFilter) matches(s *UsageInflightSnapshot) bool {
+func (f UsageInflightFilter) HasFilters() bool {
+	return f.AccountID > 0 || f.APIKeyID > 0 || f.GroupID > 0 || f.Model != "" || f.RequestID != "" || f.RequestType != ""
+}
+
+func (f UsageInflightFilter) Matches(s *UsageInflightSnapshot) bool {
 	if (f.AccountID > 0 && s.AccountID != f.AccountID) ||
 		(f.APIKeyID > 0 && s.APIKeyID != f.APIKeyID) ||
 		(f.GroupID > 0 && s.GroupID != f.GroupID) ||
@@ -110,10 +122,11 @@ func (f UsageInflightFilter) matches(s *UsageInflightSnapshot) bool {
 	}
 }
 
+type inflightBatchReader interface {
+	VisitInflightBatches(context.Context, func([]UsageInflightSnapshot)) error
+}
+
 func QueryUsageInflight(ctx context.Context, userID int64, page int, filter UsageInflightFilter) ([]UsageInflightSnapshot, int, error) {
-	if !extensionEnabled(extLiveUsage) {
-		return []UsageInflightSnapshot{}, 0, nil
-	}
 	store := currentUsageInflightStore()
 	if store == nil {
 		return nil, 0, errors.New("inflight telemetry unavailable")
@@ -127,35 +140,20 @@ func QueryUsageInflight(ctx context.Context, userID int64, page int, filter Usag
 	}
 	listCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	var rows []UsageInflightSnapshot
-	var err error
-	if userID > 0 {
-		rows, err = store.ListUser(listCtx, userID)
-	} else {
-		rows, err = store.ListAll(listCtx)
-	}
-	if err != nil {
-		return nil, 0, err
-	}
-	// Redis hash iteration has no stable order. Order lightweight indices and
-	// copy only the requested page of snapshots.
-	order := make([]int, 0, len(rows))
-	for i := range rows {
-		if rows[i].RequestID != "" && (userID <= 0 || rows[i].UserID == userID) && filter.matches(&rows[i]) {
-			order = append(order, i)
-		}
+	if filter.CountOnly {
+		total, err := store.Count(listCtx, userID, filter)
+		return nil, total, err
 	}
 	pageSize := min(filter.PageSize, 100)
 	if pageSize <= 0 {
 		pageSize = 10
 	}
-	total := len(order)
 	page = max(1, page)
-	if total == 0 || page-1 > (total-1)/pageSize {
-		return nil, total, nil
+	limit := 0
+	if page <= math.MaxInt/pageSize {
+		limit = page * pageSize
 	}
-	slices.SortFunc(order, func(i, j int) int {
-		a, b := &rows[i], &rows[j]
+	compare := func(a, b *UsageInflightSnapshot) int {
 		if diff := b.StartedAt.Compare(a.StartedAt); diff != 0 {
 			if filter.OldestFirst {
 				return -diff
@@ -166,12 +164,50 @@ func QueryUsageInflight(ctx context.Context, userID int64, page int, filter Usag
 			return diff
 		}
 		return strings.Compare(a.RequestID, b.RequestID)
-	})
-	start := (page - 1) * pageSize
-	count := min(pageSize, total-start)
-	result := make([]UsageInflightSnapshot, count)
-	for j, i := range order[start : start+count] {
-		result[j] = rows[i]
 	}
-	return result, total, nil
+	// Retain only the sorted prefix needed for this page between Redis batches.
+	// Keep the full count independent of the per-batch owner limit.
+	total := 0
+	var window []UsageInflightSnapshot
+	collect := func(rows []UsageInflightSnapshot) {
+		order := make([]*UsageInflightSnapshot, 0, len(window)+len(rows))
+		for i := range window {
+			order = append(order, &window[i])
+		}
+		for i := range rows {
+			if rows[i].RequestID != "" && (userID <= 0 || rows[i].UserID == userID) && filter.Matches(&rows[i]) {
+				total++
+				order = append(order, &rows[i])
+			}
+		}
+		if limit == 0 || len(order) == len(window) {
+			return
+		}
+		slices.SortFunc(order, compare)
+		window = make([]UsageInflightSnapshot, min(limit, len(order)))
+		for i := range window {
+			window[i] = *order[i]
+		}
+	}
+	if reader, ok := store.(inflightBatchReader); ok && userID == 0 {
+		if err := reader.VisitInflightBatches(listCtx, collect); err != nil {
+			return nil, 0, err
+		}
+	} else {
+		var rows []UsageInflightSnapshot
+		var err error
+		if userID > 0 {
+			rows, err = store.ListUser(listCtx, userID)
+		} else {
+			rows, err = store.ListAll(listCtx)
+		}
+		if err != nil {
+			return nil, 0, err
+		}
+		collect(rows)
+	}
+	if limit == 0 || limit-pageSize >= total {
+		return nil, total, nil
+	}
+	return window[limit-pageSize:], total, nil
 }

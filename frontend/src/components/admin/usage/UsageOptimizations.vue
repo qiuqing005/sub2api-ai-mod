@@ -73,7 +73,7 @@ const names = computed(() => ({
 const notes = computed(() => ({
   compression: tr('每次压缩决策计一次，复用计入命中。', 'One decision per compression attempt. Reuse counts as a hit.'),
   segment: tr('按 HTTP 转发计数，借用正文为避免复制的字节。', 'Per HTTP forward. Borrowed bytes measure avoided copies.'),
-  rust_scan: tr('按入口解析计数。', 'Per ingress parse.'),
+  rust_scan: tr('64 KiB 起扫描。遇到 \\u 片段或末尾反斜杠时由 Go 复核，不代表请求失败。', 'Scans start at 64 KiB. A \\u sequence or trailing backslash requires a Go check, not a failed request.'),
   rust_decode: tr('按历史文本解码块计数。', 'Per history block decoded.')
 }))
 const title = computed(() => tr('优化统计', 'Optimizations'))
@@ -95,11 +95,11 @@ const pressure = computed(() => {
 })
 const reasonLabels = computed((): Record<string, string> => locale.value.startsWith('zh') ? {
   disabled: '已关闭', below_threshold: '小于阈值', tools_disabled: '工具优化关闭', codec_unavailable: '编码器不可用',
-  unavailable: '未加载', needs_go_scan: '由 Go 扫描', native_declined: '由 Go 解码', shape: '请求结构', endpoint: '端点不适用',
+  unavailable: '未加载', needs_go_scan: '转义复核（Go）', native_declined: '由 Go 解码', shape: '请求结构', endpoint: '端点不适用',
   one_shot: '不可重读', empty: '无正文', encode: '编码失败', encoder: '编码器', read: '读取失败', canceled: '请求取消',
   account: '账号类型', strict_decode: '严格解析', late_edit: '后续改写', materialize: '生成完整正文', budget: '内存预算',
   wire_changed: '出站内容变化', zstd_window: '压缩窗口', zstd_encode: '压缩失败'
-} : {})
+} : { needs_go_scan: 'Escape check (Go)', unavailable: 'Native core unavailable', below_threshold: 'Below threshold' })
 function bytes(n: number) {
   const size = Math.abs(n)
   if (size < 1024) return `${n} B`

@@ -6,20 +6,20 @@
 
 多平台 AI 网关 · 混合分组 · 实时请求 · 额度与计费
 
-**[下载 v0.2.30-q3](https://github.com/qiuqing005/sub2api-ai-mod/releases/tag/v0.2.30-q3)** · [完整功能清单](docs/FORK-FEATURES.md) · [移植与参考项目](docs/FORK-SOURCES.md)
+**[下载 v0.2.30-q4](https://github.com/qiuqing005/sub2api-ai-mod/releases/tag/v0.2.30-q4)** · [完整功能清单](docs/FORK-FEATURES.md) · [移植与参考项目](docs/FORK-SOURCES.md)
 
 </div>
 
 基于 [Wei-Shaw/sub2api](https://github.com/Wei-Shaw/sub2api) `v0.2.30` 的社区二改版，使用 AI 辅助开发。
 
-## v0.2.30-q3 更新
+## v0.2.30-q4 更新
 
-- **系统设置 → 扩展功能 → 网关**：按模型选择换号策略，设置 Codex 子智能体亲和，查询和解除会话绑定。
-- **请求参数规则**：可按协议、模型、平台、渠道、请求头或 JSON 条件改写参数，支持预览和实例命中计数。
-- **协议兼容**：Claude 增量工具与中途系统消息缓存保护，Gemini / Antigravity 空回复识别，工具 Schema 引用展开保护，减少 WebSocket 回放内存分配。
-- **管理员使用记录**：本地路由 503 显示候选筛选、冷却原因和可确定的最早恢复时间。
+- **使用记录**：重排顶部汇总，拖动表头保存列序，合并费用与 Token 明细，模型名附带思考强度。
+- **计时与诊断**：首字、TPS 恢复转发计时，收包和全链路可见首字单列；标明 Rust 扫描回退原因。
+- **实时监控**：折叠时每秒更新在途数。资源快照可调刷新间隔，新增容器内存与缓存盘占用。
+- **缓存写入**：修复部分响应的时长明细、兼容字段和全局统计漏计，避免重复计入未命中量。
 
-沿用原调度，Claude 缓存保护和参数规则默认关闭。从 q2 升级无新增数据库迁移。
+从 `v0.2.30-q3` 升级无新增数据库迁移，不重算历史记录。
 
 ## 内存和 CPU 占用优化
 
@@ -101,13 +101,13 @@ q6 使用 Linux AMD64 混合构建，开启 JSON 分段转发、Zstd 分段压�
 
 | `uname -m` | 安装包 |
 | --- | --- |
-| `x86_64` | [Linux AMD64 · Intel / AMD](https://github.com/qiuqing005/sub2api-ai-mod/releases/download/v0.2.30-q3/sub2api_0.2.30-q3_linux_amd64.tar.gz) |
-| `aarch64` | [Linux ARM64](https://github.com/qiuqing005/sub2api-ai-mod/releases/download/v0.2.30-q3/sub2api_0.2.30-q3_linux_arm64.tar.gz) |
+| `x86_64` | [Linux AMD64 · Intel / AMD](https://github.com/qiuqing005/sub2api-ai-mod/releases/download/v0.2.30-q4/sub2api_0.2.30-q4_linux_amd64.tar.gz) |
+| `aarch64` | [Linux ARM64](https://github.com/qiuqing005/sub2api-ai-mod/releases/download/v0.2.30-q4/sub2api_0.2.30-q4_linux_arm64.tar.gz) |
 
 安装包已内嵌管理界面，另需 **PostgreSQL 和 Redis**。在空目录解压对应架构的安装包并启动。以下以 AMD64 为例。
 
 ```bash
-tar -xzf sub2api_0.2.30-q3_linux_amd64.tar.gz
+tar -xzf sub2api_0.2.30-q4_linux_amd64.tar.gz
 SERVER_HOST=127.0.0.1 SERVER_PORT=8080 ./sub2api
 ```
 
@@ -117,22 +117,22 @@ SERVER_HOST=127.0.0.1 SERVER_PORT=8080 ./sub2api
 <summary>用 Docker 构建二改版</summary>
 
 ```bash
-git clone --branch v0.2.30-q3 --depth 1 https://github.com/qiuqing005/sub2api-ai-mod.git
+git clone --branch v0.2.30-q4 --depth 1 https://github.com/qiuqing005/sub2api-ai-mod.git
 cd sub2api-ai-mod
-docker build -t sub2api-ai-mod:0.2.30-q3 .
+docker build -t sub2api-ai-mod:0.2.30-q4 .
 cd deploy
 cp -n .env.example .env
 ```
 
 1. 在 `.env` 中设置 `POSTGRES_PASSWORD`、`ADMIN_EMAIL` 和 `ADMIN_PASSWORD`。分别运行 `openssl rand -hex 32` 生成 `JWT_SECRET` 和 `TOTP_ENCRYPTION_KEY`，并妥善保存。
-2. 在 `docker-compose.yml` 中把 `services.sub2api.image` 从 `weishaw/sub2api:latest` 改为 `sub2api-ai-mod:0.2.30-q3`。仅本机访问时，在 `.env` 中设置 `BIND_HOST=127.0.0.1`。
+2. 在 `docker-compose.yml` 中把 `services.sub2api.image` 从 `weishaw/sub2api:latest` 改为 `sub2api-ai-mod:0.2.30-q4`。仅本机访问时，在 `.env` 中设置 `BIND_HOST=127.0.0.1`。
 3. 运行 `docker compose up -d`。首次启动会自动初始化 PostgreSQL、Redis 和管理员账号。
 
 </details>
 
 ## 更新与回滚
 
-升级前请备份数据库和配置。**q3、q4 用户需先从[本仓库发布页](https://github.com/qiuqing005/sub2api-ai-mod/releases)手动升级一次**，保留配置和数据目录，替换程序与 `resources/` 后重启。回滚至这两个旧版本后，再次升级仍需手动操作。
+升级前请备份数据库和配置。**`v0.2.29-q3`、`v0.2.29-q4` 用户需先从[本仓库发布页](https://github.com/qiuqing005/sub2api-ai-mod/releases)手动升级一次**，保留配置和数据目录，替换程序与 `resources/` 后重启。回滚至这两个旧版本后，再次升级仍需手动操作。
 
 从 `v0.2.29-q5` 起，管理员点击面板的版本号即可检查本仓库的更新。Linux 发布版可在线更新或回滚至最近三个有对应架构安装包的旧版本。程序目录须可写，替换后需重启。前台运行时请手动重启，面板重启仅适用于配置了自动拉起的服务。回滚只替换程序，不会恢复数据库。
 

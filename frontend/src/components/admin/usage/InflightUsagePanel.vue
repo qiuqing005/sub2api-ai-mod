@@ -12,7 +12,8 @@
       >
         <Icon name="clock" size="sm" class="text-amber-600 dark:text-amber-400" />
         <span class="truncate">{{ t('usage.inflight.title') }}</span>
-        <span v-if="open && loaded && !failed" class="rounded-full bg-amber-100 px-2 text-amber-800 tabular-nums dark:bg-amber-800/50 dark:text-amber-200">{{ total }}</span>
+        <span data-testid="inflight-count" aria-live="polite" aria-atomic="true" class="shrink-0 tabular-nums"
+          :class="failed ? 'text-red-600 dark:text-red-400' : 'text-amber-800 dark:text-amber-200'">[{{ countLabel }}]</span>
         <Icon name="chevronDown" size="xs" class="disclosure-arrow" :class="open && 'rotate-180'" />
       </button>
       <span class="h-px flex-1 bg-gray-100 dark:bg-dark-700"></span>
@@ -98,7 +99,7 @@
           </tr></tbody>
         </table>
       </div>
-      <div v-if="loaded && !failed && !rows.length" class="flex items-center justify-center gap-2 p-4 text-gray-500" data-testid="inflight-empty">
+      <div v-if="loaded && total === 0" class="flex items-center justify-center gap-2 p-4 text-gray-500" data-testid="inflight-empty">
         <Icon name="checkCircle" size="sm" />{{ t('usage.inflight.empty') }}
       </div>
       <div v-if="pages > 1" class="flex items-center gap-3 border-t border-gray-100 px-3 py-1 dark:border-dark-700">
@@ -116,7 +117,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, useId, watch } from 'vue'
+import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, useId, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { apiClient } from '@/api/client'
 import { connectionHref } from '@/api/traffic'
@@ -140,11 +141,20 @@ const regionId = `inflight-${useId()}`
 const open = ref(false), loading = ref(false), failed = ref(false), loaded = ref(false)
 const auto = ref(true), oldest = ref(false), now = ref(Date.now())
 const receivedAt = ref(0)
-const page = ref(1), pageSize = ref(10), pages = ref(1), total = ref(0), rows = ref<Row[]>([])
+const page = ref(1), pageSize = ref(10), pages = ref(1), total = ref<number | null>(null), rows = ref<Row[]>([])
 const drainStats = ref<DrainStats>()
 const unknown = computed(() => t('usage.inflight.unknown'))
-const status = computed(() => failed.value ? t('usage.inflight.failed') : !loaded.value && loading.value
-  ? t('common.loading') : t('usage.inflight.count', { count: total.value }))
+const countLabel = computed(() => {
+  if (failed.value) return zh.value ? '读取失败' : 'Unavailable'
+  if (total.value === null) return loading.value ? t('common.loading') : (zh.value ? '未获取' : 'Unknown')
+  if (total.value === 0) return zh.value ? '无请求' : 'No requests'
+  return zh.value ? `${total.value}条请求` : `${total.value} request${total.value === 1 ? '' : 's'}`
+})
+const status = computed(() => {
+  if (failed.value) return t('usage.inflight.failed')
+  if (!loaded.value || total.value === null) return loading.value ? t('common.loading') : unknown.value
+  return t('usage.inflight.count', { count: total.value })
+})
 const liveFilters = computed(() => {
   const f = props.filters ?? {}
   const params: Record<string, number | string> = {}
@@ -198,9 +208,10 @@ let request: AbortController | undefined
 let statsRequest: AbortController | undefined
 let timer: ReturnType<typeof setTimeout> | undefined
 let clock: ReturnType<typeof setInterval> | undefined
+let active = false
 function startClock() {
   clearInterval(clock)
-  if (open.value && !document.hidden && rows.value.length && (auto.value || props.admin)) {
+  if (active && open.value && !document.hidden && rows.value.length && (auto.value || props.admin)) {
     clock = setInterval(() => { now.value = Date.now() }, 1000)
   }
 }
@@ -214,31 +225,44 @@ function stop() {
   loading.value = false
 }
 async function load() {
-  stop()
-  if (!open.value || document.hidden) return
-  startClock()
+  if (!active || document.hidden || request) return
+  clearTimeout(timer)
+  const details = open.value
   const call = new AbortController()
   request = call
   loading.value = true
-  if (props.admin) {
+  if (details && props.admin && !statsRequest) {
     statsRequest = new AbortController()
     void loadDrainStats(statsRequest)
   }
+  let retryPage = false
   try {
-    const params = { ...liveFilters.value, page: page.value, page_size: pageSize.value, sort_order: oldest.value ? 'asc' : 'desc' }
+    const params = details
+      ? { ...liveFilters.value, page: page.value, page_size: pageSize.value, sort_order: oldest.value ? 'asc' : 'desc' }
+      : { ...liveFilters.value, page: 1, page_size: 1, count_only: true }
     const { data } = await apiClient.get<PaginatedResponse<Row>>(props.admin ? '/admin/usage/inflight' : '/usage/inflight',
       { params, signal: call.signal })
     if (request !== call) return
-    pages.value = Math.max(1, data.pages)
-    if (page.value > pages.value) { page.value = pages.value; void load(); return }
-    rows.value = data.items
+    if (!Number.isSafeInteger(data.total) || data.total < 0) throw new Error('Invalid inflight total')
     total.value = data.total
+    failed.value = false
+    if (!details) return
+    if (!Array.isArray(data.items) || data.items.length > data.total || !Number.isSafeInteger(data.pages) || data.pages < 0) {
+      throw new Error('Invalid inflight page')
+    }
+    pages.value = Math.max(1, data.pages)
+    if (page.value > pages.value) {
+      page.value = pages.value
+      if (data.total > 0) { retryPage = true; return }
+    }
+    rows.value = data.items
     receivedAt.value = now.value = Date.now()
     loaded.value = true
-    failed.value = false
   } catch {
     if (request !== call) return
     failed.value = true
+    total.value = null
+    loaded.value = false
     rows.value = []
     pages.value = 1
   } finally {
@@ -246,9 +270,8 @@ async function load() {
       loading.value = false
       request = undefined
       startClock()
-      if (auto.value) {
-        timer = setTimeout(load, failed.value ? 15000 : 5000)
-      }
+      if (retryPage) void load()
+      else if (auto.value) timer = setTimeout(load, failed.value ? 15000 : details ? 5000 : 1000)
     }
   }
 }
@@ -263,42 +286,71 @@ async function loadDrainStats(call: AbortController) {
   }
 }
 function clearRows() {
-  loaded.value = failed.value = false
+  loaded.value = false
   page.value = pages.value = 1
   pageSize.value = 10
   rows.value = []
   drainStats.value = undefined
 }
 function reset() {
+  stop()
   clearRows()
+  total.value = null
+  failed.value = false
   void load()
 }
 async function toggle() {
+  stop()
   open.value = !open.value
-  if (!open.value) { stop(); return }
+  if (!open.value) {
+    if (auto.value) void load()
+    return
+  }
   void load()
   await nextTick()
+  if (!active || !open.value) return
   const heading = document.getElementById(`${regionId}-toggle`)
   if (heading && heading.getBoundingClientRect().top > window.innerHeight * 0.55) {
     heading.scrollIntoView({ block: 'start' })
   }
 }
 // Re-read the expanded window in one snapshot: appending a later page can duplicate live rows.
-function more() { pageSize.value = Math.min(100, pageSize.value + 10); void load() }
-function move(by: number) { page.value += by; void load() }
-function visibility() {
-  if (document.hidden) stop()
-  else if (auto.value || !loaded.value) void load()
-  else { now.value = Date.now(); startClock() }
+function more() {
+  if (request) return
+  pageSize.value = Math.min(100, pageSize.value + 10)
+  void load()
 }
-watch([() => JSON.stringify(liveFilters.value), oldest], reset)
-watch(() => props.admin, reset)
+function move(by: number) {
+  if (request) return
+  page.value += by
+  void load()
+}
+function visibility() {
+  if (document.hidden) { stop(); return }
+  now.value = Date.now()
+  startClock()
+  if (auto.value || (open.value && !loaded.value && !failed.value)) void load()
+}
+function activate() {
+  if (active) return
+  active = true
+  document.addEventListener('visibilitychange', visibility)
+  visibility()
+}
+function deactivate() {
+  active = false
+  stop()
+  document.removeEventListener('visibilitychange', visibility)
+}
+watch([() => props.admin, () => JSON.stringify(liveFilters.value), oldest], reset)
 watch(auto, enabled => {
   if (enabled) void load()
   else { stop(); startClock() }
 })
-onMounted(() => document.addEventListener('visibilitychange', visibility))
-onBeforeUnmount(() => { stop(); document.removeEventListener('visibilitychange', visibility) })
+onMounted(activate)
+onActivated(activate)
+onDeactivated(deactivate)
+onBeforeUnmount(deactivate)
 </script>
 
 <style scoped>

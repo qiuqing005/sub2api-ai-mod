@@ -977,6 +977,26 @@ export interface OpsErrorDetail extends OpsErrorLog {
 
 export type OpsErrorLogsResponse = PaginatedResponse<OpsErrorLog>
 
+export interface UsageResourceSnapshot {
+  created_at: string
+  cpu_usage_percent?: number | null
+  cpu_source?: 'host' | 'cgroup' | 'container'
+  memory_used_mb?: number | null
+  memory_total_mb?: number | null
+  memory_usage_percent?: number | null
+  memory_source?: 'host' | 'cgroup' | 'container'
+  container_memory_mb?: number | null
+  cache_disk_used_bytes?: number | null
+  cache_disk_limit_bytes?: number | null
+}
+
+export async function getUsageResources(options: OpsRequestOptions = {}): Promise<UsageResourceSnapshot> {
+  const { data } = await apiClient.get<UsageResourceSnapshot>('/admin/ops/usage-resources', {
+    signal: options.signal, timeout: 5000
+  })
+  return data
+}
+
 export async function getDashboardOverview(
   params: {
   time_range?: '5m' | '30m' | '1h' | '6h' | '24h'

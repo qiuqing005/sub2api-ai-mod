@@ -16,6 +16,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/util/responseheaders"
 	"github.com/tidwall/gjson"
@@ -1082,7 +1083,7 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 			}
 		}
 
-		usagePatch := s.extractSSEUsagePatch(event)
+		usagePatch := s.extractSSEUsagePatch(event, dataLine)
 		if anthropicStreamEventIsTerminal(eventName, dataLine) {
 			sawTerminalEvent = true
 		}
@@ -1378,7 +1379,7 @@ func (s *GatewayService) parseSSEUsage(data string, usage *ClaudeUsage) {
 		return
 	}
 
-	if patch := s.extractSSEUsagePatch(event); patch != nil {
+	if patch := s.extractSSEUsagePatch(event, data); patch != nil {
 		mergeSSEUsagePatch(usage, patch)
 	}
 }
@@ -1400,7 +1401,7 @@ type sseUsagePatch struct {
 	hasCacheCreation1h       bool
 }
 
-func (s *GatewayService) extractSSEUsagePatch(event map[string]any) *sseUsagePatch {
+func (s *GatewayService) extractSSEUsagePatch(event map[string]any, data string) *sseUsagePatch {
 	if len(event) == 0 {
 		return nil
 	}
@@ -1414,7 +1415,7 @@ func (s *GatewayService) extractSSEUsagePatch(event map[string]any) *sseUsagePat
 			return nil
 		}
 
-		patch := extractAnthropicPromptPatch(usageObj)
+		patch := extractAnthropicPromptPatch(usageObj, data, "message.usage")
 		patch.hasInputTokens = true
 		if v, ok := parseSSEUsageInt(usageObj["input_tokens"]); ok {
 			patch.inputTokens = v
@@ -1452,7 +1453,7 @@ func (s *GatewayService) extractSSEUsagePatch(event map[string]any) *sseUsagePat
 			return nil
 		}
 
-		patch := extractAnthropicPromptPatch(usageObj)
+		patch := extractAnthropicPromptPatch(usageObj, data, "usage")
 		if v, ok := parseSSEUsageInt(usageObj["input_tokens"]); ok && v > 0 {
 			patch.inputTokens = v
 			patch.hasInputTokens = true
@@ -1486,8 +1487,12 @@ func (s *GatewayService) extractSSEUsagePatch(event map[string]any) *sseUsagePat
 	return nil
 }
 
-func extractAnthropicPromptPatch(usageObj map[string]any) *sseUsagePatch {
+func extractAnthropicPromptPatch(usageObj map[string]any, data, path string) *sseUsagePatch {
 	patch := &sseUsagePatch{}
+	if usageObj["cache_creation_input_tokens"] == nil && (strings.Contains(data, "cache_write") || strings.Contains(data, "cache_creation")) {
+		patch.cacheCreationInputTokens = apicompat.CacheWriteAlias(gjson.Get(data, path))
+		patch.hasCacheCreationInput = patch.cacheCreationInputTokens > 0
+	}
 	patch.promptTokens, _ = parseSSEUsageInt(usageObj["prompt_tokens"])
 	if value, ok := parseSSEUsageInt(usageObj["prompt_cache_miss_tokens"]); ok {
 		patch.promptCacheMissTokens = &value

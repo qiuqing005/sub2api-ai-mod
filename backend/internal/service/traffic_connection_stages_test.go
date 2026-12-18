@@ -118,7 +118,6 @@ func TestUsageInspectionClockAndDrainSurviveWorkerHandoff(t *testing.T) {
 	c.Request = httptest.NewRequest("POST", "/v1/responses", nil)
 	BeginOpsGatewayLatencyObservation(c)
 	start := time.Now().Add(-2 * time.Second)
-	MarkUsageIngress(c, start)
 	c.Set(OpsUpstreamLastAttemptAtKey, time.Now().Add(-15*time.Millisecond))
 	RecordOpsUpstreamAttempt(c, 1, 200, false)
 	RecordOpsFirstVisibleOutput(c, 15)
@@ -133,13 +132,41 @@ func TestUsageInspectionClockAndDrainSurviveWorkerHandoff(t *testing.T) {
 	require.Nil(t, NonStreamDisconnectDrainFromContext(queued))
 	first := UsageRequestMetricsFromContext(queued)
 	require.True(t, first.DrainSettlement)
-	ms, total := first.logTiming(nil, 1)
-	require.NotNil(t, ms)
-	require.EqualValues(t, *traffic.FirstVisibleMs, *ms)
-	require.GreaterOrEqual(t, total, *ms)
+	require.NotNil(t, traffic.FirstVisibleMs)
+	require.GreaterOrEqual(t, *traffic.FirstVisibleMs, int64(2000))
+	require.NotNil(t, traffic.LastFirstMs)
 	require.Less(t, *traffic.LastFirstMs, *traffic.FirstVisibleMs)
 	worker := PropagateUsageRequestMetrics(queued, context.Background())
 	require.Equal(t, first, UsageRequestMetricsFromContext(worker))
+}
+
+func TestUsageInspectionDoesNotOverrideForwardTiming(t *testing.T) {
+	repo := &openAIRecordUsageLogRepoStub{inserted: true}
+	svc := newOpenAIRecordUsageServiceForTest(repo, &openAIRecordUsageUserRepoStub{}, &openAIRecordUsageSubRepoStub{}, nil)
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest("POST", "/v1/responses", nil)
+	BeginOpsGatewayLatencyObservation(c)
+	start := time.Now().Add(-12 * time.Second)
+	c.Set(OpsLatencyObservationStartKey, start)
+	c.Set(OpsUpstreamLastAttemptAtKey, time.Now().Add(-800*time.Millisecond))
+	RecordOpsUpstreamAttempt(c, 100, 200, false)
+	RecordOpsFirstVisibleOutput(c, 800)
+	require.GreaterOrEqual(t, *SnapshotTrafficConnection(c, start).FirstVisibleMs, int64(12000))
+	ctx := PropagateUsageRequestMetrics(c.Request.Context(), context.Background())
+	semanticMs := 300
+	err := svc.RecordUsage(ctx, &OpenAIRecordUsageInput{
+		Result: &OpenAIForwardResult{
+			RequestID: "separate_clocks", Model: "gpt-5.1", Stream: true,
+			FirstTokenMs: &semanticMs, Duration: 2 * time.Second,
+			Usage: OpenAIUsage{InputTokens: 20, OutputTokens: 10},
+		},
+		APIKey: &APIKey{ID: 10, GroupID: i64p(11), Group: &Group{ID: 11, RateMultiplier: 1}},
+		User:   &User{ID: 20}, Account: &Account{ID: 30},
+	})
+	require.NoError(t, err)
+	require.NotNil(t, repo.lastLog)
+	require.Equal(t, 300, *repo.lastLog.FirstTokenMs)
+	require.Equal(t, 2000, *repo.lastLog.DurationMs)
 }
 
 type ambiguousUsageReceipt struct{ UsageLogRepository }

@@ -14,7 +14,23 @@ import (
 )
 
 type OpsHandler struct {
-	opsService *service.OpsService
+	opsService     *service.OpsService
+	usageResources service.UsageResourceSampler
+}
+
+// GetUsageResources returns a process-local snapshot without querying the dashboard.
+// GET /api/v1/admin/ops/usage-resources
+func (h *OpsHandler) GetUsageResources(c *gin.Context) {
+	if h.opsService == nil {
+		response.Error(c, http.StatusServiceUnavailable, "Ops service not available")
+		return
+	}
+	if err := h.opsService.RequireMonitoringEnabled(c.Request.Context()); err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+
+	response.Success(c, h.usageResources.Snapshot())
 }
 
 // GetErrorLogByID returns ops error log detail.

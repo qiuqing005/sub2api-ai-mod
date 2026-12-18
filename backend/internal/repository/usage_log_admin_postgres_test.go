@@ -18,6 +18,7 @@ import (
 	dbent "github.com/Wei-Shaw/sub2api/ent"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/usagestats"
+	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/stretchr/testify/require"
 )
 
@@ -80,6 +81,46 @@ func TestUsageAdminPostgres(t *testing.T) {
 			(1,2,'f',0,-1),(1,2,'g',0,2)) v(u,k,rid,age,ms)`, from)
 
 	base := UsageLogFilters{GroupID: 4, StartTime: &from, EndTime: &to, AdminDiagnostics: true}
+	t.Run("cache writes round trip and aggregate once", func(t *testing.T) {
+		start := from.Add(-24 * time.Hour)
+		end := start.Add(2 * time.Hour)
+		group := int64(8)
+		for _, row := range []*service.UsageLog{
+			{RequestID: "write-1", CreatedAt: start, CacheCreationTokens: 18, CacheCreation5mTokens: 7, CacheCreation1hTokens: 11, CacheReadTokens: 30},
+			{RequestID: "write-2", CreatedAt: start.Add(time.Hour), CacheCreationTokens: 13, CacheCreation30mTokens: 3, CacheCreation12hTokens: 10, CacheReadTokens: 5},
+			{RequestID: "read-only", CreatedAt: start.Add(61 * time.Minute), CacheReadTokens: 19},
+		} {
+			row.UserID, row.APIKeyID, row.AccountID, row.GroupID, row.Model = 8, 2, 3, &group, "cache"
+			inserted, err := repo.Create(ctx, row)
+			require.NoError(t, err)
+			require.True(t, inserted)
+			got, err := repo.GetByID(ctx, row.ID)
+			require.NoError(t, err)
+			require.Equal(t, row.CacheCreationTokens, got.CacheCreationTokens)
+			require.Equal(t, row.CacheCreation5mTokens, got.CacheCreation5mTokens)
+			require.Equal(t, row.CacheCreation1hTokens, got.CacheCreation1hTokens)
+			require.Equal(t, row.CacheCreation30mTokens, got.CacheCreation30mTokens)
+			require.Equal(t, row.CacheCreation12hTokens, got.CacheCreation12hTokens)
+			require.Equal(t, row.CacheReadTokens, got.CacheReadTokens)
+		}
+		require.NoError(t, newDashboardAggregationRepositoryWithSQL(db).refreshGroupHours(ctx, start, start.Add(time.Hour)))
+		check := func(stats *UsageStats) {
+			t.Helper()
+			require.EqualValues(t, 31, stats.TotalCacheCreationTokens)
+			require.EqualValues(t, 54, stats.TotalCacheReadTokens)
+			require.EqualValues(t, 85, stats.TotalCacheTokens)
+			require.EqualValues(t, 85, stats.TotalTokens)
+		}
+		for _, userID := range []int64{0, 8} {
+			stats, err := repo.GetStatsWithFilters(ctx, UsageLogFilters{GroupID: group, UserID: userID, StartTime: &start, EndTime: &end, AdminDiagnostics: true})
+			require.NoError(t, err)
+			check(stats)
+		}
+		global, err := repo.GetGlobalStats(ctx, start, end)
+		require.NoError(t, err)
+		check(global)
+	})
+
 	t.Run("rollup plus raw tail and narrow filters", func(t *testing.T) {
 		require.NoError(t, newDashboardAggregationRepositoryWithSQL(db).refreshGroupHours(ctx, from, from.Add(time.Hour)))
 		check := func(f UsageLogFilters, requests, retries int64, p50 *float64) {

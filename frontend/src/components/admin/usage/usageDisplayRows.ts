@@ -12,17 +12,24 @@ type Measurements = Partial<AdminUsageLog> & {
   platform?: string; status_code?: number; time_to_first_token_ms?: number
 }
 
+export const tokenFields = ['tokens', 'rate', 'uncached', 'output', 'cacheTokens', 'cacheWrite', 'inTokens']
+export const costFields = ['cost', 'standardCost', 'accountCost']
 const stacks = [
-  ['at', 'ip'], ['user', 'username', 'keyName'], ['model', 'endpoint'], ['account', 'group'],
-  ['type', 'billing'], ['tokens', 'uncached', 'output'], ['rate', 'cacheTokens', 'cacheWrite'],
-  ['cost', 'accountCost', 'standardCost'], latency, ['retry', 'retryTime'], ['status', 'category'],
+  ['at', 'ip'], ['user', 'username', 'keyName'], ['model', 'endpoint', 'effort'], ['account', 'group'],
+  ['type', 'billing'], tokenFields, costFields, latency, ['retry', 'retryTime'], ['status', 'category'],
 ]
-export function columnsFor(fields: string[]) {
+export function columnsFor(fields: string[], errors = false) {
   const result: string[][] = []
   for (const key of fields) {
+    if (!errors && key === 'effort' && fields.includes('model')) continue
+    const group = stacks.find(g => g.includes(key))
     const prev = result[result.length - 1]
-    if (prev && stacks.some(group => group.includes(prev[0]) && group.includes(key))) prev.push(key)
-    else result.push([key])
+    // Old saved layouts often appended the standard charge after the timing fields.
+    const existing = group === tokenFields || group === costFields ? result.find(c => group.includes(c[0])) : prev
+    const column = existing && group?.includes(existing[0]) ? existing : []
+    if (!column.length) result.push(column)
+    column.push(key)
+    if (!errors && key === 'model' && fields.includes('effort')) column.push('effort')
   }
   return result
 }

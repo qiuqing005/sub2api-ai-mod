@@ -692,6 +692,7 @@ type ClaudeUsage struct {
 	cacheCreationInputTokensFromDetails bool
 	promptTotalTokens                   int
 	promptTotalPresent                  bool
+	promptMissLimit                     *int
 }
 
 // ForwardResult 转发结果

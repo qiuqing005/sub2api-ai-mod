@@ -6,7 +6,7 @@ export interface Display {
 }
 export type Preferences = Record<Scope, Display>
 export const latency = ['upload', 'first', 'total', 'speed']
-export const resource = (key: string) => key === 'cpu' || key === 'memory'
+export const resource = (key: string) => key === 'cpu' || key === 'memory' || key === 'cacheDisk'
 
 const list = {
   basic: 'at model account group user username keyName type effort endpoint gateway routeGateway id upstream agent ip status',
@@ -18,7 +18,7 @@ const list = {
 const groups: Record<Scope, Record<string, string>> = {
   usage: list,
   error: { ...list, errors: 'category reason' },
-  summary: { stats: 'requests tokenSum hit spend avg p50', resources: 'cpu memory' },
+  summary: { stats: 'requests tokenSum hit spend avg p50', resources: 'cpu memory cacheDisk' },
   report: {
     focus: 'first total speed rate',
     timing: 'major upload parse queue compress connect net retryTime wait outputTime',
@@ -32,16 +32,16 @@ const groups: Record<Scope, Record<string, string>> = {
 
 const presets = {
   usage: [
-    'at ip user username keyName model endpoint account group type billing tokens uncached output rate cacheTokens cacheWrite cost accountCost upload first total speed retry retryTime',
-    'at model upload first total speed compress wait retryTime',
-    'at user model account tokens uncached output rate cacheTokens cacheWrite cost accountCost standardCost settled drain',
+    'at ip user username keyName model effort endpoint account group type billing tokens uncached output rate cacheTokens cacheWrite cost standardCost accountCost upload first total speed retry retryTime',
+    'at model effort upload first total speed compress wait retryTime',
+    'at user model effort account tokens uncached output rate cacheTokens cacheWrite cost standardCost accountCost settled drain',
   ],
   error: [
     'at ip user keyName model endpoint account group gateway type status category retry reason cost',
     'at model status upload total connect wait retryTime',
     'at model status tokens cost drain settled',
   ],
-  summary: ['requests tokenSum hit spend p50 avg cpu memory', 'p50 avg requests hit cpu memory', 'spend tokenSum hit requests'],
+  summary: ['requests tokenSum hit spend p50 avg cpu memory cacheDisk', 'p50 avg requests hit cpu memory cacheDisk', 'spend tokenSum hit requests'],
   report: ['focus timing transport cache attempts payment request', 'focus timing attempts transport cache request', 'payment cache focus attempts request'],
 }
 
@@ -95,6 +95,14 @@ export function moveField(scope: Scope, config: Display, from: string, to: strin
   if (i >= 0 && j >= 0 && i !== j) config.order.splice(j, 0, ...config.order.splice(i, 1))
 }
 
+// Reorder the visible projection only. Hidden fields keep their saved slots.
+export function reorderColumns(config: Display, fields: string[]): Display {
+  const visible = new Set(config.fields)
+  if (fields.length !== visible.size || new Set(fields).size !== fields.length || fields.some(k => !visible.has(k))) return config
+  let i = 0
+  return { ...config, order: config.order.map(k => visible.has(k) ? fields[i++] : k) }
+}
+
 function sanitize(scope: Scope, value?: Display): Display {
   if (!Array.isArray(value?.fields) || !Array.isArray(value.order)) return preset(scope)
   const allowed = fieldGroups(scope).flatMap(g => g.fields)
@@ -122,7 +130,7 @@ function migrate(scope: 'usage' | 'error', raw: string | null, version?: string 
   try { hidden = JSON.parse(raw) } catch { return config }
   if (!Array.isArray(hidden) || hidden.some(k => typeof k !== 'string')) return config
   const disabled = new Set(hidden)
-  const previous = scope === 'usage' ? ['effort', 'id', 'upstream', 'routeGateway', 'agent'] : ['agent']
+  const previous = scope === 'usage' ? ['id', 'upstream', 'routeGateway', 'agent'] : ['agent']
   if (scope === 'usage') {
     const versions = ['request-id', 'upstream-request-id', 'route-gateway'].map(k => `${k}-hidden-by-default`)
     for (const k of ['request_id', 'upstream_request_id', 'route_gateway'].slice(versions.indexOf(version ?? '') + 1)) {
@@ -131,7 +139,7 @@ function migrate(scope: 'usage' | 'error', raw: string | null, version?: string 
   }
   const columns: Record<string, string> = scope === 'usage' ? {
     ...slotKeys, uncached: 'tokens', output: 'tokens', cacheTokens: 'tokens', cacheWrite: 'tokens',
-    accountCost: 'cost', upload: 'latency', first: 'latency', total: 'latency', speed: 'latency', retryTime: 'retry',
+    accountCost: 'cost', standardCost: 'cost', upload: 'latency', first: 'latency', total: 'latency', speed: 'latency', retryTime: 'retry',
   } : errorSlots
   config.order.push(...previous)
   config.fields = config.order.filter(k => k === 'user' || k === 'at' || k === 'rate'
@@ -146,7 +154,7 @@ export function displayKey(user?: { id: number; role: string } | null) {
 export function saveDisplay(key: string, config: Preferences) {
   if (!key) return false
   try {
-    localStorage.setItem(key, JSON.stringify(config))
+    localStorage.setItem(key, JSON.stringify({ ...config, layoutVersion: 2 }))
     return true
   } catch { return false }
 }
@@ -159,6 +167,14 @@ export function loadDisplay(key: string): Preferences {
     if (raw) {
       const parsed = JSON.parse(raw)
       for (const scope of scopes) defaults[scope] = sanitize(scope, parsed?.[scope])
+      if (!parsed?.layoutVersion) {
+        // Upgrade untouched daily presets, never re-enable fields in a custom layout.
+        for (const scope of ['usage', 'summary'] as const) {
+          const old = preset(scope).order.filter(k => !['effort', 'standardCost', 'cacheDisk'].includes(k))
+          const saved = defaults[scope]
+          if (saved.order.join() === old.join() && saved.fields.join() === old.join()) defaults[scope] = preset(scope)
+        }
+      }
     } else {
       const usage = localStorage.getItem('usage-hidden-columns')
       const error = localStorage.getItem('usage-error-hidden-columns')

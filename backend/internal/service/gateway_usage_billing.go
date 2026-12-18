@@ -1572,7 +1572,7 @@ func (s *GatewayService) buildRecordUsageLog(
 	cacheTTLOverridden bool,
 	cost *CostBreakdown,
 ) *UsageLog {
-	firstMs, durationMs := input.UsageMetrics.logTiming(result.FirstTokenMs, int(result.Duration.Milliseconds()))
+	durationMs := int(result.Duration.Milliseconds())
 	requestID := resolveUsageBillingRequestID(ctx, result.RequestID)
 	sentModel := upstreamSentModel(result.Model, result.UpstreamModel)
 	if result.UpstreamResponseModelConflict {
@@ -1602,7 +1602,7 @@ func (s *GatewayService) buildRecordUsageLog(
 		UpstreamEndpoint:         optionalTrimmedStringPtr(input.UpstreamEndpoint),
 		InputTokens:              result.Usage.InputTokens,
 		OutputTokens:             result.Usage.OutputTokens,
-		CacheCreationTokens:      result.Usage.CacheCreationInputTokens,
+		CacheCreationTokens:      result.Usage.billingUsageTokens().CacheCreationTokens,
 		CacheReadTokens:          result.Usage.CacheReadInputTokens,
 		CacheCreation5mTokens:    result.Usage.CacheCreation5mTokens,
 		CacheCreation1hTokens:    result.Usage.CacheCreation1hTokens,
@@ -1613,7 +1613,7 @@ func (s *GatewayService) buildRecordUsageLog(
 		BillingMode:              resolveBillingMode(result, cost),
 		Stream:                   result.Stream,
 		DurationMs:               &durationMs,
-		FirstTokenMs:             firstMs,
+		FirstTokenMs:             result.FirstTokenMs,
 		RetryCount:               input.UsageMetrics.RetryCount,
 		RetryDurationMs:          input.UsageMetrics.RetryDurationMs,
 		ImageCount:               result.ImageCount,
