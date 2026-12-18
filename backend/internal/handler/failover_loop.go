@@ -369,6 +369,7 @@ func (s *FailoverState) HandleFailoverError(
 	}
 
 	// 递增切换计数
+	service.RecordSessionRoutingFailure(ctx, accountID, failoverErr)
 	s.SwitchCount++
 	switchFields := appendUpstreamRetryAfterField([]zap.Field{
 		zap.Int64("account_id", accountID),

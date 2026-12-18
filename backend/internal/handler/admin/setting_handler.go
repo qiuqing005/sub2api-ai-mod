@@ -52,6 +52,7 @@ func firstNonEmpty(values ...string) string {
 
 // SettingHandler 系统设置处理器
 type SettingHandler struct {
+	bindings                 service.StickyBindingAdmin
 	settingService           *service.SettingService
 	emailService             *service.EmailService
 	turnstileService         *service.TurnstileService
@@ -352,6 +353,7 @@ func (h *SettingHandler) GetSettings(c *gin.Context) {
 		OpenAIOAuthSchedulingRateMultiplier:                    settings.OpenAIOAuthSchedulingRateMultiplier,
 		AdaptiveAccountSchedulingEnabled:                       settings.AdaptiveAccountSchedulingEnabled,
 		ExtensionFlags:                                         settings.ExtensionFlags,
+		GatewayEnhancements:                                    settings.GatewayEnhancements,
 		MemorySettings:                                         settings.MemorySettings,
 		NonStreamDrainSettings:                                 settings.NonStreamDrainSettings,
 		OpenAIAdvancedSchedulerEnabled:                         settings.OpenAIAdvancedSchedulerEnabled,

@@ -48,7 +48,8 @@ func (s *GatewayService) ForwardAsResponses(
 	}
 
 	// 1. Lower Codex client-side tools to function tools understood by Anthropic.
-	adaptedBody, clientToolMapping, err := adaptResponsesClientToolsForAnthropic(body)
+	conversion := s.newClaudeCachePrefix(ctx, account, body, false)
+	adaptedBody, clientToolMapping, err := adaptResponsesClientToolsWithPrefix(body, conversion)
 	if err != nil {
 		return nil, fmt.Errorf("adapt responses client tools: %w", err)
 	}
@@ -83,7 +84,8 @@ func (s *GatewayService) ForwardAsResponses(
 		return nil, err
 	}
 	responsesReq.Model = mappedModel
-	anthropicReq, err := apicompat.ResponsesToAnthropicRequest(&responsesReq)
+	prefix := s.claudeCachePrefixFor(ctx, c, account, mappedModel, conversion)
+	anthropicReq, err := apicompat.ResponsesToAnthropicRequestWithPrefix(&responsesReq, prefix.conversion)
 	if err != nil {
 		if isClaude55SignedThinkingModel(mappedModel) {
 			writeResponsesError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
@@ -117,7 +119,7 @@ func (s *GatewayService) ForwardAsResponses(
 	shouldMimicClaudeCode := account.IsOAuth() && !isClaudeCode
 
 	if shouldMimicClaudeCode {
-		anthropicBody = s.applyClaudeCodeOAuthMimicryToBody(ctx, c, account, anthropicBody, anthropicReq.System, mappedModel)
+		anthropicBody = s.applyClaudeBridgeOAuth(ctx, c, account, anthropicBody, anthropicReq.System, mappedModel, prefix)
 	}
 
 	// 7. Enforce cache_control block limit
@@ -159,7 +161,7 @@ func (s *GatewayService) ForwardAsResponses(
 	var forwardedBody []byte
 	var resp *http.Response
 	for retriedRotatedToken := false; ; {
-		upstreamReq, forwardedBody, err = s.buildUpstreamRequest(upstreamCtx, c, account, anthropicBody, token, tokenType, mappedModel, reqStream, shouldMimicClaudeCode)
+		upstreamReq, forwardedBody, err = s.buildUpstreamRequestWithPrefix(upstreamCtx, c, account, anthropicBody, token, tokenType, mappedModel, reqStream, shouldMimicClaudeCode, prefix)
 		if err != nil {
 			return nil, fmt.Errorf("build upstream request: %w", err)
 		}
@@ -283,14 +285,79 @@ func (s *GatewayService) ForwardAsResponses(
 	return result, handleErr
 }
 
+// Keep caller instructions as system blocks after the configured OAuth
+// preamble. Passing them to the legacy rewriter would create a synthetic
+// user/assistant pair and collapse their individual cache breakpoints.
+func (s *GatewayService) applyClaudeBridgeOAuth(ctx context.Context, c *gin.Context, account *Account, body []byte, system json.RawMessage, model string, prefix claudeCachePrefix) []byte {
+	if prefix.conversion == nil {
+		return s.applyClaudeCodeOAuthMimicryToBody(ctx, c, account, body, system, model)
+	}
+	if len(system) > 0 {
+		body, _ = deleteJSONPathBytes(body, "system")
+	}
+	body = s.applyClaudeCodeOAuthMimicryToBody(ctx, c, account, body, nil, model)
+	if prefix.conversion.UsedTools && c != nil {
+		body = rewriteClaudeInlineToolNames(body, toolNameRewriteFromContext(c))
+	}
+	if len(system) == 0 {
+		return body
+	}
+	var blocks [][]byte
+	for _, block := range gjson.GetBytes(body, "system").Array() {
+		blocks = append(blocks, []byte(block.Raw))
+	}
+	for _, block := range gjson.ParseBytes(system).Array() {
+		blocks = append(blocks, []byte(block.Raw))
+	}
+	body, _ = setJSONRawBytes(body, "system", buildJSONArrayRaw(blocks))
+	return body
+}
+
+// A top-level tool may be replaced later in the same history. The OAuth
+// mapper already rewrote its uses and choice; keep both sides of the change
+// consistent without renaming keys inside the input schema.
+func rewriteClaudeInlineToolNames(body []byte, rw *ToolNameRewrite) []byte {
+	if rw == nil {
+		return body
+	}
+	for i, msg := range gjson.GetBytes(body, "messages").Array() {
+		if msg.Get("role").String() != "system" {
+			continue
+		}
+		for j, block := range msg.Get("content").Array() {
+			var field string
+			switch block.Get("type").String() {
+			case "tool_addition":
+				field = "tool.definition.name"
+			case "tool_removal":
+				field = "tool.name"
+			default:
+				continue
+			}
+			if alias := rw.Forward[block.Get(field).String()]; alias != "" {
+				body, _ = setJSONValueBytes(body, fmt.Sprintf("messages.%d.content.%d.%s", i, j, field), alias)
+			}
+		}
+	}
+	return body
+}
+
 func adaptResponsesClientToolsForAnthropic(body []byte) ([]byte, apicompat.ResponsesClientToolMapping, error) {
+	return adaptResponsesClientToolsWithPrefix(body, nil)
+}
+
+func adaptResponsesClientToolsWithPrefix(body []byte, prefix *apicompat.ClaudeCachePrefix) ([]byte, apicompat.ResponsesClientToolMapping, error) {
 	decoder := json.NewDecoder(bytes.NewReader(body))
 	decoder.UseNumber()
 	var requestBody map[string]any
 	if err := decoder.Decode(&requestBody); err != nil {
 		return body, apicompat.ResponsesClientToolMapping{}, err
 	}
-	additionalToolsChanged, err := liftResponsesAdditionalTools(requestBody)
+	lift := liftResponsesAdditionalTools
+	if prefix != nil {
+		lift = prefix.LiftAdditionalTools
+	}
+	additionalToolsChanged, err := lift(requestBody)
 	if err != nil {
 		return body, apicompat.ResponsesClientToolMapping{}, err
 	}

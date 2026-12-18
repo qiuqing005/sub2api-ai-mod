@@ -33,7 +33,8 @@ func IsAntigravityCompatCommittedNoContent(err error) bool {
 // still bound to accountID. Only this session is affected: the account is not
 // cooled or excluded for anyone else. Returns true when a binding was removed.
 func (s *GatewayService) ReleaseStickySessionAfterCommittedNoContent(ctx context.Context, groupID *int64, sessionHash string, accountID int64, err error) bool {
-	if sessionHash == "" || accountID <= 0 || s.cache == nil || !IsAntigravityCompatCommittedNoContent(err) {
+	if sessionHash == "" || accountID <= 0 || s.cache == nil || !IsAntigravityCompatCommittedNoContent(err) ||
+		(sessionPolicyActive(ctx) && !sessionRebindAlways(ctx)) {
 		return false
 	}
 	gid := derefGroupID(groupID)

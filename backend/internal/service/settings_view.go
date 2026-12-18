@@ -12,6 +12,7 @@ func firstNonEmpty(values ...string) string {
 }
 
 type SystemSettings struct {
+	GatewayEnhancements                 *GatewayEnhancements
 	MemorySettings                      *MemorySettings
 	NonStreamDrainSettings              *NonStreamDrainSettings
 	ExtensionFlags                      ExtensionFlags

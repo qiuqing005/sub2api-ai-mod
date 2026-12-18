@@ -18,12 +18,15 @@ var ErrInvalidOutputWithoutContent = errors.New("upstream finished with an inval
 
 // refusalFinishReasons 是内容被过滤的结束原因，对应 Claude 的 refusal。
 var refusalFinishReasons = map[string]bool{
-	"SAFETY":             true,
-	"PROHIBITED_CONTENT": true,
-	"SPII":               true,
-	"BLOCKLIST":          true,
-	"IMAGE_SAFETY":       true,
-	"RECITATION":         true,
+	"SAFETY":                   true,
+	"PROHIBITED_CONTENT":       true,
+	"SPII":                     true,
+	"BLOCKLIST":                true,
+	"IMAGE_SAFETY":             true,
+	"RECITATION":               true,
+	"LANGUAGE":                 true,
+	"IMAGE_PROHIBITED_CONTENT": true,
+	"IMAGE_RECITATION":         true,
 }
 
 // invalidOutputFinishReasons 是模型产出的调用或响应无效的结束原因。
@@ -32,16 +35,6 @@ var invalidOutputFinishReasons = map[string]bool{
 	"UNEXPECTED_TOOL_CALL":    true,
 	"TOO_MANY_TOOL_CALLS":     true,
 	"MALFORMED_RESPONSE":      true,
-}
-
-// hasVisibleContent 判断响应里是否有 text 或 tool_use 块（思考块不算）。
-func hasVisibleContent(blocks []ClaudeContentItem) bool {
-	for _, block := range blocks {
-		if block.Type == "text" || block.Type == "tool_use" {
-			return true
-		}
-	}
-	return false
 }
 
 // claudeStopReason 把 Gemini finishReason 映射为 Claude stop_reason。
@@ -86,7 +79,7 @@ func TransformGeminiToClaudeWithOptions(geminiResp []byte, originalModel string,
 		v1Resp.Response = directResp
 		v1Resp.ResponseID = directResp.ResponseID
 		v1Resp.ModelVersion = directResp.ModelVersion
-	} else if len(v1Resp.Response.Candidates) == 0 {
+	} else if len(v1Resp.Response.Candidates) == 0 && v1Resp.Response.PromptFeedback == nil && v1Resp.Response.UsageMetadata == nil {
 		// 第一次解析成功但 candidates 为空，说明是直接的 GeminiResponse 格式
 		var directResp GeminiResponse
 		if err2 := json.Unmarshal(geminiResp, &directResp); err2 != nil {
@@ -101,13 +94,14 @@ func TransformGeminiToClaudeWithOptions(geminiResp []byte, originalModel string,
 	processor := NewNonStreamingProcessor()
 	processor.dropTextSignatures = opts.DropTextSignatures
 	claudeResp := processor.Process(&v1Resp.Response, v1Resp.ResponseID, originalModel)
-	if len(v1Resp.Response.Candidates) > 0 && !hasVisibleContent(claudeResp.Content) {
-		switch finishReason := v1Resp.Response.Candidates[0].FinishReason; {
-		case finishReason == "MALFORMED_FUNCTION_CALL":
-			return nil, nil, ErrMalformedFunctionCall
-		case invalidOutputFinishReasons[finishReason]:
-			return nil, nil, fmt.Errorf("%w: %s", ErrInvalidOutputWithoutContent, finishReason)
+	var output GeminiOutput
+	output.Observe(string(geminiResp))
+	claudeResp.Usage = output.ClaudeUsage()
+	if output.Abnormal != "" && output.Empty() {
+		if output.Abnormal == "MALFORMED_FUNCTION_CALL" {
+			return nil, &claudeResp.Usage, ErrMalformedFunctionCall
 		}
+		return nil, &claudeResp.Usage, fmt.Errorf("%w: %s", ErrInvalidOutputWithoutContent, output.Abnormal)
 	}
 	if opts.ThinkingSignaturePrefix != "" {
 		for i := range claudeResp.Content {

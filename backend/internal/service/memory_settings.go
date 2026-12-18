@@ -113,10 +113,11 @@ func (s *SettingService) GatewayBodyBudget(startup int64) *httputil.BodyMemoryBu
 }
 
 func (s *SettingService) loadMemorySettings(ctx context.Context) error {
-	values, err := s.settingRepo.GetMultiple(ctx, []string{memorySettingsKey, drainSettingsKey})
+	values, err := s.settingRepo.GetMultiple(ctx, []string{memorySettingsKey, drainSettingsKey, gatewayEnhancementsKey})
 	if err == nil {
 		s.memory.initialize(parseMemorySettings(values[memorySettingsKey]))
 		s.drainSettings.CompareAndSwap(nil, s.parseDrainSettings(values[drainSettingsKey]))
+		s.gatewayPolicy.CompareAndSwap(nil, newGatewayPolicy(parseGatewayEnhancements(values[gatewayEnhancementsKey]), nil))
 	}
 	return err
 }
@@ -134,10 +135,11 @@ func (m *memoryRuntime) initialize(settings *MemorySettings) {
 func (s *SettingService) persistSystemSettings(ctx context.Context, updates map[string]string) error {
 	raw, memoryChanged := updates[memorySettingsKey]
 	drain, drainChanged := updates[drainSettingsKey]
-	if !memoryChanged && !drainChanged {
+	gateway, gatewayChanged := updates[gatewayEnhancementsKey]
+	if !memoryChanged && !drainChanged && !gatewayChanged {
 		return s.settingRepo.SetMultiple(ctx, updates)
 	}
-	// Publish both runtime policies in the same order as their committed writes.
+	// Publish runtime policies in the same order as their committed writes.
 	s.memory.mu.Lock()
 	defer s.memory.mu.Unlock()
 	if err := s.settingRepo.SetMultiple(ctx, updates); err != nil {
@@ -148,6 +150,9 @@ func (s *SettingService) persistSystemSettings(ctx context.Context, updates map[
 	}
 	if drainChanged {
 		s.drainSettings.Store(s.parseDrainSettings(drain))
+	}
+	if gatewayChanged {
+		s.gatewayPolicy.Store(newGatewayPolicy(parseGatewayEnhancements(gateway), s.gatewayPolicy.Load()))
 	}
 	return nil
 }

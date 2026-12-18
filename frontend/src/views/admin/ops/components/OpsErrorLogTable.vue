@@ -26,6 +26,7 @@
             </button>
           </div>
           <p class="my-3 whitespace-pre-wrap">{{ formatSmartMessage(row.message) || '-' }}</p>
+          <OpsRequestAvailability v-if="row.status_code === 503 && row.phase === 'routing'" :error-id="row.id" />
           <template v-for="id in (report?.order ?? ['request', 'attempts'])" :key="id">
             <dl v-if="id === 'request'" class="grid grid-cols-[auto_1fr] gap-x-4 gap-y-2 border-t border-gray-200 py-3 dark:border-dark-700">
               <template v-for="(value, key) in errorInfo(row)" :key="key">
@@ -216,6 +217,7 @@ import UsageDisplayGrid from '@/components/admin/usage/UsageDisplayGrid.vue'
 import type { Display } from '@/components/admin/usage/usageDisplay'
 import { useDisplayLabels } from '@/components/admin/usage/usageDisplayLabels'
 import UsageRetryDetails from '@/components/admin/usage/UsageRetryDetails.vue'
+import OpsRequestAvailability from './OpsRequestAvailability.vue'
 import EmptyState from '@/components/common/EmptyState.vue'
 import Pagination from '@/components/common/Pagination.vue'
 import IpGeoCell from '@/components/common/IpGeoCell.vue'

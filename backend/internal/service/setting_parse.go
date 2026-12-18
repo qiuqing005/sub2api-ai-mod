@@ -933,6 +933,7 @@ func (s *SettingService) parseSettings(settings map[string]string) *SystemSettin
 	result.OpenAIOAuthSchedulingRateMultiplier = parseOpenAIOAuthSchedulingRateMultiplier(settings)
 	result.AdaptiveAccountSchedulingEnabled = settings[SettingKeyAdaptiveAccountSchedulingEnabled] == "true"
 	result.ExtensionFlags = parseExtensionFlags(settings)
+	result.GatewayEnhancements = parseGatewayEnhancements(settings[gatewayEnhancementsKey])
 	result.MemorySettings = parseMemorySettings(settings[memorySettingsKey])
 	result.NonStreamDrainSettings = s.parseDrainSettings(settings[drainSettingsKey])
 	result.OpenAIAdvancedSchedulerEnabled = settings[openAIAdvancedSchedulerSettingKey] == "true"

@@ -972,10 +972,7 @@ func buildTools(tools []ClaudeTool) []GeminiToolDeclaration {
 			inputSchema = tool.InputSchema
 		}
 
-		// 清理 JSON Schema
-		// 1. 深度清理 [undefined] 值
-		DeepCleanUndefined(inputSchema)
-		// 2. 转换为符合 Gemini v1internal 的 schema
+		// 转换为符合 Gemini v1internal 的 schema
 		params := CleanJSONSchema(inputSchema)
 		// 为 nil schema 提供默认值
 		if params == nil {

@@ -12,15 +12,17 @@ const digestSessionTTL = 5 * time.Minute
 // sessionEntry flat cache 条目
 type sessionEntry struct {
 	uuid      string
+	binding   string
 	accountID int64
 	expiresAt time.Time
 }
 
 func (e *sessionEntry) sessionExpiresAt() time.Time { return e.expiresAt }
-func (e *sessionEntry) sessionCost() int            { return len(e.uuid) }
+func (e *sessionEntry) sessionCost() int            { return len(e.uuid) + len(e.binding) }
 func (e *sessionEntry) cloneSessionValue() sessionMemoryValue {
 	cloned := *e
 	cloned.uuid = strings.Clone(e.uuid)
+	cloned.binding = strings.Clone(e.binding)
 	return &cloned
 }
 
@@ -42,6 +44,10 @@ func (s *DigestSessionStore) Close() { s.cache.Close() }
 
 // Save 保存摘要会话。oldDigestChain 为 Find 返回的 matchedChain，用于删旧 key。
 func (s *DigestSessionStore) Save(groupID int64, prefixHash, digestChain, uuid string, accountID int64, oldDigestChain string) {
+	s.saveBound(groupID, prefixHash, digestChain, uuid, accountID, oldDigestChain, "")
+}
+
+func (s *DigestSessionStore) saveBound(groupID int64, prefixHash, digestChain, uuid string, accountID int64, oldDigestChain, binding string) {
 	if digestChain == "" {
 		return
 	}
@@ -50,7 +56,7 @@ func (s *DigestSessionStore) Save(groupID int64, prefixHash, digestChain, uuid s
 	if ttl <= 0 {
 		ttl = digestSessionTTL
 	}
-	s.cache.Store(ns+digestChain, &sessionEntry{uuid: uuid, accountID: accountID, expiresAt: time.Now().Add(ttl)})
+	s.cache.Store(ns+digestChain, &sessionEntry{uuid: uuid, binding: binding, accountID: accountID, expiresAt: time.Now().Add(ttl)})
 	if oldDigestChain != "" && oldDigestChain != digestChain {
 		s.cache.Delete(ns + oldDigestChain)
 	}
@@ -58,16 +64,24 @@ func (s *DigestSessionStore) Save(groupID int64, prefixHash, digestChain, uuid s
 
 // Find 查找摘要会话，在消息边界上返回最长匹配及对应 matchedChain。
 func (s *DigestSessionStore) Find(groupID int64, prefixHash, digestChain string) (uuid string, accountID int64, matchedChain string, found bool) {
-	if digestChain == "" {
+	entry, chain := s.findBound(groupID, prefixHash, digestChain)
+	if entry == nil {
 		return "", 0, "", false
+	}
+	return entry.uuid, entry.accountID, chain, true
+}
+
+func (s *DigestSessionStore) findBound(groupID int64, prefixHash, digestChain string) (*sessionEntry, string) {
+	if digestChain == "" {
+		return nil, ""
 	}
 	ns := buildNS(groupID, prefixHash)
 	if val, chain, ok := s.cache.longestDigestPrefix(ns, digestChain); ok {
 		if e, ok := val.(*sessionEntry); ok {
-			return e.uuid, e.accountID, chain, true
+			return e, chain
 		}
 	}
-	return "", 0, "", false
+	return nil, ""
 }
 
 // buildNS 构建 namespace 前缀

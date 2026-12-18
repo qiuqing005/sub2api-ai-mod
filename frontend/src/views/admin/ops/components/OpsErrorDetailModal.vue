@@ -135,6 +135,8 @@
         <div class="mt-3 break-words text-sm font-medium text-amber-900 dark:text-amber-100">{{ rootCauseMessage }}</div>
       </div>
 
+      <OpsRequestAvailability v-if="detail.status_code === 503 && detail.phase === 'routing'" :detail="detail" />
+
       <!-- 身份上报请求头：账号请求头覆写变量实际发给上游的值 -->
       <div
         v-if="reportedHeaderGroups.length"
@@ -282,6 +284,7 @@ import { opsAPI, type OpsErrorDetail } from '@/api/admin/ops'
 import { formatDateTime } from '@/utils/format'
 import { useClipboard } from '@/composables/useClipboard'
 import { extractReportedHeaderGroups, resolveUpstreamPayload } from '../utils/errorDetailResponse'
+import OpsRequestAvailability from './OpsRequestAvailability.vue'
 
 interface Props {
   show: boolean
@@ -446,30 +449,33 @@ function prettyJSON(raw?: string): string {
   }
 }
 
-async function fetchDetail(id: number) {
+async function fetchDetail(id: number, isCurrent: () => boolean) {
   loading.value = true
   try {
     const kind = props.errorType || (detail.value?.phase === 'upstream' ? 'upstream' : 'request')
     const d = kind === 'upstream' ? await opsAPI.getUpstreamErrorDetail(id) : await opsAPI.getRequestErrorDetail(id)
-    detail.value = d
+    if (isCurrent()) detail.value = d
   } catch (err: any) {
+    if (!isCurrent()) return
     detail.value = null
     appStore.showError(err?.message || t('admin.ops.failedToLoadErrorDetail'))
   } finally {
-    loading.value = false
+    if (isCurrent()) loading.value = false
   }
 }
 
 watch(
   () => [props.show, props.errorId] as const,
-  ([show, id]) => {
+  ([show, id], _, onCleanup) => {
     if (!show) {
       detail.value = null
       return
     }
     if (typeof id === 'number' && id > 0) {
       expandedUpstreamDetailIds.value = new Set()
-      fetchDetail(id)
+      let current = true
+      onCleanup(() => { current = false })
+      fetchDetail(id, () => current)
       if (props.errorType === 'request') {
         fetchCorrelatedUpstreamErrors(id)
       } else {

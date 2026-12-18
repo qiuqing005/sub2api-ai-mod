@@ -3,7 +3,6 @@ package service
 import (
 	"context"
 	"strings"
-	"time"
 )
 
 // DiagnoseModelAvailabilityForPlatform reports whether the requested model
@@ -77,14 +76,8 @@ func (s *OpenAIGatewayService) DiagnoseModelAvailabilityForPlatform(
 			return ModelAvailabilityDiagnosis{HasAccountsInPool: true, HasModelSupport: true}, false
 		}
 
-		diag := ModelAvailabilityDiagnosis{}
-		var earliestRecovery time.Duration
-		// A supporting account with no persisted cooldown is waiting on a runtime
-		// filter (quota, RPM, window cost, ...) whose recovery time is unknown, so
-		// the pool-level hint must be omitted rather than inflated by a cooling peer.
-		hasUncooledCandidate := false
+		diag := newModelAvailabilityScan()
 		for i := range accounts {
-			diag.HasAccountsInPool = true
 			if isRetiredOpenAISubscriptionModel(&accounts[i], resolveOpenAIAccountUpstreamModelForRequest(&accounts[i], requestedModel, false)) {
 				diag.HasRetiredSubscriptionModel = true
 			}
@@ -94,21 +87,8 @@ func (s *OpenAIGatewayService) DiagnoseModelAvailabilityForPlatform(
 			} else {
 				supported = accounts[i].IsModelSupported(requestedModel)
 			}
-			if supported {
-				diag.HasModelSupport = true
-				if remaining := accountCooldownRemaining(ctx, &accounts[i], requestedModel); remaining > 0 {
-					if earliestRecovery == 0 || remaining < earliestRecovery {
-						earliestRecovery = remaining
-					}
-				} else {
-					hasUncooledCandidate = true
-				}
-			}
+			diag.observe(ctx, &accounts[i], requestedModel, supported)
 		}
-		if hasUncooledCandidate {
-			earliestRecovery = 0
-		}
-		diag.RetryAfterSeconds = ceilRetryAfterSeconds(earliestRecovery, DownstreamRetryAfterMaxSeconds(s.cfg))
-		return diag, true
+		return diag.finish(DownstreamRetryAfterMaxSeconds(s.cfg)), true
 	})
 }

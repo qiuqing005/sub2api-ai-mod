@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/Wei-Shaw/sub2api/internal/domain"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/util/urlvalidator"
@@ -47,6 +48,86 @@ func checkAnthropicMessagesCredential(account *Account) error {
 }
 
 func (s *GatewayService) buildUpstreamRequest(ctx context.Context, c *gin.Context, account *Account, body []byte, token, tokenType, modelID string, reqStream bool, mimicClaudeCode bool) (*http.Request, []byte, error) {
+	return s.buildUpstreamRequestWithPrefix(ctx, c, account, body, token, tokenType, modelID, reqStream, mimicClaudeCode, claudeCachePrefix{})
+}
+
+const claudeMidSystemBeta = "mid-conversation-system-2026-04-07"
+
+// Keep the policy snapshot local to this account attempt, including token
+// rotation retries. A failover may select an entirely different upstream.
+type claudeCachePrefix struct {
+	conversion *apicompat.ClaudeCachePrefix
+	drop       map[string]struct{}
+}
+
+func (s *GatewayService) newClaudeCachePrefix(ctx context.Context, account *Account, body []byte, chat bool) *apicompat.ClaudeCachePrefix {
+	if account.Platform != PlatformAnthropic || !gatewayEnhancements(ctx, s.settingService).ClaudeCachePrefix {
+		return nil
+	}
+	// Responses declarations are processed before the typed request exists.
+	// A multi-model relay can route a Claude alias to a non-Claude model.
+	if !chat {
+		model := gjson.GetBytes(body, "model").String()
+		if account.Type == AccountTypeAPIKey || account.Type == AccountTypeServiceAccount {
+			model = account.GetMappedModel(model)
+		}
+		if !strings.HasPrefix(strings.ToLower(model), "claude-") {
+			return nil
+		}
+	}
+	return &apicompat.ClaudeCachePrefix{Source: body, Chat: chat}
+}
+
+func (s *GatewayService) claudeCachePrefixFor(ctx context.Context, c *gin.Context, account *Account, model string, p *apicompat.ClaudeCachePrefix) claudeCachePrefix {
+	if p == nil || !strings.HasPrefix(strings.ToLower(model), "claude-") {
+		return claudeCachePrefix{}
+	}
+	result := claudeCachePrefix{conversion: p}
+	switch strings.TrimSuffix(strings.ToLower(model), "-thinking") {
+	case "claude-opus-4-8", "claude-opus-5", "claude-sonnet-5", "claude-fable-5", "claude-mythos-5":
+	default:
+		if !isClaude55SignedThinkingModel(model) {
+			return result
+		}
+	}
+	if account.IsCustomBaseURLEnabled() || (!account.IsOAuth() &&
+		(account.Type != AccountTypeAPIKey || !isOfficialAnthropicAPIBaseURL(getAnthropicGatewayBaseURL(account)))) {
+		return result
+	}
+
+	required := []string{claudeMidSystemBeta}
+	tools := p.HasToolChanges() && !strings.EqualFold(strings.TrimSuffix(model, "-thinking"), "claude-sonnet-5")
+	if tools {
+		required = append(required, claude.BetaMidConversationToolChanges, claude.BetaInlineTools)
+	}
+	policy := s.evaluateBetaPolicy(ctx, strings.Join(required, ","), account, model)
+	if tools && policy.blockErr != nil {
+		// A blocked optional tool beta need not disable ordinary system turns.
+		tools = false
+		policy = s.evaluateBetaPolicy(ctx, claudeMidSystemBeta, account, model)
+	}
+	result.drop = mergeDropSets(policy.filterSet)
+	if c != nil {
+		v, _ := c.Get(betaPolicyFilterSetKey)
+		if cached, _ := v.(map[string]struct{}); len(cached) > 0 {
+			result.drop = mergeDropSets(cached)
+			for token := range policy.filterSet {
+				result.drop[token] = struct{}{}
+			}
+		}
+	}
+	override, overridden := account.GetHeaderOverrides()["anthropic-beta"]
+	allowed := func(token string) bool {
+		_, dropped := result.drop[token]
+		return policy.blockErr == nil && !dropped &&
+			(!overridden || (!headerOverrideHasVariable(override) && containsBetaToken(override, token)))
+	}
+	p.MidSystem = allowed(claudeMidSystemBeta)
+	p.InlineTools = tools && p.MidSystem && allowed(claude.BetaMidConversationToolChanges) && allowed(claude.BetaInlineTools)
+	return result
+}
+
+func (s *GatewayService) buildUpstreamRequestWithPrefix(ctx context.Context, c *gin.Context, account *Account, body []byte, token, tokenType, modelID string, reqStream bool, mimicClaudeCode bool, prefix claudeCachePrefix) (*http.Request, []byte, error) {
 	if err := checkAnthropicMessagesCredential(account); err != nil {
 		return nil, nil, err
 	}
@@ -147,11 +228,21 @@ func (s *GatewayService) buildUpstreamRequest(ctx context.Context, c *gin.Contex
 	//      被 Anthropic 判 third-party）
 	//   4) NewRequest（body 至此最终敲定）
 	//   5) 透传白名单 / fingerprint / mimic header / 写入 finalBeta
-	policyFilterSet := s.getBetaPolicyFilterSet(ctx, c, account, modelID)
-	effectiveDropSet := mergeDropSets(policyFilterSet)
+	effectiveDropSet := prefix.drop
+	if effectiveDropSet == nil {
+		effectiveDropSet = mergeDropSets(s.getBetaPolicyFilterSet(ctx, c, account, modelID))
+	}
 	finalBetaHeader, finalBetaShouldSet := s.computeFinalAnthropicBeta(
 		tokenType, mimicClaudeCode, modelID, clientHeaders, body, effectiveDropSet,
 	)
+	if p := prefix.conversion; p != nil && p.UsedSystem {
+		required := []string{claudeMidSystemBeta}
+		if p.UsedTools {
+			required = append(required, claude.BetaMidConversationToolChanges, claude.BetaInlineTools)
+		}
+		finalBetaHeader = mergeAnthropicBetaDropping(required, finalBetaHeader, effectiveDropSet)
+		finalBetaShouldSet = true
+	}
 
 	// 账号覆写了 anthropic-beta 时，覆写值即最终上游值（由下方 ApplyHeaderOverrides 写入）：
 	// body 能力净化必须以覆写值为准，否则 header/body 不对称会被上游 400。

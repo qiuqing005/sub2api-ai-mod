@@ -517,6 +517,9 @@ func (s *SettingService) buildSystemSettingsUpdates(ctx context.Context, setting
 	if err := settings.ExtensionFlags.writeUpdates(updates); err != nil {
 		return nil, err
 	}
+	if err := settings.GatewayEnhancements.writeUpdates(updates); err != nil {
+		return nil, err
+	}
 	if err := settings.MemorySettings.writeUpdates(updates); err != nil {
 		return nil, err
 	}

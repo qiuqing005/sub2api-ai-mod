@@ -23,6 +23,7 @@ import (
 const (
 	openAIAccountScheduleLayerPreviousResponse = "previous_response_id"
 	openAIAccountScheduleLayerGuardianParent   = "guardian_parent"
+	openAIAccountScheduleLayerSubagentParent   = "subagent_parent"
 	openAIAccountScheduleLayerSessionSticky    = "session_hash"
 	openAIAccountScheduleLayerLoadBalance      = "load_balance"
 	openAIAdvancedSchedulerSettingKey          = "openai_advanced_scheduler_enabled"
@@ -462,16 +463,19 @@ func (s *defaultOpenAIAccountScheduler) Select(
 		parentReq := req
 		parentReq.StickyAccountID = req.GuardianParentAccountID
 		parentReq.PreserveStickyBinding = true
-		selection, _, err := s.selectBySessionHash(ctx, parentReq)
+		selection, escaped, err := s.selectBySessionHash(ctx, parentReq)
 		if err != nil {
 			return nil, decision, err
 		}
 		if selection != nil && selection.Account != nil {
-			decision.Layer = openAIAccountScheduleLayerGuardianParent
+			decision.Layer = codexParentLayer(ctx)
 			decision.StickySessionHit = true
 			decision.SelectedAccountID = selection.Account.ID
 			decision.SelectedAccountType = selection.Account.Type
 			return selection, decision, nil
+		}
+		if escaped && ordinaryCodexParent(ctx) {
+			req.ExcludedIDs = excludeBusyCodexParent(req.ExcludedIDs, req.GuardianParentAccountID)
 		}
 	}
 
@@ -487,7 +491,7 @@ func (s *defaultOpenAIAccountScheduler) Select(
 			decision.SelectedAccountType = selection.Account.Type
 			return selection, decision, nil
 		}
-		if escapedSticky {
+		if escapedSticky && !sessionRebindAlways(ctx) {
 			req.PreserveStickyBinding = true
 		}
 	}
@@ -520,7 +524,11 @@ func (s *defaultOpenAIAccountScheduler) selectBySessionHash(
 	req OpenAIAccountScheduleRequest,
 ) (*AccountSelectionResult, bool, error) {
 	sessionHash := strings.TrimSpace(req.SessionHash)
-	if sessionHash == "" || s == nil || s.service == nil || s.service.cache == nil {
+	if s == nil || s.service == nil || s.service.cache == nil {
+		return nil, false, nil
+	}
+	parentHint := req.PreserveStickyBinding && req.StickyAccountID > 0 && ordinaryCodexParent(ctx)
+	if sessionHash == "" && !parentHint {
 		return nil, false, nil
 	}
 
@@ -616,6 +624,10 @@ func (s *defaultOpenAIAccountScheduler) selectBySessionHash(
 		}), false, nil
 	}
 
+	if parentHint {
+		// A child must not queue behind the parent that is waiting for it.
+		return nil, true, nil
+	}
 	cfg := s.service.schedulingConfig()
 	// WaitPlan.MaxConcurrency 使用 Concurrency（非 EffectiveLoadFactor），因为 WaitPlan 控制的是 Redis 实际并发槽位等待。
 	if s.service.concurrencyService != nil {
@@ -2239,6 +2251,12 @@ func (s *OpenAIGatewayService) selectAccountWithScheduler(
 	previousResponseCanMove bool,
 	useUpstreamTokenCost bool,
 ) (*AccountSelectionResult, OpenAIAccountScheduleDecision, error) {
+	// A handler carrying an explicit policy commits only after all per-attempt
+	// checks and slot admission. Direct service callers still bind on selection.
+	if sessionPolicyActive(ctx) {
+		ctx = context.WithValue(ctx, openAISelectionOnlyKey{}, true)
+	}
+	ctx = s.WithSessionRouting(ctx, requestedModel)
 	textProbe := useUpstreamTokenCost && requiredImageCapability == "" && requestedModel != "" &&
 		(requiredCapability == "" || requiredCapability == OpenAIEndpointCapabilityChatCompletions || requiredCapability == OpenAIEndpointCapabilityResponses) &&
 		NormalizeOpenAICompatiblePlatform(platform) == PlatformOpenAI
@@ -2256,6 +2274,9 @@ func (s *OpenAIGatewayService) selectAccountWithScheduler(
 				selected.ReleaseFunc()
 			}
 			return nil, decision, ErrNoAvailableAccounts
+		}
+		if selected != nil && sessionPolicyActive(pass) {
+			selected.SelectionCtx = pass
 		}
 		return selected, decision, err
 	}
@@ -2497,7 +2518,7 @@ func (s *OpenAIGatewayService) selectAccountWithSchedulerOnce(
 				return nil, decision, fmt.Errorf("%w supporting model: %s (channel pricing restriction)", ErrNoAvailableAccounts, requestedModel)
 			}
 			fallbackScheduler := &defaultOpenAIAccountScheduler{service: s, stats: newOpenAIAccountRuntimeStats()}
-			selection, _, err := fallbackScheduler.selectBySessionHash(ctx, OpenAIAccountScheduleRequest{
+			selection, escaped, err := fallbackScheduler.selectBySessionHash(ctx, OpenAIAccountScheduleRequest{
 				GroupID:                 groupID,
 				Platform:                platform,
 				SessionHash:             sessionHash,
@@ -2515,11 +2536,14 @@ func (s *OpenAIGatewayService) selectAccountWithSchedulerOnce(
 				return nil, decision, err
 			}
 			if selection != nil && selection.Account != nil {
-				decision.Layer = openAIAccountScheduleLayerGuardianParent
+				decision.Layer = codexParentLayer(ctx)
 				decision.StickySessionHit = true
 				decision.SelectedAccountID = selection.Account.ID
 				decision.SelectedAccountType = selection.Account.Type
 				return selection, decision, nil
+			}
+			if escaped && ordinaryCodexParent(ctx) {
+				excludedIDs = excludeBusyCodexParent(excludedIDs, guardianParentAccountID)
 			}
 		}
 		// composite account_pool：legacy 调度的 previous_response_id 归属层。
@@ -2587,6 +2611,9 @@ func (s *OpenAIGatewayService) selectAccountWithSchedulerOnce(
 		return nil, decision, fmt.Errorf("%w supporting model: %s (channel pricing restriction)", ErrNoAvailableAccounts, requestedModel)
 	}
 
+	if ordinaryCodexParent(ctx) {
+		sessionHash = ""
+	}
 	var stickyAccountID int64
 	if sessionHash != "" && s.cache != nil {
 		if accountID, err := s.getStickySessionAccountID(ctx, groupID, sessionHash); err == nil && accountID > 0 {

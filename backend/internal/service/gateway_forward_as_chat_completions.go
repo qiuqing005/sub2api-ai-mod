@@ -73,7 +73,8 @@ func (s *GatewayService) ForwardAsChatCompletions(
 		return nil, err
 	}
 	responsesReq.Model = mappedModel
-	anthropicReq, err := apicompat.ResponsesToAnthropicRequest(responsesReq)
+	prefix := s.claudeCachePrefixFor(ctx, c, account, mappedModel, s.newClaudeCachePrefix(ctx, account, body, true))
+	anthropicReq, err := apicompat.ResponsesToAnthropicRequestWithPrefix(responsesReq, prefix.conversion)
 	if err != nil {
 		if isClaude55SignedThinkingModel(mappedModel) {
 			writeChatCompletionsError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
@@ -117,7 +118,7 @@ func (s *GatewayService) ForwardAsChatCompletions(
 	shouldMimicClaudeCode := account.IsOAuth() && !isClaudeCode
 
 	if shouldMimicClaudeCode {
-		anthropicBody = s.applyClaudeCodeOAuthMimicryToBody(ctx, c, account, anthropicBody, anthropicReq.System, mappedModel)
+		anthropicBody = s.applyClaudeBridgeOAuth(ctx, c, account, anthropicBody, anthropicReq.System, mappedModel, prefix)
 	}
 
 	// 7. Enforce cache_control block limit
@@ -144,7 +145,7 @@ func (s *GatewayService) ForwardAsChatCompletions(
 	var resp *http.Response
 	for retriedRotatedToken := false; ; {
 		upstreamCtx, releaseUpstreamCtx := detachStreamUpstreamContext(ctx, reqStream)
-		upstreamReq, forwardedBody, err = s.buildUpstreamRequest(upstreamCtx, c, account, anthropicBody, token, tokenType, mappedModel, reqStream, shouldMimicClaudeCode)
+		upstreamReq, forwardedBody, err = s.buildUpstreamRequestWithPrefix(upstreamCtx, c, account, anthropicBody, token, tokenType, mappedModel, reqStream, shouldMimicClaudeCode, prefix)
 		releaseUpstreamCtx()
 		if err != nil {
 			return nil, fmt.Errorf("build upstream request: %w", err)

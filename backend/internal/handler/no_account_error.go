@@ -36,6 +36,7 @@ type noAccountErrorClassification struct {
 	// determine for a temporary availability failure. Zero means unknown; no
 	// Retry-After header is emitted in that case.
 	RetryAfterSeconds int
+	snapshot          service.ModelAvailabilitySnapshot
 }
 
 var selectionModelRateLimitedPattern = regexp.MustCompile(`(?:model_rate_limited|rate_limited)=(\d+)`)
@@ -149,6 +150,7 @@ func classifyNoAccountError(
 		}
 	}
 	fallback.RetryAfterSeconds = result.RetryAfterSeconds
+	fallback.snapshot = result.Snapshot
 	return fallback
 }
 
@@ -171,8 +173,35 @@ func classifyNoAccountErrorFromGin(
 	classification.applyRetryAfter(c)
 	if classification.ModelNotFound {
 		service.MarkOpsClientBusinessLimited(c, service.OpsClientBusinessLimitedReasonLocalModelConfiguration)
+	} else if c != nil {
+		c.Set(opsAccountAvailabilityKey, service.OpsRequestAvailability{Snapshot: classification.snapshot})
 	}
 	return classification
+}
+
+const opsAccountAvailabilityKey = "ops_account_availability"
+
+func recordOpsSelectionSummary(c *gin.Context, err error) {
+	if c == nil {
+		return
+	}
+	if selection := service.ParseSelectionSummary(err); selection != nil {
+		value, _ := c.Get(opsAccountAvailabilityKey)
+		diagnosis, _ := value.(service.OpsRequestAvailability)
+		diagnosis.Selection = selection
+		c.Set(opsAccountAvailabilityKey, diagnosis)
+	}
+}
+
+func attachOpsAccountAvailability(c *gin.Context, entry *service.OpsInsertErrorLogInput) {
+	if entry.StatusCode != http.StatusServiceUnavailable {
+		return
+	}
+	if value, ok := c.Get(opsAccountAvailabilityKey); ok {
+		if diagnosis, ok := value.(service.OpsRequestAvailability); ok {
+			diagnosis.Attach(entry)
+		}
+	}
 }
 
 // applyRetryAfter publishes the scheduler-derived recovery hint for temporary

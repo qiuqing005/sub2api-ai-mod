@@ -889,7 +889,22 @@ func TestAPIContracts(t *testing.T) {
 					"default_subscriptions": [],
 					"adaptive_account_scheduling_enabled": false,
 					"enable_model_fallback": false,
+					"memory_settings": {
+						"budget_mode": "auto", "budget_mib": 2048, "disk_mib": 4096,
+						"preallocate": false, "allow_overflow": false, "extra_mib": 8192, "min_free_mib": 5120
+					},
+					"gateway_enhancements": {
+						"claude_cache_prefix": false, "rebind_policy": "legacy", "model_rebind": {},
+						"subagent_affinity": "legacy", "rules_enabled": false, "rules": []
+					},
+					"non_stream_drain_settings": {"timeout_seconds": 0, "max_concurrent": 0},
 					"extension_flags": {
+						"browser_identity_cross_channel_default": false,
+						"smart_resources_enabled": false,
+						"rust_core_enabled": false,
+						"responses_segmented_json_enabled": false,
+						"responses_segmented_zstd_enabled": false,
+						"responses_tool_memory_enabled": false,
 						"browser_identity_enabled": true,
 						"codex_strategy_enabled": true,
 						"antigravity_identity_enabled": true,
@@ -1233,7 +1248,22 @@ func TestAPIContracts(t *testing.T) {
 					"default_subscriptions": [],
 					"adaptive_account_scheduling_enabled": false,
 					"enable_model_fallback": false,
+					"memory_settings": {
+						"budget_mode": "auto", "budget_mib": 2048, "disk_mib": 4096,
+						"preallocate": false, "allow_overflow": false, "extra_mib": 8192, "min_free_mib": 5120
+					},
+					"gateway_enhancements": {
+						"claude_cache_prefix": false, "rebind_policy": "legacy", "model_rebind": {},
+						"subagent_affinity": "legacy", "rules_enabled": false, "rules": []
+					},
+					"non_stream_drain_settings": {"timeout_seconds": 0, "max_concurrent": 0},
 					"extension_flags": {
+						"browser_identity_cross_channel_default": false,
+						"smart_resources_enabled": false,
+						"rust_core_enabled": false,
+						"responses_segmented_json_enabled": false,
+						"responses_segmented_zstd_enabled": false,
+						"responses_tool_memory_enabled": false,
 						"browser_identity_enabled": true,
 						"codex_strategy_enabled": true,
 						"antigravity_identity_enabled": true,

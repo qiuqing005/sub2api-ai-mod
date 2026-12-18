@@ -117,6 +117,7 @@ type WebSearchManagerBuilder func(cfg *WebSearchEmulationConfig, proxyURLs map[i
 
 // SettingService 系统设置服务
 type SettingService struct {
+	gatewayPolicy               atomic.Pointer[gatewayPolicySnapshot]
 	memory                      memoryRuntime
 	drainSettings               atomic.Pointer[NonStreamDrainSettings]
 	adaptiveScheduler           atomic.Pointer[adaptiveAccountScheduler]
@@ -390,6 +391,9 @@ func (s *SettingService) GetAllSettings(ctx context.Context) (*SystemSettings, e
 	}
 
 	parsed := s.parseSettings(settings)
+	if s.gatewayPolicy.Load() == nil {
+		s.gatewayPolicy.CompareAndSwap(nil, newGatewayPolicy(parseGatewayEnhancements(settings[gatewayEnhancementsKey]), nil))
+	}
 	s.memory.initialize(parsed.MemorySettings)
 	if s.drainSettings.Load() == nil {
 		policy := *parsed.NonStreamDrainSettings

@@ -4,6 +4,7 @@
  */
 
 import { apiClient } from "../client";
+import type { GatewayEnhancements } from "./gatewayEnhancements";
 import { listPlatformIds } from "@/constants/platformCatalog";
 import type {
   AccountPlatform,
@@ -787,6 +788,7 @@ export interface SystemSettings {
   extension_flags?: Partial<import('@/composables/useAdminExtensions').ExtensionFlags>;
   memory_settings?: MemorySettings;
   non_stream_drain_settings?: NonStreamDrainSettings;
+  gateway_enhancements?: GatewayEnhancements;
 }
 
 export interface NonStreamDrainSettings {
@@ -1145,6 +1147,7 @@ export interface UpdateSettingsRequest {
   extension_flags?: Partial<import('@/composables/useAdminExtensions').ExtensionFlags>;
   memory_settings?: MemorySettings;
   non_stream_drain_settings?: NonStreamDrainSettings;
+  gateway_enhancements?: GatewayEnhancements;
 }
 
 /**

@@ -172,7 +172,7 @@ func TestIsGeminiEmptyResponseBody(t *testing.T) {
 	require.True(t, isGeminiEmptyResponseBody([]byte(`[]`)))
 	require.True(t, isGeminiEmptyResponseBody([]byte(`[{}]`)))
 	require.True(t, isGeminiEmptyResponseBody([]byte(`[{"candidates":[]},{}]`)))
-	require.False(t, isGeminiEmptyResponseBody([]byte(`[{"candidates":[]},{"candidates":[{"content":{}}]}]`)))
+	require.True(t, isGeminiEmptyResponseBody([]byte(`[{"candidates":[]},{"candidates":[{"content":{}}]}]`)))
 	require.False(t, isGeminiEmptyResponseBody([]byte(`[1]`)))
 	require.True(t, isGeminiEmptyResponseBody([]byte(`{"response":{}}`)))
 	require.True(t, isGeminiEmptyResponseBody([]byte(`{"response":{"candidates":[]},"traceId":"t"}`)))

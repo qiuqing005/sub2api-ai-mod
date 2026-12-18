@@ -150,7 +150,8 @@ func (s *antigravityCompatStreamSession) consume(line string) {
 }
 
 func (s *antigravityCompatStreamSession) hasMeaningfulData() bool {
-	return s.meaningfulData || s.processor.HasContent()
+	output := s.processor.Output()
+	return s.meaningfulData || s.processor.HasContent() || !output.Empty() || output.Thought || output.HasOutputTokens()
 }
 
 func (s *antigravityCompatStreamSession) writePreContentKeepalive(now time.Time) {
@@ -168,12 +169,17 @@ func (s *antigravityCompatStreamSession) finish() (*antigravityStreamResult, err
 	finalEvents, usage := s.processor.Finish()
 	mergeAntigravityCompatUsage(s.usage, usage)
 	s.consumeClaudeEvents(finalEvents)
+	if s.processor.Failed() && s.hasMeaningfulData() {
+		output := s.processor.Output()
+		s.adapter.WriteError(s.writer, geminiOutputErrorMessage(&output))
+		return s.result(s.writer.Disconnected()), nil
+	}
 	if !s.hasMeaningfulData() && !s.writer.Disconnected() {
-		if s.preContentKeepaliveSent {
+		if s.preContentKeepaliveSent || s.writer.w.Written() {
 			s.adapter.WriteError(s.writer, "empty_stream")
 			return s.result(false), newAntigravityCompatCommittedNoContentError("empty Antigravity compatibility stream after keepalive")
 		}
-		return nil, antigravityCompatEmptyStreamError()
+		return nil, geminiEmptyFailover(nil)
 	}
 	s.adapter.Finalize(s.writer)
 	return s.result(s.writer.Disconnected()), nil
@@ -224,13 +230,19 @@ func (s *antigravityCompatStreamSession) consumeClaudeData(eventType, payload st
 }
 
 func (s *antigravityCompatStreamSession) emitOrBuffer(event apicompat.AnthropicStreamEvent) {
+	// The adapters do not translate Claude errors. Emit exactly one protocol
+	// error from finish after draining trailing usage, never a completion.
+	if event.Type == "error" {
+		return
+	}
 	if s.meaningfulData {
 		s.adapter.Emit(&event, s.writer)
 		return
 	}
 
 	s.pendingEvents = append(s.pendingEvents, event)
-	if !isMeaningfulAntigravityCompatEvent(&event) {
+	output := s.processor.Output()
+	if !isMeaningfulAntigravityCompatEvent(&event) && (output.Empty() || output.Error) {
 		return
 	}
 
@@ -343,7 +355,7 @@ func (s *AntigravityGatewayService) handleAntigravityCompatStreamWithTiming(
 		c.Status(http.StatusOK)
 	}
 	session := newAntigravityCompatStreamSession(originalModel, startTime, adapter, writer)
-	session.preContentKeepaliveSent = IsResponseCommitted(c) && c.Writer.Written()
+	session.preContentKeepaliveSent = IsResponseCommitted(c) || c.Writer.Written()
 	session.preContentKeepaliveInterval = interval
 	events, stopScanner, maxLineSize, queueBudget := s.startAntigravityCompatScanner(resp.Body)
 	defer stopScanner()
@@ -379,7 +391,7 @@ func (s *AntigravityGatewayService) handleAntigravityCompatStreamWithTiming(
 			writeAntigravityCompatStreamError(c, adapter, writer, "stream_timeout")
 			return session.collectResult(false), newAntigravityCompatCommittedNoContentError("pre-content stream timeout")
 		}
-		return nil, antigravityCompatEmptyStreamError()
+		return nil, geminiEmptyFailover(c)
 	}
 
 	for {
@@ -440,7 +452,7 @@ func handleAntigravityCompatEmptyStream(c *gin.Context, session *antigravityComp
 		writeAntigravityCompatStreamError(c, session.adapter, session.writer, "empty_stream")
 		return session.collectResult(false), newAntigravityCompatCommittedNoContentError("empty Antigravity compatibility stream after keepalive")
 	}
-	return nil, antigravityCompatEmptyStreamError()
+	return nil, geminiEmptyFailover(c)
 }
 
 func (s *AntigravityGatewayService) startAntigravityCompatScanner(
@@ -555,7 +567,7 @@ func (s *AntigravityGatewayService) handleAntigravityCompatReadError(
 			writeAntigravityCompatStreamError(c, session.adapter, session.writer, "stream_read_error")
 			return session.collectResult(false), fmt.Errorf("stream read error: %w", err)
 		}
-		return nil, antigravityCompatEmptyStreamError()
+		return nil, geminiEmptyFailover(c)
 	}
 	if disconnect, handled := handleStreamReadError(err, session.writer.Disconnected(), prefix); handled {
 		return session.collectResult(disconnect), nil
@@ -577,15 +589,6 @@ func writeAntigravityCompatStreamError(
 ) {
 	adapter.WriteError(writer, reason)
 	MarkResponseCommitted(c)
-}
-
-func antigravityCompatEmptyStreamError() error {
-	logger.LegacyPrintf("service.antigravity_gateway", "Empty Antigravity compatibility stream, triggering failover")
-	return &UpstreamFailoverError{
-		StatusCode:             http.StatusBadGateway,
-		ResponseBody:           []byte(`{"error":"empty stream response from upstream"}`),
-		RetryableOnSameAccount: true,
-	}
 }
 
 func (s *AntigravityGatewayService) handleChatCompletionsStreamingFromAntigravity(

@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
-	"log"
 	"strings"
 )
 
@@ -39,16 +38,11 @@ type StreamingProcessor struct {
 	// dropTextSignatures 见 ResponseTransformOptions.DropTextSignatures。
 	dropTextSignatures bool
 
-	// 累计 usage
-	inputTokens       int
-	outputTokens      int
-	cacheReadTokens   int
-	imageOutputTokens int
-	hasContent        bool
+	output     GeminiOutput
+	hasContent bool
 
 	promptBlocked bool
-	// visibleContent 表示已开始过 text 或 tool_use 块（思考块不算）。
-	visibleContent bool
+	pendingFinish string
 	// streamFailed 表示已发出 error 事件，之后不再输出任何事件。
 	streamFailed bool
 }
@@ -130,6 +124,15 @@ func (p *StreamingProcessor) ProcessLine(line string) []byte {
 	}
 
 	geminiResp := &v1Resp.Response
+	p.output.Observe(data)
+	if p.messageStopSent || p.pendingFinish != "" {
+		return nil
+	}
+	// A metadata shell must not commit a successful Claude stream. Keep the
+	// counters and wait for a real part, refusal or explicit error.
+	if !p.messageStartSent && p.output.Empty() && p.output.Abnormal == "" {
+		return nil
+	}
 
 	var result bytes.Buffer
 
@@ -138,19 +141,8 @@ func (p *StreamingProcessor) ProcessLine(line string) []byte {
 		_, _ = result.Write(p.emitMessageStart(&v1Resp))
 	}
 
-	// 更新 usage
-	// 注意：Gemini 的 promptTokenCount 包含 cachedContentTokenCount，
-	// 但 Claude 的 input_tokens 不包含 cache_read_input_tokens，需要减去。
-	// prompt 被拦截时上游可能只报 cachedContentTokenCount，差值下限为 0。
-	if geminiResp.UsageMetadata != nil {
-		cached := geminiResp.UsageMetadata.CachedContentTokenCount
-		p.inputTokens = max(geminiResp.UsageMetadata.PromptTokenCount-cached, 0)
-		p.outputTokens = geminiResp.UsageMetadata.CandidatesTokenCount + geminiResp.UsageMetadata.ThoughtsTokenCount
-		p.cacheReadTokens = cached
-		p.imageOutputTokens = geminiResp.UsageMetadata.ImageOutputTokens()
-	}
-
-	if p.streamFailed {
+	if p.output.Error {
+		_, _ = result.Write(p.emitError("upstream returned an error event"))
 		return result.Bytes()
 	}
 
@@ -168,15 +160,11 @@ func (p *StreamingProcessor) ProcessLine(line string) []byte {
 	// 检查是否结束
 	if len(geminiResp.Candidates) > 0 {
 		finishReason := geminiResp.Candidates[0].FinishReason
-		if finishReason == "MALFORMED_FUNCTION_CALL" {
-			log.Printf("[Antigravity] MALFORMED_FUNCTION_CALL detected in stream for model %s", p.originalModel)
-			if geminiResp.Candidates[0].Content != nil {
-				if b, err := json.Marshal(geminiResp.Candidates[0].Content); err == nil {
-					log.Printf("[Antigravity] Malformed content: %s", string(b))
-				}
-			}
-		}
-		if finishReason != "" {
+		if finishReason != "" && geminiResp.UsageMetadata == nil && !p.output.Empty() {
+			// Some gateways put the final counters after the finish frame.
+			// Keep draining, but do not emit more content or a second stop.
+			p.pendingFinish = finishReason
+		} else if finishReason != "" {
 			_, _ = result.Write(p.emitFinish(finishReason))
 		}
 	}
@@ -192,24 +180,24 @@ func (p *StreamingProcessor) ProcessLine(line string) []byte {
 // 若整个流未收到任何可解析的上游数据（messageStartSent == false），
 // 则不补发任何结束事件，防止客户端收到没有 message_start 的残缺流。
 func (p *StreamingProcessor) Finish() ([]byte, *ClaudeUsage) {
-	usage := &ClaudeUsage{
-		InputTokens:          p.inputTokens,
-		OutputTokens:         p.outputTokens,
-		CacheReadInputTokens: p.cacheReadTokens,
-		ImageOutputTokens:    p.imageOutputTokens,
-	}
+	usage := p.output.ClaudeUsage()
 
 	if !p.messageStartSent {
-		return nil, usage
+		return nil, &usage
 	}
 
 	var result bytes.Buffer
 	if !p.messageStopSent {
-		_, _ = result.Write(p.emitFinish(""))
+		_, _ = result.Write(p.emitFinish(p.pendingFinish))
 	}
 
-	return result.Bytes(), usage
+	return result.Bytes(), &usage
 }
+
+// Output reports what was observed upstream, including parts with no Claude equivalent.
+func (p *StreamingProcessor) Output() GeminiOutput { return p.output }
+
+func (p *StreamingProcessor) Failed() bool { return p.streamFailed }
 
 // MessageStartSent 报告流中是否已发出过 message_start 事件（即是否收到过有效的上游数据）
 func (p *StreamingProcessor) MessageStartSent() bool {
@@ -227,14 +215,7 @@ func (p *StreamingProcessor) emitMessageStart(v1Resp *V1InternalResponse) []byte
 		return nil
 	}
 
-	usage := ClaudeUsage{}
-	if v1Resp.Response.UsageMetadata != nil {
-		cached := v1Resp.Response.UsageMetadata.CachedContentTokenCount
-		usage.InputTokens = max(v1Resp.Response.UsageMetadata.PromptTokenCount-cached, 0)
-		usage.OutputTokens = v1Resp.Response.UsageMetadata.CandidatesTokenCount + v1Resp.Response.UsageMetadata.ThoughtsTokenCount
-		usage.CacheReadInputTokens = cached
-		usage.ImageOutputTokens = v1Resp.Response.UsageMetadata.ImageOutputTokens()
-	}
+	usage := p.output.ClaudeUsage()
 
 	responseID := v1Resp.ResponseID
 	if responseID == "" {
@@ -463,9 +444,6 @@ func (p *StreamingProcessor) startBlock(blockType BlockType, contentBlock map[st
 
 	_, _ = result.Write(p.formatSSE("content_block_start", event))
 	p.blockType = blockType
-	if blockType == BlockTypeText || blockType == BlockTypeFunction {
-		p.visibleContent = true
-	}
 
 	return result.Bytes()
 }
@@ -537,23 +515,23 @@ func (p *StreamingProcessor) emitEmptyThinkingWithSignature(signature string) []
 	return result.Bytes()
 }
 
-// emitFinish 发送结束事件
+func (p *StreamingProcessor) emitError(message string) []byte {
+	p.streamFailed = true
+	p.messageStopSent = true
+	return p.formatSSE("error", map[string]any{
+		"type":  "error",
+		"error": map[string]any{"type": "api_error", "message": message},
+	})
+}
+
 func (p *StreamingProcessor) emitFinish(finishReason string) []byte {
 	if p.streamFailed {
 		return nil
 	}
 	// 模型产出无效且没有输出 text 或 tool_use：发可重试的 error 事件，Claude 客户端会重发请求。
 	// 思考块不算：开启思考时，无效调用之前几乎总有思考摘要。
-	if invalidOutputFinishReasons[finishReason] && !p.visibleContent {
-		p.streamFailed = true
-		p.messageStopSent = true
-		return p.formatSSE("error", map[string]any{
-			"type": "error",
-			"error": map[string]any{
-				"type":    "api_error",
-				"message": "upstream finished with " + finishReason + " and no content",
-			},
-		})
+	if p.output.Abnormal != "" && p.output.Empty() {
+		return p.emitError("upstream finished with " + p.output.Abnormal + " and no content")
 	}
 
 	var result bytes.Buffer
@@ -590,12 +568,7 @@ func (p *StreamingProcessor) emitFinish(finishReason string) []byte {
 		stopReason = "refusal"
 	}
 
-	usage := ClaudeUsage{
-		InputTokens:          p.inputTokens,
-		OutputTokens:         p.outputTokens,
-		CacheReadInputTokens: p.cacheReadTokens,
-		ImageOutputTokens:    p.imageOutputTokens,
-	}
+	usage := p.output.ClaudeUsage()
 
 	var usageValue any = usage
 	if p.usageMapHook != nil {

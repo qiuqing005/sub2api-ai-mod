@@ -42,6 +42,15 @@ func (h *OpsHandler) GetErrorLogByID(c *gin.Context) {
 		return
 	}
 
+	if availability := service.OpsRequestAvailabilityFromDetail(detail); availability != nil {
+		out := *detail
+		out.UpstreamErrorDetail = ""
+		response.Success(c, struct {
+			service.OpsErrorLogDetail
+			Availability *service.OpsRequestAvailability `json:"account_availability"`
+		}{out, availability})
+		return
+	}
 	response.Success(c, detail)
 }
 

@@ -930,6 +930,17 @@ func buildOpenAIWSReplayInputSequenceFromItems(
 	return merged, true
 }
 
+// Replay items are zero-copy slices. Keep them on the original normalized
+// input, not on a turn-scoped rule allocation. If later compatibility work
+// replaced the input (e.g. invalid encrypted history), its new body wins.
+func openAIWSRuleReplaySource(payload, beforeRules []byte) []byte {
+	if len(beforeRules) != 0 &&
+		gjson.Get(openAIWSPayloadStringView(payload), "input").Raw == gjson.Get(openAIWSPayloadStringView(beforeRules), "input").Raw {
+		return beforeRules
+	}
+	return payload
+}
+
 func buildOpenAIWSReplayInputSequence(
 	previousFullInput []json.RawMessage,
 	previousFullInputExists bool,
@@ -959,15 +970,30 @@ func setOpenAIWSPayloadInputSequence(
 		return payload, nil
 	}
 	// Preserve [] vs null semantics when input exists but is empty.
-	inputForMarshal := fullInput
-	if inputForMarshal == nil {
-		inputForMarshal = []json.RawMessage{}
+	if len(fullInput) == 0 {
+		return sjson.SetRawBytes(payload, "input", []byte("[]"))
 	}
-	inputRaw, marshalErr := json.Marshal(inputForMarshal)
-	if marshalErr != nil {
-		return nil, marshalErr
+	// Use the same first match as sjson. When input is absent let sjson
+	// insert a small placeholder, never the entire replay history.
+	envelope := payload
+	input := gjson.Get(openAIWSPayloadStringView(envelope), "input")
+	if input.Index <= 0 {
+		var err error
+		envelope, err = sjson.SetRawBytes(payload, "input", []byte("[]"))
+		if err == nil {
+			input = gjson.Get(openAIWSPayloadStringView(envelope), "input")
+		}
 	}
-	return sjson.SetRawBytes(payload, "input", inputRaw)
+	if input.Index <= 0 || input.Index > len(envelope) || len(input.Raw) > len(envelope)-input.Index {
+		// Preserve marshal-before-set error precedence for unsupported envelopes.
+		raw, err := json.Marshal(fullInput)
+		if err != nil {
+			return nil, err
+		}
+		return sjson.SetRawBytes(payload, "input", raw)
+	}
+
+	return marshalOpenAIWSReplayPayload(envelope[:input.Index], envelope[input.Index+len(input.Raw):], fullInput)
 }
 
 func buildOpenAIWSCurrentTurnRetryPayload(

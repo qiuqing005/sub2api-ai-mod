@@ -395,7 +395,7 @@ func (h *GatewayHandler) GeminiV1BetaModels(c *gin.Context) {
 	setOpsRequestContext(c, modelName, stream)
 	setOpsEndpointContext(c, "", int16(service.RequestTypeFromLegacy(stream, false)))
 	pricingCtx, pricingAt := service.WithGatewayTokenRequestPricing(c.Request.Context())
-	c.Request = c.Request.WithContext(pricingCtx)
+	c.Request = c.Request.WithContext(h.gatewayService.WithSessionRouting(pricingCtx, modelName))
 
 	// 解析渠道级模型映射
 	channelMapping, _ := h.gatewayService.ResolveChannelMappingAndRestrict(c.Request.Context(), apiKey.GroupID, modelName)
@@ -746,7 +746,7 @@ func (h *GatewayHandler) GeminiV1BetaModels(c *gin.Context) {
 		selection.Account = latest
 		// 等待路径保持既有 eager 绑定（无门时 helper 直接绑定）；调度器已抢槽
 		// 的直达路径无门时由选号内部绑定，这里只在门下补准入后绑定。
-		if selection.ProfitGateActive() || !selection.Acquired {
+		if selection.ProfitGateActive() || !selection.Acquired || service.SessionBindingAfterSlot(admissionCtx, selection) {
 			if err := h.gatewayService.BindStickySessionAfterProfitAdmission(admissionCtx, apiKey.GroupID, sessionKey, account.ID); err != nil {
 				reqLog.Warn("gemini.bind_sticky_session_after_profit_admission_failed", zap.Int64("account_id", account.ID), zap.Error(err))
 			}
@@ -761,6 +761,10 @@ func (h *GatewayHandler) GeminiV1BetaModels(c *gin.Context) {
 			requestCtx = service.WithAccountSwitchCount(requestCtx, fs.SwitchCount, h.metadataBridgeEnabled())
 		}
 		sessionGroupID := derefGroupID(apiKey.GroupID)
+		attemptBody := body
+		if action == "generateContent" || action == "streamGenerateContent" {
+			attemptBody = h.settingService.ApplyGatewayRules(c, apiKey, account, channelMapping, reqModel, "gemini", body)
+		}
 		if account.Platform == service.PlatformAntigravity && account.Type != service.AccountTypeAPIKey {
 			result, err = h.antigravityGatewayService.ForwardGemini(
 				requestCtx,
@@ -769,12 +773,12 @@ func (h *GatewayHandler) GeminiV1BetaModels(c *gin.Context) {
 				modelName,
 				action,
 				stream,
-				body,
+				attemptBody,
 				hasBoundSession,
 				service.WithForwardGeminiSession(sessionGroupID, sessionKey),
 			)
 		} else {
-			result, err = h.geminiCompatService.ForwardNative(requestCtx, c, account, modelName, action, stream, body)
+			result, err = h.geminiCompatService.ForwardNative(requestCtx, c, account, modelName, action, stream, attemptBody)
 		}
 		if accountReleaseFunc != nil {
 			accountReleaseFunc()
@@ -820,6 +824,7 @@ func (h *GatewayHandler) GeminiV1BetaModels(c *gin.Context) {
 				geminiSessionUUID,
 				account.ID,
 				matchedDigestChain,
+				sessionKey,
 			); err != nil {
 				reqLog.Warn("gemini.digest_session_save_failed", zap.Int64("account_id", account.ID), zap.Error(err))
 			}

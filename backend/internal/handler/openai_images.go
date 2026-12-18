@@ -156,6 +156,7 @@ func (h *OpenAIGatewayHandler) Images(c *gin.Context) {
 	defer inflightDone()
 
 	sessionHash := h.gatewayService.GenerateExplicitSessionHash(c, body)
+	c.Request = c.Request.WithContext(h.gatewayService.WithSessionRouting(c.Request.Context(), requestModel))
 	requestCtx := service.WithOpenAIImageSizeRouting(service.WithOpenAIImagesEndpoint(service.WithOpenAIImageGenerationIntent(c.Request.Context())), parsed.Size)
 
 	maxAccountSwitches := h.maxAccountSwitches
@@ -369,6 +370,7 @@ func (h *OpenAIGatewayHandler) Images(c *gin.Context) {
 						zap.Int("max_switches", maxAccountSwitches),
 					}, failoverErr)
 					reqLog.Warn("openai.images.upstream_failover_switching", switchFields...)
+					service.RecordSessionRoutingFailure(requestCtx, account.ID, failoverErr)
 					continue
 				}
 				h.gatewayService.ReportOpenAIAccountScheduleResult(account, openAIAccountScheduleModel(c, account, requestModel, false, result), false, nil, err)

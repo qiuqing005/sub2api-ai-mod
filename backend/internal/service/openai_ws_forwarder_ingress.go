@@ -193,6 +193,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 
 	type openAIWSClientPayload struct {
 		payloadRaw               []byte
+		beforeRules              []byte
 		accountIdentitySourceRaw []byte
 		rawForHash               []byte
 		promptCacheKey           string
@@ -435,6 +436,14 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			}
 			normalized = next
 		}
+		var beforeRules []byte
+		if hooks != nil && hooks.ApplyRequestRules != nil {
+			next := hooks.ApplyRequestRules(turn, normalized)
+			if len(next) > 0 && &next[0] != &normalized[0] {
+				beforeRules = normalized
+				normalized = next
+			}
+		}
 		if next, policyErr := enforceOpenAIWSGPT63PersistentCeiling(normalized, upstreamModel, hooks); policyErr != nil {
 			return openAIWSClientPayload{}, NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, policyErr.Error(), policyErr)
 		} else {
@@ -516,6 +525,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 
 		return openAIWSClientPayload{
 			payloadRaw:               normalized,
+			beforeRules:              beforeRules,
 			accountIdentitySourceRaw: accountIdentitySourceRaw,
 			rawForHash:               trimmed,
 			promptCacheKey:           promptCacheKey,
@@ -633,6 +643,9 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 		// is resolved again for each turn below so an in-connection model switch
 		// cannot reuse another model's upstream cache identity.
 		grokCacheSeedPayload := firstPayload.payloadRaw
+		if firstPayload.beforeRules != nil {
+			grokCacheSeedPayload = firstPayload.beforeRules
+		}
 		history := openAIWSLegacyBridgeHistory{budget: &ResponsesWSBridgeHistory{}}
 		if hooks != nil && hooks.BridgeHistory != nil {
 			history.budget = hooks.BridgeHistory
@@ -1497,6 +1510,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 	}
 
 	currentPayload := firstPayload.payloadRaw
+	currentBeforeRules := firstPayload.beforeRules
 	// Admission hooks must see client model candidates before upstream mapping.
 	currentClientPayload := firstPayload.rawForHash
 	currentOriginalModel := firstPayload.originalModel
@@ -1803,7 +1817,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 		nextReplayInput, nextReplayInputExists, replayInputErr := buildOpenAIWSReplayInputSequence(
 			lastTurnReplayInput,
 			lastTurnReplayInputExists,
-			currentPayload,
+			openAIWSRuleReplaySource(currentPayload, currentBeforeRules),
 			currentPreviousResponseID != "",
 		)
 		currentTurnReplayInputComplete := replayInputErr == nil && (currentPreviousResponseID == "" ||
@@ -2259,6 +2273,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			}
 		}
 		currentPayload = nextPayload.payloadRaw
+		currentBeforeRules = nextPayload.beforeRules
 		currentClientPayload = nextPayload.rawForHash
 		currentOriginalModel = nextPayload.originalModel
 		currentImageBillingModel = nextPayload.imageBillingModel

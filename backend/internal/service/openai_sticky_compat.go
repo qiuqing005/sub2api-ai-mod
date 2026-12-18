@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"strings"
 	"sync/atomic"
@@ -14,6 +15,7 @@ import (
 )
 
 type openAILegacySessionHashContextKey struct{}
+type openAISelectionOnlyKey struct{}
 
 var openAILegacySessionHashKey = openAILegacySessionHashContextKey{}
 
@@ -130,6 +132,10 @@ func (s *OpenAIGatewayService) getStickySessionAccountID(ctx context.Context, gr
 	}
 
 	accountID, err := s.cache.GetSessionAccountID(ctx, derefGroupID(groupID), primaryKey)
+	if err == nil && accountID == -1 {
+		// A manual unbind must outlive fallback reads of the old key.
+		return 0, ErrStickySessionNotFound
+	}
 	if err == nil && accountID > 0 {
 		return accountID, nil
 	}
@@ -152,7 +158,7 @@ func (s *OpenAIGatewayService) getStickySessionAccountID(ctx context.Context, gr
 }
 
 func (s *OpenAIGatewayService) setStickySessionAccountID(ctx context.Context, groupID *int64, sessionHash string, accountID int64, ttl time.Duration) error {
-	if s == nil || s.cache == nil || accountID <= 0 {
+	if s == nil || s.cache == nil || accountID <= 0 || preserveOpenAIGuardianParentBinding(ctx, sessionHash) {
 		return nil
 	}
 	primaryKey := s.openAISessionCacheKey(sessionHash)
@@ -160,6 +166,12 @@ func (s *OpenAIGatewayService) setStickySessionAccountID(ctx context.Context, gr
 		return nil
 	}
 
+	if pending, _ := ctx.Value(openAISelectionOnlyKey{}).(bool); pending {
+		return nil
+	}
+	if sessionPolicyActive(ctx) {
+		return s.bindOpenAISessionByPolicy(ctx, groupID, sessionHash, accountID, ttl)
+	}
 	if err := s.cache.SetSessionAccountID(ctx, derefGroupID(groupID), primaryKey, accountID, ttl); err != nil {
 		return err
 	}
@@ -178,8 +190,70 @@ func (s *OpenAIGatewayService) setStickySessionAccountID(ctx context.Context, gr
 	return nil
 }
 
+// SessionBindingAfterSlot includes callers whose policy was attached inside
+// the scheduler, e.g. a separate image endpoint.
+func SessionBindingAfterSlot(ctx context.Context, selection *AccountSelectionResult) bool {
+	return sessionPolicyActive(ctx) || selection != nil && sessionPolicyActive(selection.SelectionCtx)
+}
+
+func (s *OpenAIGatewayService) BindRoutedSessionAfterAdmission(ctx context.Context, groupID *int64, sessionHash string, selection *AccountSelectionResult) error {
+	if selection == nil || selection.Account == nil || sessionHash == "" {
+		return nil
+	}
+	if r := routingFromContext(selection.SelectionCtx); r != nil && routingFromContext(ctx) == nil {
+		ctx = context.WithValue(ctx, sessionRoutingKey{}, r)
+	}
+	if sessionPolicyActive(ctx) {
+		return s.BindStickySession(ctx, groupID, sessionHash, selection.Account.ID)
+	}
+	return s.BindStickySessionAfterProfitAdmission(ctx, groupID, sessionHash, selection.Account.ID)
+}
+
+func (s *OpenAIGatewayService) bindOpenAISessionByPolicy(ctx context.Context, groupID *int64, sessionHash string, id int64, ttl time.Duration) error {
+	if !KeyAllowsAccount(ctx, id) {
+		return nil
+	}
+	gid := derefGroupID(groupID)
+	primary := s.openAISessionCacheKey(sessionHash)
+	legacy := s.openAILegacySessionCacheKey(ctx, sessionHash)
+	current, err := s.cache.GetSessionAccountID(ctx, gid, primary)
+	if err != nil && !errors.Is(err, ErrStickySessionNotFound) {
+		return err
+	}
+	// Only an absent primary may inherit an old binding. A tombstone
+	// authorizes the next admitted account to establish a fresh binding.
+	owner := current
+	var old int64
+	dual := legacy != "" && s.openAISessionHashDualWriteOldEnabled()
+	fallback := current == 0 && legacy != "" && s.openAISessionHashReadOldFallbackEnabled()
+	if fallback || dual {
+		old, err = s.cache.GetSessionAccountID(ctx, gid, legacy)
+		if err != nil && !errors.Is(err, ErrStickySessionNotFound) {
+			return err
+		}
+		if fallback {
+			owner = old
+		}
+	}
+	if owner != id && !routingFromContext(ctx).mayReplace(ctx, s.accountRepo, owner) {
+		return nil
+	}
+	ok, err := compareSessionBinding(ctx, s.cache, gid, primary, current, id, ttl)
+	if err != nil || !ok || !dual {
+		return err
+	}
+	if current != -1 && old > 0 && old != owner && old != id && !routingFromContext(ctx).mayReplace(ctx, s.accountRepo, old) {
+		return nil
+	}
+	ok, err = compareSessionBinding(ctx, s.cache, gid, legacy, old, id, s.openAIStickyLegacyTTL(ttl))
+	if ok {
+		openAIStickyLegacyDualWriteTotal.Add(1)
+	}
+	return err
+}
+
 func (s *OpenAIGatewayService) refreshStickySessionTTL(ctx context.Context, groupID *int64, sessionHash string, ttl time.Duration) error {
-	if s == nil || s.cache == nil {
+	if s == nil || s.cache == nil || preserveOpenAIGuardianParentBinding(ctx, sessionHash) {
 		return nil
 	}
 	primaryKey := s.openAISessionCacheKey(sessionHash)
@@ -200,7 +274,7 @@ func (s *OpenAIGatewayService) refreshStickySessionTTL(ctx context.Context, grou
 }
 
 func (s *OpenAIGatewayService) deleteStickySessionAccountID(ctx context.Context, groupID *int64, sessionHash string) error {
-	if s == nil || s.cache == nil {
+	if s == nil || s.cache == nil || sessionPolicyActive(ctx) || preserveOpenAIGuardianParentBinding(ctx, sessionHash) {
 		return nil
 	}
 	primaryKey := s.openAISessionCacheKey(sessionHash)

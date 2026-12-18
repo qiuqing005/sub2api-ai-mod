@@ -20,7 +20,7 @@ func TestAntigravityMalformedFunctionCallNonStreaming(t *testing.T) {
 		status int
 	}{
 		{"signature only", `data: {"response":{"candidates":[{"finishReason":"MALFORMED_FUNCTION_CALL","content":{"parts":[{"thoughtSignature":"test-signature"}]}}]}}` + "\n\n", http.StatusBadGateway},
-		{"error after parts", `data: {"response":{"candidates":[{"content":{"parts":[{"functionCall":{"name":"read","args":{}}}]}}]}}` + "\n\n" + `data: {"response":{"candidates":[{"finishReason":"MALFORMED_FUNCTION_CALL"}]}}` + "\n\n", http.StatusBadGateway},
+		{"error after valid tool", `data: {"response":{"candidates":[{"content":{"parts":[{"functionCall":{"name":"read","args":{}}}]}}]}}` + "\n\n" + `data: {"response":{"candidates":[{"finishReason":"MALFORMED_FUNCTION_CALL"}]}}` + "\n\n", http.StatusOK},
 		{"error before usage", `data: {"response":{"candidates":[{"finishReason":"MALFORMED_FUNCTION_CALL"}]}}` + "\n\n" + `data: {"response":{"usageMetadata":{"promptTokenCount":1}}}` + "\n\n", http.StatusBadGateway},
 		{"normal tool", `data: {"response":{"candidates":[{"finishReason":"STOP","content":{"parts":[{"functionCall":{"name":"read","args":{}}}]}}]}}` + "\n\n", http.StatusOK},
 		{"normal text", `data: {"response":{"candidates":[{"finishReason":"STOP","content":{"parts":[{"text":"hello"}]}}]}}` + "\n\n", http.StatusOK},
@@ -43,6 +43,9 @@ func TestAntigravityMalformedFunctionCallNonStreaming(t *testing.T) {
 					require.NotContains(t, recorder.Body.String(), `"status":"completed"`)
 				} else {
 					require.NoError(t, err)
+					if tc.name == "error after valid tool" {
+						require.Contains(t, recorder.Body.String(), `"name":"read"`)
+					}
 					if protocol == "responses" {
 						require.Contains(t, recorder.Body.String(), `"status":"completed"`)
 					} else {

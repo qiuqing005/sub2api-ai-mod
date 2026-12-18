@@ -115,6 +115,7 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 	// 里的任何工具声明（含 Codex 被动 image_gen namespace）而关闭。生图意图
 	// 仅用于能力路由与图片计费；独立图片/视频端点才在利润门范围之外。
 	requestCtx, pricingAt := service.WithGatewayTokenRequestPricing(requestCtx)
+	requestCtx = h.gatewayService.WithSessionRouting(requestCtx, reqModel)
 	// body 已在本函数开头用 gjson.ValidBytes 校验过，之后只经过 sjson 改写
 	// （applyOpenAIReasoningEffortPolicyForRequest），合法性保持，因此走跳过校验的
 	// 变体，避免对同一份字节再全量校验一次。
@@ -459,7 +460,7 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 		}
 		account = latest
 		selection.Account = latest
-		if selection.ProfitGateActive() {
+		if selection.ProfitGateActive() || service.SessionBindingAfterSlot(admissionCtx, selection) {
 			if err := h.gatewayService.BindStickySessionAfterProfitAdmission(admissionCtx, apiKey.GroupID, selectionSessionHash, account.ID); err != nil {
 				reqLog.Warn("gateway.responses.bind_sticky_session_after_profit_admission_failed", zap.Int64("account_id", account.ID), zap.Error(err))
 			}
@@ -501,6 +502,7 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 				forwardBody = cappedBody
 			}
 		}
+		forwardBody = h.settingService.ApplyGatewayRules(c, schedAPIKey, account, attemptChannelMapping, reqModel, "responses", forwardBody)
 		var result *service.ForwardResult
 		// 池委派 OpenAI 网关链时的原始结果：按 OpenAI 口径入账（见 submitDelegatedOpenAIUsage）。
 		var delegatedResult *service.OpenAIForwardResult

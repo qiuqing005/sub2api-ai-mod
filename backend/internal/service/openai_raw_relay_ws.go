@@ -420,6 +420,9 @@ func (s *OpenAIGatewayService) patchOpenAIRawRelayWSFrame(
 			patched = ReplaceModelInBody(patched, mapped)
 		}
 	}
+	if hooks.ApplyRequestRules != nil && gjson.GetBytes(patched, "type").String() == "response.create" {
+		patched = hooks.ApplyRequestRules(turn, patched)
+	}
 	model := strings.TrimSpace(gjson.GetBytes(patched, "model").String())
 	if model == "" {
 		model = requestModel

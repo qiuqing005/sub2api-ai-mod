@@ -53,6 +53,7 @@
             />
           </template>
           <template #gateway>
+            <GatewayEnhancementPanel v-if="activeTab === 'extensions' && gatewayDraft" v-model="gatewayDraft" />
             <div v-if="drainDraft" class="space-y-3 py-4 text-sm" data-testid="drain-settings">
               <div>
                 <h4 class="font-medium text-gray-800 dark:text-gray-100">{{ localText('非流式断连续跑', 'Non-stream disconnect continuation') }}</h4>
@@ -9028,6 +9029,8 @@ import GroupBadge from "@/components/common/GroupBadge.vue";
 import GroupOptionItem from "@/components/common/GroupOptionItem.vue";
 import Toggle from "@/components/common/Toggle.vue";
 import ExtensionSettings from "@/components/admin/settings/ExtensionSettings.vue";
+import GatewayEnhancementPanel from "@/components/admin/settings/GatewayEnhancementPanel.vue";
+import type { GatewayEnhancements } from "@/api/admin/gatewayEnhancements";
 import MemorySettingsPanel from "@/components/admin/settings/MemorySettingsPanel.vue";
 import { changedExtensions, extensionValues } from "@/composables/useAdminExtensions";
 import ProxySelector from "@/components/common/ProxySelector.vue";
@@ -9109,6 +9112,12 @@ type SettingsTab =
 const activeTab = ref<SettingsTab>(new URLSearchParams(window.location.search).get("tab") === "extensions" ? "extensions" : "general");
 let savedExtensions = extensionValues();
 const extensionDraft = ref(extensionValues());
+let savedGateway = "";
+const gatewayDraft = ref<GatewayEnhancements>();
+function setGatewayDraft(config?: GatewayEnhancements) {
+  savedGateway = config ? JSON.stringify(config) : "";
+  gatewayDraft.value = config && JSON.parse(savedGateway);
+}
 let savedMemory: MemorySettings | undefined;
 const memoryDraft = ref<MemorySettings>();
 let savedDrain: NonStreamDrainSettings | undefined;
@@ -11079,6 +11088,7 @@ async function loadSettings() {
   try {
     const settings = await adminAPI.settings.getSettings();
     savedExtensions = extensionValues(settings.extension_flags);
+    setGatewayDraft(settings.gateway_enhancements);
     extensionDraft.value = { ...savedExtensions };
     savedMemory = settings.memory_settings;
     memoryDraft.value = savedMemory && { ...savedMemory };
@@ -11882,6 +11892,9 @@ async function saveSettings() {
     );
     appendAuthSourceDefaultsToUpdateRequest(payload, authSourceDefaults);
     const extensionPatch = changedExtensions(savedExtensions, extensionDraft.value);
+    if (gatewayDraft.value && JSON.stringify(gatewayDraft.value) !== savedGateway) {
+      payload.gateway_enhancements = JSON.parse(JSON.stringify(gatewayDraft.value));
+    }
     if (Object.keys(extensionPatch).length) payload.extension_flags = extensionPatch;
     const drain = drainDraft.value;
     if (drain && savedDrain && (drain.timeout_seconds !== savedDrain.timeout_seconds || drain.max_concurrent !== savedDrain.max_concurrent)) {
@@ -11911,6 +11924,9 @@ async function saveSettings() {
       adminAPI.settings.updateSettings(payload),
     );
     savedExtensions = { ...savedExtensions, ...extensionPatch, ...updated.extension_flags };
+    if (payload.gateway_enhancements || updated.gateway_enhancements) {
+      setGatewayDraft(updated.gateway_enhancements ?? payload.gateway_enhancements);
+    }
     extensionDraft.value = { ...savedExtensions };
     if (payload.non_stream_drain_settings) {
       savedDrain = { ...(updated.non_stream_drain_settings ?? payload.non_stream_drain_settings) };

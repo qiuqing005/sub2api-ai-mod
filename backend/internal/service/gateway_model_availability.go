@@ -28,6 +28,23 @@ type ModelAvailabilityDiagnosis struct {
 	// means no recovery time could be determined, in which case handlers must
 	// omit the Retry-After header rather than guess.
 	RetryAfterSeconds int
+	// Snapshot is zero on lookup failure, distinct from a confirmed empty pool.
+	Snapshot ModelAvailabilitySnapshot
+}
+
+// ModelAvailabilitySnapshot contains no account identifiers or model names.
+// Each supporting account counts once, against its last expiring cooldown
+// or as unknown when no deadline establishes a possible recovery.
+type ModelAvailabilitySnapshot struct {
+	ObservedAt         time.Time `json:"observed_at"`
+	Configured         int       `json:"configured"`
+	ModelSupported     int       `json:"model_supported"`
+	RateLimited        int       `json:"rate_limited,omitempty"`
+	ModelRateLimited   int       `json:"model_rate_limited,omitempty"`
+	Overloaded         int       `json:"overloaded,omitempty"`
+	TempUnschedulable  int       `json:"temp_unschedulable,omitempty"`
+	Unknown            int       `json:"unknown,omitempty"`
+	EarliestRecoveryAt time.Time `json:"earliest_recovery_at,omitzero"`
 }
 
 // ModelAvailabilityDiagnoser is implemented by gateway services that can
@@ -128,12 +145,7 @@ func (s *GatewayService) DiagnoseModelAvailabilityForPlatform(
 			return ModelAvailabilityDiagnosis{HasAccountsInPool: true, HasModelSupport: true}, false
 		}
 
-		diag := ModelAvailabilityDiagnosis{}
-		var earliestRecovery time.Duration
-		// A supporting account with no persisted cooldown is waiting on a runtime
-		// filter (quota, RPM, window cost, ...) whose recovery time is unknown, so
-		// the pool-level hint must be omitted rather than inflated by a cooling peer.
-		hasUncooledCandidate := false
+		diag := newModelAvailabilityScan()
 		for i := range accounts {
 			if useMixed && accounts[i].Platform == PlatformAntigravity && !accounts[i].IsMixedSchedulingEnabled() {
 				continue
@@ -141,30 +153,71 @@ func (s *GatewayService) DiagnoseModelAvailabilityForPlatform(
 			if poolActive && !genericCompositePoolAccountServable(&accounts[i]) {
 				continue
 			}
-			diag.HasAccountsInPool = true
 			supported := false
 			if poolActive {
 				supported = s.gatewaySchedulingModelSupported(ctx, &accounts[i], requestedModel)
 			} else {
 				supported = s.isModelSupportedByAccountWithContext(ctx, &accounts[i], requestedModel)
 			}
-			if supported {
-				diag.HasModelSupport = true
-				if remaining := accountCooldownRemaining(ctx, &accounts[i], requestedModel); remaining > 0 {
-					if earliestRecovery == 0 || remaining < earliestRecovery {
-						earliestRecovery = remaining
-					}
-				} else {
-					hasUncooledCandidate = true
-				}
-			}
+			diag.observe(ctx, &accounts[i], requestedModel, supported)
 		}
-		if hasUncooledCandidate {
-			earliestRecovery = 0
-		}
-		diag.RetryAfterSeconds = ceilRetryAfterSeconds(earliestRecovery, DownstreamRetryAfterMaxSeconds(s.cfg))
-		return diag, true
+		return diag.finish(DownstreamRetryAfterMaxSeconds(s.cfg)), true
 	})
+}
+
+// Keep the existing client retry policy independent of the stricter admin
+// estimate. The latter must also account for blocks without a recovery time.
+type modelAvailabilityScan struct {
+	ModelAvailabilityDiagnosis
+	earliestCooldown time.Duration
+	hasUncooled      bool
+}
+
+func newModelAvailabilityScan() modelAvailabilityScan {
+	var scan modelAvailabilityScan
+	scan.Snapshot.ObservedAt = time.Now().UTC()
+	return scan
+}
+
+func (d *modelAvailabilityScan) observe(ctx context.Context, account *Account, model string, supported bool) {
+	s := &d.Snapshot
+	s.Configured++
+	if !supported {
+		return
+	}
+	s.ModelSupported++
+	now := time.Now()
+	until, counter := s.cooldown(ctx, account, model, now)
+	if counter == nil {
+		d.hasUncooled = true
+		s.Unknown++
+		return
+	}
+	if remaining := until.Sub(now); d.earliestCooldown == 0 || remaining < d.earliestCooldown {
+		d.earliestCooldown = remaining
+	}
+	if (account.AutoPauseOnExpired && account.ExpiresAt != nil && !account.ExpiresAt.After(until)) ||
+		(account.SupportsAccountQuota() && account.IsQuotaExceeded()) {
+		s.Unknown++
+		return
+	}
+	(*counter)++
+	if s.EarliestRecoveryAt.IsZero() || until.Before(s.EarliestRecoveryAt) {
+		s.EarliestRecoveryAt = until.UTC()
+	}
+}
+
+func (d *modelAvailabilityScan) finish(maxSeconds int) ModelAvailabilityDiagnosis {
+	s := &d.Snapshot
+	d.HasAccountsInPool = s.Configured > 0
+	d.HasModelSupport = s.ModelSupported > 0
+	if !d.hasUncooled {
+		d.RetryAfterSeconds = ceilRetryAfterSeconds(d.earliestCooldown, maxSeconds)
+	}
+	if s.Unknown > 0 {
+		s.EarliestRecoveryAt = time.Time{}
+	}
+	return d.ModelAvailabilityDiagnosis
 }
 
 // accountCooldownRemaining reports how long an account stays unschedulable
@@ -176,19 +229,24 @@ func accountCooldownRemaining(ctx context.Context, account *Account, requestedMo
 	if account == nil {
 		return 0
 	}
-	remaining := account.GetModelRateLimitRemainingTimeWithContext(ctx, requestedModel)
 	now := time.Now()
-	for _, until := range []*time.Time{
-		account.RateLimitResetAt,
-		account.OverloadUntil,
-		account.TempUnschedulableUntil,
-	} {
-		if until == nil {
-			continue
-		}
-		if wait := until.Sub(now); wait > remaining {
-			remaining = wait
+	until, _ := (&ModelAvailabilitySnapshot{}).cooldown(ctx, account, requestedModel, now)
+	return until.Sub(now)
+}
+
+func (s *ModelAvailabilitySnapshot) cooldown(ctx context.Context, account *Account, model string, now time.Time) (time.Time, *int) {
+	latest := now
+	var counter *int
+	consider := func(until *time.Time, count *int) {
+		if until != nil && until.After(latest) {
+			latest, counter = *until, count
 		}
 	}
-	return remaining
+	for _, key := range account.modelRateLimitKeysForRequest(ctx, model) {
+		consider(account.modelRateLimitResetAt(key), &s.ModelRateLimited)
+	}
+	consider(account.RateLimitResetAt, &s.RateLimited)
+	consider(account.OverloadUntil, &s.Overloaded)
+	consider(account.TempUnschedulableUntil, &s.TempUnschedulable)
+	return latest, counter
 }

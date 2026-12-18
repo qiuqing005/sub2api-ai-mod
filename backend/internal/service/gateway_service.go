@@ -1093,6 +1093,9 @@ func (s *GatewayService) BindStickySession(ctx context.Context, groupID *int64, 
 	if sessionHash == "" || accountID <= 0 || s.cache == nil {
 		return nil
 	}
+	if handled, err := s.bindSessionByPolicy(ctx, groupID, sessionHash, accountID); handled {
+		return err
+	}
 	return s.cache.SetSessionAccountID(ctx, derefGroupID(groupID), sessionHash, accountID, stickySessionTTL)
 }
 
@@ -1105,6 +1108,9 @@ func (s *GatewayService) BindStickySession(ctx context.Context, groupID *int64, 
 func (s *GatewayService) BindStickySessionUnlessRebound(ctx context.Context, groupID *int64, sessionHash string, accountID int64, replaceableAccountIDs []int64) error {
 	if sessionHash == "" || accountID <= 0 || s.cache == nil {
 		return nil
+	}
+	if handled, err := s.bindSessionByPolicy(ctx, groupID, sessionHash, accountID, replaceableAccountIDs); handled {
+		return err
 	}
 	if cache, ok := s.cache.(GatewayStickySessionCompareCache); ok {
 		_, err := cache.CompareAndBindSessionAccountID(ctx, derefGroupID(groupID), sessionHash, accountID, replaceableAccountIDs, stickySessionTTL)
@@ -1121,6 +1127,11 @@ func (s *GatewayService) bindGatewayStickySessionDuringSelection(ctx context.Con
 	if gatewayProfitControlGateActive(ctx) {
 		return nil
 	}
+	// Token endpoints apply the opted-in policy only after the candidate
+	// clears per-platform restrictions and the terminal slot check.
+	if _, token := gatewayTokenRequestPricingAtFromContext(ctx); token && sessionPolicyActive(ctx) {
+		return nil
+	}
 	return s.BindStickySession(ctx, groupID, sessionHash, accountID)
 }
 
@@ -1134,7 +1145,7 @@ func (s *GatewayService) BindStickySessionAfterProfitAdmission(ctx context.Conte
 	if sessionHash == "" || accountID <= 0 || s.cache == nil {
 		return nil
 	}
-	if !gatewayProfitControlGateActive(ctx) {
+	if sessionPolicyActive(ctx) || !gatewayProfitControlGateActive(ctx) {
 		return s.BindStickySession(ctx, groupID, sessionHash, accountID)
 	}
 	existingAccountID, err := s.cache.GetSessionAccountID(ctx, derefGroupID(groupID), sessionHash)
@@ -1164,19 +1175,31 @@ func (s *GatewayService) GetCachedSessionAccountID(ctx context.Context, groupID 
 
 // FindGeminiSession 查找 Gemini 会话（基于内容摘要链的 Fallback 匹配）
 // 返回最长匹配的会话信息（uuid, accountID）
-func (s *GatewayService) FindGeminiSession(_ context.Context, groupID int64, prefixHash, digestChain string) (uuid string, accountID int64, matchedChain string, found bool) {
+func (s *GatewayService) FindGeminiSession(ctx context.Context, groupID int64, prefixHash, digestChain string) (uuid string, accountID int64, matchedChain string, found bool) {
 	if digestChain == "" || s.digestStore == nil {
 		return "", 0, "", false
 	}
-	return s.digestStore.Find(groupID, prefixHash, digestChain)
+	entry, chain := s.digestStore.findBound(groupID, prefixHash, digestChain)
+	if entry == nil || !KeyAllowsAccount(ctx, entry.accountID) {
+		return "", 0, "", false
+	}
+	// A process-local digest must never resurrect a Redis binding that was
+	// detached by an admin, expired or acquired by a different account.
+	if entry.binding != "" && s.cache != nil {
+		owner, err := s.cache.GetSessionAccountID(ctx, groupID, entry.binding)
+		if err != nil || owner != entry.accountID {
+			return "", 0, "", false
+		}
+	}
+	return entry.uuid, entry.accountID, chain, true
 }
 
 // SaveGeminiSession 保存 Gemini 会话。oldDigestChain 为 Find 返回的 matchedChain，用于删旧 key。
-func (s *GatewayService) SaveGeminiSession(_ context.Context, groupID int64, prefixHash, digestChain, uuid string, accountID int64, oldDigestChain string) error {
+func (s *GatewayService) SaveGeminiSession(_ context.Context, groupID int64, prefixHash, digestChain, uuid string, accountID int64, oldDigestChain, sessionKey string) error {
 	if digestChain == "" || s.digestStore == nil {
 		return nil
 	}
-	s.digestStore.Save(groupID, prefixHash, digestChain, uuid, accountID, oldDigestChain)
+	s.digestStore.saveBound(groupID, prefixHash, digestChain, uuid, accountID, oldDigestChain, sessionKey)
 	return nil
 }
 

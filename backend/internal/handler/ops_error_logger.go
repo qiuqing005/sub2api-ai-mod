@@ -516,6 +516,7 @@ func markOpsRoutingCapacityLimitedIfNoAvailable(c *gin.Context, err error) {
 		return
 	}
 	markOpsRoutingCapacityLimited(c)
+	recordOpsSelectionSummary(c, err)
 }
 
 func isOpsRoutingCapacityLimited(c *gin.Context) bool {
@@ -1314,6 +1315,7 @@ func OpsErrorLoggerMiddleware(ops *service.OpsService) gin.HandlerFunc {
 			}
 		}
 		suppressOpsUpstreamAttributionForLocalModelConfiguration(c, entry)
+		attachOpsAccountAvailability(c, entry)
 
 		if apiKey != nil {
 			entry.APIKeyID = &apiKey.ID
@@ -1622,6 +1624,9 @@ func logOpsStreamErrorValue(c *gin.Context, ops *service.OpsService, wireStatus 
 	}
 	if streamErr.Turn > 0 && !streamErr.RequestScoped {
 		applyOpsStreamErrorSnapshot(entry, streamErr)
+	}
+	if streamErr.Turn == 0 && !streamErr.RequestScoped {
+		attachOpsAccountAvailability(c, entry)
 	}
 
 	if apiKey != nil {

@@ -14,12 +14,22 @@ import (
 // enables Anthropic platform groups to accept OpenAI Responses API requests
 // by converting them to the native /v1/messages format before forwarding upstream.
 func ResponsesToAnthropicRequest(req *ResponsesRequest) (*AnthropicRequest, error) {
+	return ResponsesToAnthropicRequestWithPrefix(req, nil)
+}
+
+// ResponsesToAnthropicRequestWithPrefix keeps the legacy conversion when prefix
+// is nil. Tools have already been lowered, including history and tool_choice.
+func ResponsesToAnthropicRequestWithPrefix(req *ResponsesRequest, prefix *ClaudeCachePrefix) (*AnthropicRequest, error) {
 	isOpus55 := claude.IsOpus55(req.Model)
 	isSonnet55 := claude.IsSonnet55(req.Model)
 	isHaiku55 := claude.IsHaiku55(req.Model)
 	isFableOrMythos52 := claude.IsFable52(req.Model) || claude.IsMythos52(req.Model)
 	isAdaptiveModel := isOpus55 || isSonnet55 || isHaiku55 || isFableOrMythos52
-	system, messages, err := convertResponsesInputToAnthropic(req.Instructions, req.Input, isAdaptiveModel)
+	tools := convertResponsesToAnthropicTools(req.Tools)
+	if prefix != nil {
+		prefix.prepare(req, tools)
+	}
+	system, messages, err := convertResponsesInputWithPrefix(req.Instructions, req.Input, isAdaptiveModel, prefix)
 	if err != nil {
 		return nil, err
 	}
@@ -30,6 +40,11 @@ func ResponsesToAnthropicRequest(req *ResponsesRequest) (*AnthropicRequest, erro
 		Temperature: req.Temperature,
 		TopP:        req.TopP,
 		Stream:      req.Stream,
+		Tools:       tools,
+	}
+	if prefix != nil {
+		out.CacheControl = prefix.cacheControl
+		out.Tools = prefix.topLevelTools(tools)
 	}
 
 	if len(system) > 0 {
@@ -48,11 +63,6 @@ func ResponsesToAnthropicRequest(req *ResponsesRequest) (*AnthropicRequest, erro
 		if isOpus55 || isSonnet55 {
 			out.MaxTokens = 128000
 		}
-	}
-
-	// Convert tools
-	if len(req.Tools) > 0 {
-		out.Tools = convertResponsesToAnthropicTools(req.Tools)
 	}
 
 	// Convert tool_choice (reverse of convertAnthropicToolChoiceToResponses)
@@ -218,20 +228,35 @@ func mapResponsesEffortToAnthropic(effort string) string {
 // a Responses API instructions + input array. Returns the system as raw JSON
 // (for Anthropic's polymorphic system field) and a list of Anthropic messages.
 func convertResponsesInputToAnthropic(instructions string, inputRaw json.RawMessage, preserveThinking bool) (json.RawMessage, []AnthropicMessage, error) {
+	return convertResponsesInputWithPrefix(instructions, inputRaw, preserveThinking, nil)
+}
+
+func convertResponsesInputWithPrefix(instructions string, inputRaw json.RawMessage, preserveThinking bool, prefix *ClaudeCachePrefix) (json.RawMessage, []AnthropicMessage, error) {
 	var systemParts []string
 	if strings.TrimSpace(instructions) != "" {
-		systemParts = append(systemParts, strings.TrimSpace(instructions))
+		if prefix != nil {
+			prefix.system = append(prefix.system, AnthropicContentBlock{Type: "text", Text: instructions})
+		} else {
+			systemParts = append(systemParts, strings.TrimSpace(instructions))
+		}
+	}
+	systemJSON := func() json.RawMessage {
+		if prefix != nil && len(prefix.system) > 0 {
+			raw, _ := json.Marshal(prefix.system)
+			return raw
+		}
+		if len(systemParts) > 0 {
+			raw, _ := json.Marshal(strings.Join(systemParts, "\n\n"))
+			return raw
+		}
+		return nil
 	}
 
 	// Try as plain string input.
 	var inputStr string
 	if err := json.Unmarshal(inputRaw, &inputStr); err == nil {
 		content, _ := json.Marshal(inputStr)
-		var system json.RawMessage
-		if len(systemParts) > 0 {
-			system, _ = json.Marshal(strings.Join(systemParts, "\n\n"))
-		}
-		return system, []AnthropicMessage{{Role: "user", Content: content}}, nil
+		return systemJSON(), []AnthropicMessage{{Role: "user", Content: content}}, nil
 	}
 
 	var items []ResponsesInputItem
@@ -240,10 +265,19 @@ func convertResponsesInputToAnthropic(instructions string, inputRaw json.RawMess
 	}
 
 	var messages []AnthropicMessage
-
-	for _, item := range items {
+	if prefix != nil {
+		prefix.plan(items)
+	}
+	for i, item := range items {
+		if prefix != nil {
+			messages = prefix.insert(messages, i)
+		}
+		before := len(messages)
 		switch {
 		case item.Role == "system" || item.Role == "developer":
+			if prefix != nil {
+				continue
+			}
 			text := extractTextFromContent(item.Content)
 			if text != "" {
 				systemParts = append(systemParts, text)
@@ -366,6 +400,12 @@ func convertResponsesInputToAnthropic(instructions string, inputRaw json.RawMess
 				Content: content,
 			})
 		}
+		if prefix != nil && len(messages) > before {
+			prefix.markMessage(i, &messages[before])
+		}
+	}
+	if prefix != nil {
+		messages = prefix.insert(messages, len(items))
 	}
 
 	// Repair tool_use/tool_result pairing, then merge consecutive same-role
@@ -377,13 +417,15 @@ func convertResponsesInputToAnthropic(instructions string, inputRaw json.RawMess
 	messages = normalizeAnthropicNativeSearchPairing(messages)
 	messages = normalizeAnthropicToolPairing(messages)
 	messages = mergeConsecutiveMessages(messages)
-
-	var system json.RawMessage
-	if len(systemParts) > 0 {
-		system, _ = json.Marshal(strings.Join(systemParts, "\n\n"))
+	if prefix != nil && !prefix.validPlacement(messages) {
+		// Pair repair can drop an orphan result or move it to its call.
+		// Rebuild without mid-turn changes rather than emit an invalid role.
+		prefix.MidSystem, prefix.InlineTools = false, false
+		prefix.system, prefix.UsedSystem, prefix.UsedTools = nil, false, false
+		return convertResponsesInputWithPrefix(instructions, inputRaw, preserveThinking, prefix)
 	}
 
-	return system, messages, nil
+	return systemJSON(), messages, nil
 }
 
 func responsesFunctionOutputToAnthropicContent(item ResponsesInputItem) json.RawMessage {
@@ -739,7 +781,9 @@ func mergeConsecutiveMessages(messages []AnthropicMessage) []AnthropicMessage {
 
 	var merged []AnthropicMessage
 	for _, msg := range messages {
-		if len(merged) == 0 || merged[len(merged)-1].Role != msg.Role {
+		// Each system turn is a separate prefix boundary. Re-decoding its
+		// content as ordinary text/tool_use blocks would lose inline definitions.
+		if msg.Role == "system" || len(merged) == 0 || merged[len(merged)-1].Role != msg.Role {
 			merged = append(merged, msg)
 			continue
 		}

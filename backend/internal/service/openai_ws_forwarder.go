@@ -267,7 +267,10 @@ type OpenAIWSIngressHooks struct {
 	// MapRequestModel resolves the current turn's client model to the model
 	// that must be written into the upstream response.create frame.
 	MapRequestModel func(turn int, originalModel string) (string, error)
-	AfterTurn       func(turn int, result *OpenAIForwardResult, turnErr error)
+	// ApplyRequestRules sees only a mapped response.create. Never modify
+	// the admission, audit, or cross-account replay source in place.
+	ApplyRequestRules func(turn int, frame []byte) []byte
+	AfterTurn         func(turn int, result *OpenAIForwardResult, turnErr error)
 }
 
 func (s *OpenAIGatewayService) getOpenAIWSConnPool() *openAIWSConnPool {

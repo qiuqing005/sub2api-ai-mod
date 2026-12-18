@@ -503,10 +503,17 @@ func cleanGeminiRequest(body []byte) ([]byte, error) {
 					continue
 				}
 
-				if params, ok := funcMap["parameters"].(map[string]any); ok {
-					antigravity.DeepCleanUndefined(params)
-					cleaned := antigravity.CleanJSONSchema(params)
-					funcMap["parameters"] = cleaned
+				params, _ := funcMap["parameters"].(map[string]any)
+				for _, key := range []string{"parametersJsonSchema", "parameters_json_schema"} {
+					if alias, ok := funcMap[key].(map[string]any); ok {
+						if params == nil {
+							params = alias
+						}
+						delete(funcMap, key)
+					}
+				}
+				if params != nil {
+					funcMap["parameters"] = antigravity.CleanJSONSchema(params)
 					modified = true
 				}
 			}
@@ -548,7 +555,6 @@ func normalizeGeminiResponseSchema(payload map[string]any) bool {
 				continue
 			}
 			if schema, ok := raw.(map[string]any); ok {
-				antigravity.DeepCleanUndefined(schema)
 				config["responseSchema"] = antigravity.CleanJSONSchema(schema)
 			}
 		}

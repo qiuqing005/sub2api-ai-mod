@@ -397,6 +397,7 @@ type UpdateSettingsRequest struct {
 	MemorySettings                *service.MemorySettings `json:"memory_settings"`
 
 	NonStreamDrainSettings *service.NonStreamDrainSettings `json:"non_stream_drain_settings"`
+	GatewayEnhancements    *service.GatewayEnhancements    `json:"gateway_enhancements"`
 }
 
 // UpdateSettings 更新系统设置
@@ -510,6 +511,21 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 	if _, sent := sentFields["non_stream_drain_settings"]; sent && req.NonStreamDrainSettings == nil {
 		response.BadRequest(c, "Drain settings cannot be null")
 		return
+	}
+	if raw, sent := sentFields["gateway_enhancements"]; sent {
+		// This section is saved atomically. A partial client must not silently
+		// reset unrelated toggles to their Go zero values.
+		var fields map[string]json.RawMessage
+		if req.GatewayEnhancements == nil || json.Unmarshal(raw, &fields) != nil {
+			response.BadRequest(c, "Gateway enhancements must be an object")
+			return
+		}
+		for _, name := range []string{"claude_cache_prefix", "rules_enabled", "rebind_policy", "model_rebind", "subagent_affinity", "rules"} {
+			if v := fields[name]; len(v) == 0 || string(v) == "null" {
+				response.BadRequest(c, "Missing gateway setting: "+name)
+				return
+			}
+		}
 	}
 	auditReq := settingsAuditRequest(req)
 	flags := make(service.ExtensionFlags, len(req.ExtensionFlags))
@@ -1543,6 +1559,7 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 		ExtensionFlags:         flags,
 		MemorySettings:         req.MemorySettings,
 		NonStreamDrainSettings: req.NonStreamDrainSettings,
+		GatewayEnhancements:    req.GatewayEnhancements,
 		// 系统全局 platform quota 默认值（整体替换语义）
 		DefaultPlatformQuotas:       req.DefaultPlatformQuotas,
 		AccountSchedulingThresholds: req.AccountSchedulingThresholds,
@@ -2495,6 +2512,7 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 		ExtensionFlags:                updatedSettings.ExtensionFlags,
 		MemorySettings:                updatedSettings.MemorySettings,
 		NonStreamDrainSettings:        updatedSettings.NonStreamDrainSettings,
+		GatewayEnhancements:           updatedSettings.GatewayEnhancements,
 	}
 	if fastPolicy, err := h.settingService.GetOpenAIFastPolicySettings(c.Request.Context()); err != nil {
 		slog.Error("openai_fast_policy_settings_get_failed", "error", err)

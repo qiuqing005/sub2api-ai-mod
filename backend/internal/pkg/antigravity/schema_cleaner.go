@@ -1,10 +1,13 @@
 package antigravity
 
 import (
+	"encoding/json"
 	"fmt"
 	"maps"
 	"slices"
 	"strings"
+
+	"github.com/Wei-Shaw/sub2api/internal/pkg/toolschema"
 )
 
 // CleanJSONSchema 清理 JSON Schema，移除 Antigravity/Gemini 不支持的字段
@@ -14,9 +17,8 @@ func CleanJSONSchema(schema map[string]any) map[string]any {
 	if schema == nil {
 		return nil
 	}
-	// 0. 预处理：展开 $ref (Schema Flattening)
-	// (Go map 是引用的，直接修改 schema)
-	flattenRefs(schema, extractDefs(schema))
+	schema = toolschema.ExpandLocalRefs(schema)
+	DeepCleanUndefined(schema)
 
 	// 递归清理
 	cleaned := cleanJSONSchemaRecursive(schema)
@@ -28,88 +30,6 @@ func CleanJSONSchema(schema map[string]any) map[string]any {
 	return result
 }
 
-// extractDefs 提取并移除定义的 helper
-func extractDefs(schema map[string]any) map[string]any {
-	defs := make(map[string]any)
-	if d, ok := schema["$defs"].(map[string]any); ok {
-		for k, v := range d {
-			defs[k] = v
-		}
-		delete(schema, "$defs")
-	}
-	if d, ok := schema["definitions"].(map[string]any); ok {
-		for k, v := range d {
-			defs[k] = v
-		}
-		delete(schema, "definitions")
-	}
-	return defs
-}
-
-// flattenRefs 递归展开 $ref
-func flattenRefs(schema map[string]any, defs map[string]any) {
-	if len(defs) == 0 {
-		return // 无需展开
-	}
-
-	// 检查并替换 $ref
-	if ref, ok := schema["$ref"].(string); ok {
-		delete(schema, "$ref")
-		// 解析引用名 (例如 #/$defs/MyType -> MyType)
-		parts := strings.Split(ref, "/")
-		refName := parts[len(parts)-1]
-
-		if defSchema, exists := defs[refName]; exists {
-			if defMap, ok := defSchema.(map[string]any); ok {
-				// 合并定义内容 (不覆盖现有 key)
-				for k, v := range defMap {
-					if _, has := schema[k]; !has {
-						schema[k] = deepCopy(v) // 需深拷贝避免共享引用
-					}
-				}
-				// 递归处理刚刚合并进来的内容
-				flattenRefs(schema, defs)
-			}
-		}
-	}
-
-	// 遍历子节点
-	for _, v := range schema {
-		if subMap, ok := v.(map[string]any); ok {
-			flattenRefs(subMap, defs)
-		} else if subArr, ok := v.([]any); ok {
-			for _, item := range subArr {
-				if itemMap, ok := item.(map[string]any); ok {
-					flattenRefs(itemMap, defs)
-				}
-			}
-		}
-	}
-}
-
-// deepCopy 深拷贝 (简单实现，仅针对 JSON 类型)
-func deepCopy(src any) any {
-	if src == nil {
-		return nil
-	}
-	switch v := src.(type) {
-	case map[string]any:
-		dst := make(map[string]any)
-		for k, val := range v {
-			dst[k] = deepCopy(val)
-		}
-		return dst
-	case []any:
-		dst := make([]any, len(v))
-		for i, val := range v {
-			dst[i] = deepCopy(val)
-		}
-		return dst
-	default:
-		return src
-	}
-}
-
 // cleanJSONSchemaRecursive 递归核心清理逻辑
 // 返回处理后的值 (通常是 input map，但可能修改内部结构)
 func cleanJSONSchemaRecursive(value any) any {
@@ -118,7 +38,8 @@ func cleanJSONSchemaRecursive(value any) any {
 		return value
 	}
 
-	// 0. [NEW] 合并 allOf
+	mergeUnion(schemaMap, "anyOf")
+	mergeUnion(schemaMap, "oneOf")
 	mergeAllOf(schemaMap)
 
 	// 0.5 [FIX] 处理 Draft 2020-12 的 prefixItems (元组定义)
@@ -162,97 +83,8 @@ func cleanJSONSchemaRecursive(value any) any {
 			cleanJSONSchemaRecursive(items)
 		}
 	}
-	// 如果既无 properties 也无 items，遍历其他 map/slice 子项递归
-	if !hasKey(schemaMap, "properties") && !hasKey(schemaMap, "items") {
-		for _, v := range schemaMap {
-			if _, isMap := v.(map[string]any); isMap {
-				cleanJSONSchemaRecursive(v)
-			} else if arr, isArr := v.([]any); isArr {
-				for _, item := range arr {
-					cleanJSONSchemaRecursive(item)
-				}
-			}
-		}
-	}
 
-	// 2. [FIX] 处理 anyOf/oneOf 联合类型: 合并属性而非直接删除
-	var unionArray []any
-	typeStr, _ := schemaMap["type"].(string)
-	if typeStr == "" || typeStr == "object" {
-		if anyOf, ok := schemaMap["anyOf"].([]any); ok {
-			unionArray = anyOf
-		} else if oneOf, ok := schemaMap["oneOf"].([]any); ok {
-			unionArray = oneOf
-		}
-	}
-
-	if len(unionArray) > 0 {
-		if bestBranch := extractBestSchemaFromUnion(unionArray); bestBranch != nil {
-			if bestMap, ok := bestBranch.(map[string]any); ok {
-				// 合并分支内容
-				for k, v := range bestMap {
-					if k == "properties" {
-						targetProps, _ := schemaMap["properties"].(map[string]any)
-						if targetProps == nil {
-							targetProps = make(map[string]any)
-							schemaMap["properties"] = targetProps
-						}
-						if sourceProps, ok := v.(map[string]any); ok {
-							for pk, pv := range sourceProps {
-								if _, exists := targetProps[pk]; !exists {
-									targetProps[pk] = deepCopy(pv)
-								}
-							}
-						}
-					} else if k == "required" {
-						targetReq, _ := schemaMap["required"].([]any)
-						if sourceReq, ok := v.([]any); ok {
-							for _, rv := range sourceReq {
-								// 简单的去重添加
-								exists := false
-								for _, tr := range targetReq {
-									if tr == rv {
-										exists = true
-										break
-									}
-								}
-								if !exists {
-									targetReq = append(targetReq, rv)
-								}
-							}
-							schemaMap["required"] = targetReq
-						}
-					} else if _, exists := schemaMap[k]; !exists {
-						schemaMap[k] = deepCopy(v)
-					}
-				}
-				// 清除已合并的 union 关键字
-				delete(schemaMap, "anyOf")
-				delete(schemaMap, "oneOf")
-				// 对合并进来的新属性和 items 进行深度递归清洗，确保合并进来的子结构（如 prefixItems）也能被处理
-				if props, ok := schemaMap["properties"].(map[string]any); ok {
-					for _, pv := range props {
-						cleanJSONSchemaRecursive(pv)
-					}
-				}
-				if items, ok := schemaMap["items"]; ok {
-					cleanJSONSchemaRecursive(items)
-				}
-			}
-		}
-	}
-
-	// 3. [SAFETY] 检查当前对象是否为 JSON Schema 节点
-	looksLikeSchema := hasKey(schemaMap, "type") ||
-		hasKey(schemaMap, "properties") ||
-		hasKey(schemaMap, "items") ||
-		hasKey(schemaMap, "enum") ||
-		hasKey(schemaMap, "const") ||
-		hasKey(schemaMap, "anyOf") ||
-		hasKey(schemaMap, "oneOf") ||
-		hasKey(schemaMap, "allOf")
-
-	if looksLikeSchema {
+	if len(schemaMap) > 0 {
 		// 4. [ROBUST] 约束迁移与 const 规范化
 		migrateConstraints(schemaMap)
 
@@ -354,10 +186,8 @@ func cleanJSONSchemaRecursive(value any) any {
 				default:
 					schemaMap["type"] = "string"
 				}
-			} else if hasKey(schemaMap, "enum") {
-				schemaMap["type"] = "string"
 			} else {
-				schemaMap["type"] = "object"
+				schemaMap["type"] = "string"
 			}
 		}
 
@@ -438,13 +268,112 @@ func cleanJSONSchemaRecursive(value any) any {
 			}
 		}
 	}
-
 	return schemaMap
 }
 
 func hasKey(m map[string]any, k string) bool {
 	_, ok := m[k]
 	return ok
+}
+
+// v1internal cannot represent a union. Keep every object field, but only
+// require fields common to every alternative. Preserve discriminator values.
+func mergeUnion(m map[string]any, key string) {
+	branches, ok := m[key].([]any)
+	if !ok {
+		return
+	}
+	delete(m, key)
+	props, _ := m["properties"].(map[string]any)
+	if props == nil {
+		props = make(map[string]any)
+	}
+	alternatives := make(map[string][]any)
+	required := make(map[string]int)
+	var enum []any
+	allEnum := len(branches) != 0
+	nullable := false
+	for _, raw := range branches {
+		branch, _ := raw.(map[string]any)
+		mergeUnion(branch, "anyOf")
+		mergeUnion(branch, "oneOf")
+		if branch["type"] == "null" {
+			nullable = true
+			continue
+		}
+		if v, exists := branch["const"]; exists {
+			enum = append(enum, v)
+		} else if values, ok := branch["enum"].([]any); ok {
+			enum = append(enum, values...)
+		} else {
+			allEnum = false
+		}
+		fields, _ := branch["properties"].(map[string]any)
+		for name, field := range fields {
+			alternatives[name] = append(alternatives[name], field)
+		}
+		req, _ := branch["required"].([]any)
+		seen := make(map[string]bool)
+		for _, v := range req {
+			if name, ok := v.(string); ok && !seen[name] {
+				seen[name] = true
+				required[name]++
+			}
+		}
+	}
+	best, _ := extractBestSchemaFromUnion(branches).(map[string]any)
+	for k, v := range best {
+		switch k {
+		case "properties", "required", "const", "enum":
+			continue
+		}
+		if !hasKey(m, k) {
+			m[k] = v
+		}
+	}
+	if allEnum && len(enum) > 0 && !hasKey(m, "enum") {
+		m["enum"] = enum
+	}
+	if len(alternatives) > 0 {
+		for name, fields := range alternatives {
+			if hasKey(props, name) {
+				continue
+			}
+			if len(fields) == 1 {
+				props[name] = fields[0]
+			} else {
+				props[name] = map[string]any{"anyOf": fields}
+			}
+		}
+		m["properties"] = props
+	}
+	req, _ := m["required"].([]any)
+	for _, name := range slices.Sorted(maps.Keys(required)) {
+		if required[name] == len(branches) && !slices.Contains(req, any(name)) {
+			req = append(req, name)
+		}
+	}
+	if len(req) > 0 {
+		m["required"] = req
+	}
+	if nullable {
+		m["nullable"] = true
+	}
+	if len(branches) > 1 && !allEnum {
+		addConstraintHint(m, key, branches)
+	}
+}
+
+func addConstraintHint(m map[string]any, key string, value any) {
+	encoded, err := json.Marshal(value)
+	if err != nil {
+		return
+	}
+	if len(encoded) > 1024 {
+		encoded = append(encoded[:1024], "..."...)
+	}
+	desc, _ := m["description"].(string)
+	m["description"] = strings.TrimSpace(desc + " [Constraint: " + key + ": " + strings.ToValidUTF8(string(encoded), "") + "]")
 }
 
 func migrateConstraints(m map[string]any) {
@@ -462,6 +391,10 @@ func migrateConstraints(m map[string]any) {
 		{"exclusiveMaximum", "exclMax"},
 		{"minItems", "minItems"},
 		{"maxItems", "maxItems"},
+		{"minProperties", "minProperties"},
+		{"maxProperties", "maxProperties"},
+		{"uniqueItems", "uniqueItems"},
+		{"nullable", "nullable"},
 		{"propertyNames", "propertyNames"},
 		{"format", "format"},
 	}
@@ -478,6 +411,11 @@ func migrateConstraints(m map[string]any) {
 		desc, _ := m["description"].(string)
 		if !strings.Contains(desc, suffix) {
 			m["description"] = desc + suffix
+		}
+	}
+	for _, key := range []string{"additionalProperties", "patternProperties", "contains", "if", "then", "else", "not", "dependentSchemas", "dependentRequired"} {
+		if value, ok := m[key]; ok {
+			addConstraintHint(m, key, value)
 		}
 	}
 }

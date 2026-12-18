@@ -2,6 +2,7 @@ package admin
 
 import (
 	"log/slog"
+	"reflect"
 
 	"github.com/Wei-Shaw/sub2api/internal/handler/dto"
 	"github.com/Wei-Shaw/sub2api/internal/server/middleware"
@@ -520,6 +521,9 @@ func diffSettings(before *service.SystemSettings, after *service.SystemSettings,
 	}
 	if after.NonStreamDrainSettings != nil && (before.NonStreamDrainSettings == nil || *before.NonStreamDrainSettings != *after.NonStreamDrainSettings) {
 		changed = append(changed, "non_stream_drain_settings")
+	}
+	if after.GatewayEnhancements != nil && !reflect.DeepEqual(before.GatewayEnhancements, after.GatewayEnhancements) {
+		changed = append(changed, "gateway_enhancements")
 	}
 	for key, value := range after.ExtensionFlags {
 		if before.ExtensionFlags[key] != value {
