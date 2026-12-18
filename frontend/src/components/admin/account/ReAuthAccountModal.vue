@@ -200,8 +200,7 @@ import {
   type AuthInputMethod
 } from '@/composables/useAccountOAuth'
 import { useOpenAIOAuth } from '@/composables/useOpenAIOAuth'
-import { useBrowserIdentity } from '@/composables/useBrowserIdentity'
-import { readBrowserIdentity } from '@/utils/accountBrowserIdentity'
+import { useReauthBrowserIdentity } from '@/composables/useBrowserIdentity'
 import { useGeminiOAuth } from '@/composables/useGeminiOAuth'
 import { useAntigravityOAuth } from '@/composables/useAntigravityOAuth'
 import { useGrokOAuth } from '@/composables/useGrokOAuth'
@@ -236,11 +235,10 @@ const appStore = useAppStore()
 const { t } = useI18n()
 
 // OAuth composables
-const browserIdentity = useBrowserIdentity(() => ({ platform: props.account?.platform || '', type: props.account?.type || '', proxy_id: props.account?.proxy_id, target_account_id: props.account?.id }))
-watch(() => props.account, account => { browserIdentity.options.value = readBrowserIdentity(account?.extra) }, { immediate: true })
+const browserIdentity = useReauthBrowserIdentity(() => props.account)
 const claudeOAuth = useAccountOAuth(browserIdentity.authorize)
 const openaiOAuth = useOpenAIOAuth(browserIdentity.authorize)
-const geminiOAuth = useGeminiOAuth()
+const geminiOAuth = useGeminiOAuth(browserIdentity.authorize)
 const antigravityOAuth = useAntigravityOAuth(browserIdentity.authorize)
 const grokOAuth = useGrokOAuth(browserIdentity.authorize)
 
@@ -328,9 +326,11 @@ const canExchangeCode = computed(() => {
 })
 
 // Watchers
+watch([addMethod, geminiOAuthType], browserIdentity.clear)
 watch(
-  () => props.show,
-  (newVal) => {
+  [() => props.show, () => props.account?.id],
+  ([newVal]) => {
+    resetState()
     if (newVal && props.account) {
       // Initialize addMethod based on current account type (Claude only)
       if (
@@ -348,14 +348,13 @@ watch(
               ? 'ai_studio'
               : 'code_assist'
       }
-    } else {
-      resetState()
     }
-  }
+  },
+  { immediate: true }
 )
 
 // Methods
-const resetState = () => {
+function resetState() {
   browserIdentity.clear()
   addMethod.value = 'oauth'
   geminiOAuthType.value = 'code_assist'
@@ -368,6 +367,7 @@ const resetState = () => {
 }
 
 const handleClose = () => {
+  browserIdentity.clear()
   emit('close')
 }
 
@@ -397,6 +397,7 @@ const handleGenerateUrl = async () => {
 
 const handleExchangeCode = async () => {
   if (!props.account) return
+  const current = browserIdentity.capture()
 
   const authCode = oauthFlowRef.value?.authCode || ''
   if (!authCode.trim()) return
@@ -419,7 +420,7 @@ const handleExchangeCode = async () => {
       stateToUse,
       props.account.proxy_id
     )
-    if (!tokenInfo) return
+    if (!tokenInfo || !current()) return
 
     // Build credentials and extra info
     const credentials = oauthClient.buildCredentials(tokenInfo)
@@ -455,16 +456,15 @@ const handleExchangeCode = async () => {
       oauthType: geminiOAuthType.value,
       tierId: typeof (props.account.credentials as any)?.tier_id === 'string' ? ((props.account.credentials as any).tier_id as string) : undefined
     })
-    if (!tokenInfo) return
+    if (!tokenInfo || !current()) return
 
     const credentials = geminiOAuth.buildCredentials(tokenInfo)
 
     try {
-      await adminAPI.accounts.update(props.account.id, {
+      const updatedAccount = await applyCredentials({
         type: 'oauth',
         credentials
       })
-      const updatedAccount = await adminAPI.accounts.clearError(props.account.id)
       appStore.showSuccess(t('admin.accounts.reAuthorizedSuccess'))
       emit('reauthorized', updatedAccount)
       handleClose()
@@ -487,16 +487,15 @@ const handleExchangeCode = async () => {
       state: stateToUse,
       proxyId: props.account.proxy_id
     })
-    if (!tokenInfo) return
+    if (!tokenInfo || !current()) return
 
     const credentials = antigravityOAuth.buildCredentials(tokenInfo)
 
     try {
-      await adminAPI.accounts.update(props.account.id, {
+      const updatedAccount = await applyCredentials({
         type: 'oauth',
         credentials
       })
-      const updatedAccount = await adminAPI.accounts.clearError(props.account.id)
       appStore.showSuccess(t('admin.accounts.reAuthorizedSuccess'))
       emit('reauthorized', updatedAccount)
       handleClose()
@@ -518,7 +517,7 @@ const handleExchangeCode = async () => {
       state: stateToUse,
       proxyId: props.account.proxy_id
     })
-    if (!tokenInfo) return
+    if (!tokenInfo || !current()) return
 
     const credentials = grokOAuth.buildCredentials(tokenInfo)
     const extra = grokOAuth.buildExtraInfo(tokenInfo)
@@ -559,6 +558,7 @@ const handleExchangeCode = async () => {
         ...proxyConfig
       })
 
+      if (!current()) return
       const extra = claudeOAuth.buildExtraInfo(tokenInfo)
 
       const updatedAccount = await applyCredentials({
@@ -581,6 +581,7 @@ const handleExchangeCode = async () => {
 
 const handleCookieAuth = async (sessionKey: string) => {
   if (!props.account || isOpenAILike.value) return
+  const current = browserIdentity.capture()
 
   claudeOAuth.loading.value = true
   claudeOAuth.error.value = ''
@@ -599,6 +600,7 @@ const handleCookieAuth = async (sessionKey: string) => {
       ...proxyConfig
     })
 
+    if (!current()) return
     const extra = claudeOAuth.buildExtraInfo(tokenInfo)
 
     const updatedAccount = await applyCredentials({
@@ -641,6 +643,7 @@ const applyGrokReauthTokenInfo = async (tokenInfo: {
 /** Re-auth the existing account with one refresh token. */
 const handleValidateRefreshToken = async (refreshTokenInput: string) => {
   if (!props.account) return
+  const current = browserIdentity.capture()
   if (isGrok.value) {
     await handleGrokValidateRefreshToken(refreshTokenInput)
     return
@@ -657,7 +660,7 @@ const handleValidateRefreshToken = async (refreshTokenInput: string) => {
     openaiOAuth.error.value = ''
     try {
       const tokenInfo = await openaiOAuth.validateRefreshToken(refreshToken, props.account.proxy_id)
-      if (!tokenInfo) return
+      if (!tokenInfo || !current()) return
 
       const updatedAccount = await applyCredentials({
         type: 'oauth',
@@ -685,7 +688,7 @@ const handleValidateRefreshToken = async (refreshTokenInput: string) => {
   antigravityOAuth.error.value = ''
   try {
     const tokenInfo = await antigravityOAuth.validateRefreshToken(refreshToken, props.account.proxy_id)
-    if (!tokenInfo) return
+    if (!tokenInfo || !current()) return
 
     const updatedAccount = await applyCredentials({
       type: 'oauth',
@@ -709,6 +712,7 @@ const handleValidateRefreshToken = async (refreshTokenInput: string) => {
 /** Re-auth with a single SSO cookie → Build OAuth (not batch create). */
 const handleGrokImportSSO = async (ssoInput: string) => {
   if (!props.account || !isGrok.value) return
+  const current = browserIdentity.capture()
   const ssoToken = ssoInput
     .split('\n')
     .map((line) => line.trim())
@@ -719,7 +723,7 @@ const handleGrokImportSSO = async (ssoInput: string) => {
   grokOAuth.error.value = ''
   try {
     const tokenInfo = await grokOAuth.validateSSOToken(ssoToken, props.account.proxy_id)
-    if (!tokenInfo) return
+    if (!tokenInfo || !current()) return
     await applyGrokReauthTokenInfo(tokenInfo)
   } catch (error: any) {
     grokOAuth.error.value =
@@ -735,6 +739,7 @@ const handleGrokImportSSO = async (ssoInput: string) => {
 /** Re-auth with a single refresh token. */
 const handleGrokValidateRefreshToken = async (refreshTokenInput: string) => {
   if (!props.account || !isGrok.value) return
+  const current = browserIdentity.capture()
   const refreshToken = refreshTokenInput
     .split('\n')
     .map((line) => line.trim())
@@ -748,7 +753,7 @@ const handleGrokValidateRefreshToken = async (refreshTokenInput: string) => {
   grokOAuth.error.value = ''
   try {
     const tokenInfo = await grokOAuth.validateRefreshToken(refreshToken, props.account.proxy_id)
-    if (!tokenInfo) return
+    if (!tokenInfo || !current()) return
     await applyGrokReauthTokenInfo(tokenInfo)
   } catch (error: any) {
     grokOAuth.error.value =

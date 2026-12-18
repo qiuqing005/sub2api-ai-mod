@@ -1,7 +1,7 @@
 <template>
   <section class="min-w-0 space-y-2 text-xs leading-5 text-gray-600 dark:text-gray-300" data-testid="identity-panel">
     <div class="flex flex-wrap items-center gap-2">
-      <h3 class="text-sm font-medium text-gray-900 dark:text-gray-100">{{ zh ? '身份状态' : 'Identity status' }}</h3>
+      <h3 class="text-sm font-medium text-gray-900 dark:text-gray-100">{{ accountId ? (zh ? '身份状态' : 'Identity status') : t('admin.accounts.editor.environment') }}</h3>
       <span class="ml-auto">{{ platform }} · {{ type }}</span>
     </div>
     <dl class="grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-1">
@@ -10,7 +10,7 @@
         <span v-if="browserSupported && !browserEnabled"> · {{ state('global_off') }}</span>
       </dd>
       <dt>TLS</dt>
-      <dd>{{ tlsSupported ? onOff(tls) : state('unsupported') }}</dd>
+      <dd>{{ browserSupported ? onOff(tls) : state('unsupported') }}</dd>
       <template v-if="platform === 'openai'">
         <dt>Codex</dt>
         <dd>
@@ -93,7 +93,6 @@ import { useI18n } from 'vue-i18n'
 import Icon from '@/components/icons/Icon.vue'
 import { getAccountIdentityHealth, restoreBrowserIdentityVersion, type AccountIdentityHealth, type BrowserIdentityVersion } from '@/api/admin/accountIdentityHealth'
 import { supportsBrowserIdentity, type BrowserIdentityOptions } from '@/utils/accountBrowserIdentity'
-import { supportsAccountTLSFingerprint } from '@/utils/accountTLS'
 
 const props = defineProps<{
   accountId?: number
@@ -115,10 +114,9 @@ const props = defineProps<{
   refreshKey?: number
 }>()
 const emit = defineEmits<{ restoring: [boolean]; restored: [AccountIdentityHealth['browser']] }>()
-const { locale } = useI18n()
+const { locale, t } = useI18n()
 const zh = computed(() => (locale?.value || 'zh').startsWith('zh'))
 const browserSupported = computed(() => !props.shadow && supportsBrowserIdentity(props.platform, props.type))
-const tlsSupported = computed(() => supportsAccountTLSFingerprint(props.platform, props.type))
 const codexSupported = computed(() => props.platform === 'openai' && ['oauth', 'setup-token'].includes(props.type))
 const compressionDraft = computed(() => {
   if (!codexSupported.value || props.shadow) return state('unsupported')

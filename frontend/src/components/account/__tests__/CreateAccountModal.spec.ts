@@ -1,6 +1,9 @@
-import { defineComponent } from 'vue'
+import { defineComponent, ref } from 'vue'
+import { adminExtensionsKey, extensionValues } from '@/composables/useAdminExtensions'
 import { flushPromises, mount } from '@vue/test-utils'
 import { setDialogDraftUserIdResolver } from '@/composables/useDialogDraft'
+import { getBrowserIdentityStatus, prepareBrowserIdentity } from '@/api/admin/browserIdentity'
+import { adminAPI } from '@/api/admin'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   BUILTIN_PLATFORM_CATALOG,
@@ -73,6 +76,15 @@ vi.mock('@/api/admin', () => ({
       generateAuthUrl: vi.fn().mockResolvedValue({ auth_url: 'https://example.invalid/auth', session_id: 'test', state: 'test' }),
       refreshAntigravityToken: vi.fn().mockResolvedValue({ access_token: 'fixture-token', expires_in: 3600, project_id: 'test-project' }),
     },
+    gemini: {
+      getCapabilities: vi.fn().mockResolvedValue({ ai_studio_oauth_enabled: true }),
+      generateAuthUrl: vi.fn().mockResolvedValue({ auth_url: 'https://example.invalid/auth', session_id: 'session', state: 'state' }),
+      exchangeCode: vi.fn().mockResolvedValue({ access_token: 'fixture', extra: { unrelated: 'keep' } })
+    },
+    grok: {
+      createFromSSO: vi.fn().mockResolvedValue({ created: [{}, {}], failed: [] }),
+      refreshGrokToken: vi.fn().mockResolvedValue({ access_token: 'fixture' })
+    },
   },
 }))
 
@@ -105,8 +117,8 @@ const OAuthAuthorizationFlowStub = defineComponent({
     showCodexPatOption: Boolean,
     initialInputMethod: String,
   },
-  data: () => ({ inputMethod: 'manual' }),
-  emits: ['import-codex-session', 'import-codex-pat', 'validate-refresh-token'],
+  data: () => ({ inputMethod: 'manual', authCode: 'code', oauthState: '' }),
+  emits: ['generate-url', 'import-codex-session', 'import-codex-pat', 'validate-refresh-token', 'import-sso'],
   template: `
     <div>
       <button data-testid="import-codex-session" @click="$emit('import-codex-session', 'session-json')">session</button>
@@ -153,10 +165,11 @@ const ModelWhitelistSelectorStub = defineComponent({
   >models</button>`,
 })
 
-function mountModal(groups: any[] = []) {
+function mountModal(groups: any[] = [], auto = false) {
   return mount(CreateAccountModal, {
     props: { show: true, proxies: [], groups },
     global: {
+      provide: { [adminExtensionsKey]: ref(extensionValues({ browser_identity_cross_channel_default: auto })) },
       stubs: {
         BaseDialog: BaseDialogStub,
         OAuthAuthorizationFlow: OAuthAuthorizationFlowStub,
@@ -213,6 +226,165 @@ async function openCodexImportStep(toggleClicks = 0) {
   await wrapper.get('form#create-account-form').trigger('submit.prevent')
   return wrapper
 }
+
+describe('CreateAccountModal environment', () => {
+  beforeEach(() => {
+    vi.clearAllMocks()
+    createAccountMock.mockResolvedValue({ id: 42 })
+    vi.mocked(getBrowserIdentityStatus).mockResolvedValue({ enabled: true, templates: [], stats: {} })
+    vi.mocked(prepareBrowserIdentity).mockResolvedValue({ browser_preauth_id: 'prepared' })
+  })
+
+  afterEach(() => {
+    vi.mocked(getBrowserIdentityStatus).mockResolvedValue({ enabled: false, templates: [], stats: {} })
+  })
+
+  async function configure(platform: string) {
+    const wrapper = mountModal()
+    await selectButtonByText(wrapper, platform)
+    await flushPromises()
+    expect(wrapper.get('[data-testid="identity-panel"]').text()).toContain('admin.accounts.editor.environment')
+    const mode = wrapper.get<HTMLSelectElement>('[data-testid="browser-account-mode"] select')
+    const tls = wrapper.get('[data-testid="account-tls-toggle"]')
+    expect(mode.element.value).toBe('off')
+    expect(tls.attributes('aria-checked')).toBe('false')
+    await mode.setValue('auto')
+    await tls.trigger('click')
+    await wrapper.get('[data-tour="account-form-name"]').setValue('Environment test')
+    return wrapper
+  }
+
+  async function submit(wrapper: ReturnType<typeof mountModal>) {
+    await wrapper.get('#create-account-form').trigger('submit.prevent')
+    await flushPromises()
+    return wrapper.getComponent(OAuthAuthorizationFlowStub)
+  }
+
+  it('defaults to auto across providers, honors opt-out and never preauthorizes an API key', async () => {
+    const wrapper = mountModal([], true)
+    await flushPromises()
+    const mode = () => wrapper.get<HTMLSelectElement>('[data-testid="browser-account-mode"] select')
+    expect(mode().element.value).toBe('auto')
+    await selectButtonByText(wrapper, 'OpenAI')
+    await selectButtonByText(wrapper, 'API Key')
+    expect(wrapper.find('[data-testid="browser-account-mode"]').exists()).toBe(false)
+    await selectButtonByText(wrapper, 'OAuth')
+    await flushPromises()
+    expect(mode().element.value).toBe('auto')
+    await selectButtonByText(wrapper, 'Gemini')
+    await flushPromises()
+    expect(mode().element.value).toBe('auto')
+    await mode().setValue('off')
+    await wrapper.get('[data-tour="account-form-name"]').setValue('Opt-out')
+    await selectButtonByText(wrapper, 'Google One')
+    const flow = await submit(wrapper)
+    flow.vm.$emit('generate-url')
+    await flushPromises()
+    await selectButtonByText(wrapper, 'admin.accounts.oauth.completeAuth')
+    await flushPromises()
+    expect(prepareBrowserIdentity).not.toHaveBeenCalled()
+    expect(createAccountMock.mock.calls[0][0].extra.browser_id_mode).toBe('off')
+  })
+
+  it.each([
+    ['Google One', 'google_one', 'google_one_free'],
+    ['GCP Code Assist', 'code_assist', 'gcp_standard'],
+    ['admin.accounts.gemini.oauthType.customTitle', 'ai_studio', 'aistudio_free']
+  ])('creates a Gemini %s account with the selected profile, TLS and preauth', async (label, type, tier) => {
+    const wrapper = await configure('Gemini')
+    if (type === 'ai_studio') await selectButtonByText(wrapper, 'admin.accounts.gemini.oauthType.showAdvanced')
+    await selectButtonByText(wrapper, label)
+    expect(wrapper.find('[data-testid="create-codex-strategy"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="antigravity-identity-settings"]').exists()).toBe(false)
+    const flow = await submit(wrapper)
+    flow.vm.$emit('generate-url')
+    await flushPromises()
+    await selectButtonByText(wrapper, 'admin.accounts.oauth.completeAuth')
+    await flushPromises()
+    expect(prepareBrowserIdentity).toHaveBeenCalledTimes(1)
+    const params = { browser_preauth_id: 'prepared', oauth_type: type, tier_id: tier }
+    expect(adminAPI.gemini.generateAuthUrl).toHaveBeenCalledWith(params)
+    expect(adminAPI.gemini.exchangeCode).toHaveBeenCalledWith({
+      ...params, code: 'code', session_id: 'session', state: 'state'
+    })
+    expect(createAccountMock.mock.calls[0][0]).toMatchObject({
+      platform: 'gemini', type: 'oauth', browser_preauth_id: 'prepared',
+      extra: { enable_tls_fingerprint: true, browser_id_mode: 'auto', unrelated: 'keep' }
+    })
+    wrapper.unmount()
+  })
+
+  it('retains setup-token controls and hides both controls on key-based forms', async () => {
+    const wrapper = mountModal()
+    await wrapper.get('input[value="setup-token"]').setValue(true)
+    await flushPromises()
+    expect(wrapper.find('[data-testid="browser-account-mode"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="account-tls-toggle"]').exists()).toBe(true)
+    for (const [platform, category] of [
+      ['', 'admin.accounts.bedrockLabel'], ['', 'admin.accounts.vertexLabel'],
+      ['Gemini', 'admin.accounts.vertexLabel'], ['Gemini', 'admin.accounts.gemini.accountType.apiKeyTitle'],
+      ['OpenAI', 'admin.accounts.cpr.typeHint'], ['Antigravity', 'API Key'], ['Grok', 'API Key']
+    ]) {
+      if (platform) await selectButtonByText(wrapper, platform)
+      await selectButtonByText(wrapper, category)
+      expect(wrapper.find('[data-testid="identity-panel"]').exists()).toBe(false)
+      expect(wrapper.find('[data-testid="browser-account-mode"]').exists()).toBe(false)
+      expect(wrapper.find('[data-testid="account-tls-toggle"]').exists()).toBe(false)
+    }
+    wrapper.unmount()
+  })
+
+  it('isolates Grok refresh-token identities across failed and successful batch rows', async () => {
+    const wrapper = await configure('Grok')
+    const flow = await submit(wrapper)
+    vi.mocked(prepareBrowserIdentity).mockResolvedValueOnce({ browser_preauth_id: 'failed-row' })
+    vi.mocked(adminAPI.grok.refreshGrokToken).mockRejectedValueOnce(new Error('fixture failure'))
+    flow.vm.$emit('validate-refresh-token', 'first\nsecond')
+    await flushPromises()
+    expect(prepareBrowserIdentity).toHaveBeenCalledTimes(2)
+    expect(adminAPI.grok.refreshGrokToken).toHaveBeenLastCalledWith('second', null, { browser_preauth_id: 'prepared' })
+    expect(createAccountMock).toHaveBeenCalledTimes(1)
+    expect(createAccountMock.mock.calls[0][0]).toMatchObject({
+      platform: 'grok', type: 'oauth', browser_preauth_id: 'prepared',
+      extra: { enable_tls_fingerprint: true, browser_id_mode: 'auto' }
+    })
+    wrapper.unmount()
+  })
+
+  it('does not send implicit browser defaults when a Codex import may update existing accounts', async () => {
+    const wrapper = mountModal([], true)
+    await selectButtonByText(wrapper, 'OpenAI')
+    await flushPromises()
+    expect(wrapper.get<HTMLSelectElement>('[data-testid="browser-account-mode"] select').element.value).toBe('auto')
+    await wrapper.get('[data-tour="account-form-name"]').setValue('Mixed import')
+    const flow = await submit(wrapper)
+    importCodexSessionMock.mockResolvedValue({ created: 1, updated: 1, skipped: 0, failed: 0, warnings: [], errors: [] })
+    flow.vm.$emit('import-codex-session', 'fixture')
+    await flushPromises()
+    const request = importCodexSessionMock.mock.calls[0][0]
+    expect(request.update_existing).toBe(true)
+    expect(Object.keys(request.extra ?? {}).filter(k => k.startsWith('browser_id_'))).toEqual([])
+    wrapper.unmount()
+  })
+
+  it.each([
+    ['Grok', 'import-sso', adminAPI.grok.createFromSSO],
+    ['OpenAI', 'import-codex-session', importCodexSessionMock],
+    ['OpenAI', 'import-codex-pat', createOpenAICodexPATMock]
+  ] as const)('sends only environment options on %s %s imports', async (platform, event, request) => {
+    const wrapper = await configure(platform)
+    const flow = await submit(wrapper)
+    importCodexSessionMock.mockResolvedValue({ created: 1, updated: 0, skipped: 0, failed: 0, warnings: [], errors: [] })
+    flow.vm.$emit(event, 'fixture')
+    await flushPromises()
+    expect(request).toHaveBeenCalledTimes(1)
+    const payload = vi.mocked(request).mock.calls[0][0]
+    expect(payload.extra).toMatchObject({ enable_tls_fingerprint: true, browser_id_mode: 'auto' })
+    expect(payload).not.toHaveProperty('browser_preauth_id')
+    expect(prepareBrowserIdentity).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+})
 
 describe('CreateAccountModal OpenAI long-context billing', () => {
   it('retains Antigravity identity and TLS settings for every batch refresh-token import', async () => {
@@ -293,16 +465,26 @@ describe('CreateAccountModal OpenAI long-context billing', () => {
     }
   })
 
-  it('saves opt-in TLS configuration for OpenAI API key accounts', async () => {
+  it('discards the OAuth environment when changing to an OpenAI API key', async () => {
     const wrapper = mountModal()
     await selectButtonByText(wrapper, 'OpenAI')
+    await wrapper.get('[data-testid="account-tls-toggle"]').trigger('click')
+    await selectButtonByText(wrapper, 'API Key')
+    expect(wrapper.find('[data-testid="identity-panel"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="account-tls-toggle"]').exists()).toBe(false)
+    expect(wrapper.findComponent({ name: 'AccountBrowserIdentitySettings' }).exists()).toBe(false)
+    await selectButtonByText(wrapper, 'OAuth')
+    expect(wrapper.get('[data-testid="account-tls-toggle"]').attributes('aria-checked')).toBe('false')
     await selectButtonByText(wrapper, 'API Key')
     await wrapper.get('form#create-account-form input[type="text"]').setValue('TLS test')
     await wrapper.get('form#create-account-form input[type="password"]').setValue('test-key')
-    await wrapper.get('[data-testid="account-tls-toggle"]').trigger('click')
     await wrapper.get('form#create-account-form').trigger('submit.prevent')
     await flushPromises()
-    expect(createAccountMock.mock.calls[0]?.[0]?.extra).toMatchObject({ enable_tls_fingerprint: true })
+    const payload = createAccountMock.mock.calls[0][0]
+    expect(payload.type).toBe('apikey')
+    expect(payload).not.toHaveProperty('browser_preauth_id')
+    expect(payload.extra).not.toHaveProperty('enable_tls_fingerprint')
+    expect(payload.extra).not.toHaveProperty('browser_id_mode')
   })
 
   it('fills the name and notes from the unsaved API key and its adaptive Chat URL', async () => {

@@ -1577,7 +1577,7 @@
               <input
                 v-model.number="form.priority"
                 type="number"
-                min="1"
+                :min="form.priority === account.priority ? Math.min(1, account.priority) : 1"
                 class="input"
                 data-tour="account-form-priority"
               />
@@ -3572,7 +3572,7 @@
           </div>
         </AccountEditSection>
 
-        <AccountEditSection section="environment" :hint="environmentHint">
+        <AccountEditSection v-if="environmentSupported" section="environment" :hint="environmentHint">
           <AccountIdentityPanel v-if="show" :account-id="account.id" :platform="account.platform" :type="account.type"
             :shadow="isSparkShadow" :browser="browserIdentityOptions" :browser-enabled="extensions.browser_identity_enabled"
             :tls="tlsFingerprintEnabled" :strategy-enabled="extensions.codex_strategy_enabled" :mode="codexFingerprintMode"
@@ -3601,7 +3601,7 @@
           />
 
           <AccountBrowserIdentitySettings
-            v-if="extensions.browser_identity_enabled && !isSparkShadow && supportsBrowserIdentity(account.platform, account.type)"
+            v-if="extensions.browser_identity_enabled"
             :key="account.id"
             v-model="browserIdentityOptions"
             :account-id="account.id"
@@ -3612,7 +3612,6 @@
           >
             <template #tls="{ inline }">
               <AccountTLSSettings
-                v-if="supportsAccountTLSFingerprint(account.platform, account.type)"
                 :inline="inline"
                 v-model:enabled="tlsFingerprintEnabled"
                 v-model:profile-id="tlsFingerprintProfileId"
@@ -3621,7 +3620,7 @@
             </template>
           </AccountBrowserIdentitySettings>
           <AccountTLSSettings
-            v-else-if="supportsAccountTLSFingerprint(account.platform, account.type)"
+            v-else
             v-model:enabled="tlsFingerprintEnabled"
             v-model:profile-id="tlsFingerprintProfileId"
             :profiles="tlsFingerprintProfiles"
@@ -3818,8 +3817,7 @@ import {
 } from '@/components/account/credentialsBuilder'
 import {
   applyAccountTLSFingerprint,
-  readAccountTLSFingerprint,
-  supportsAccountTLSFingerprint
+  readAccountTLSFingerprint
 } from '@/utils/accountTLS'
 import {
   formatDateTime,
@@ -3886,6 +3884,10 @@ const selectableGroups = computed(() => {
 // Spark 影子账号(parent_account_id 非空):代理恒继承母账号,不可独立编辑(外审 B/P1),
 // 故隐藏代理选择器。
 const isSparkShadow = computed(() => props.account?.parent_account_id != null)
+const environmentSupported = computed(() => {
+  const account = props.account
+  return !!account && supportsBrowserIdentity(account.platform, account.type, account.parent_account_id)
+})
 
 const hasOpenAIExtraSettings = (account?: { platform?: string; type?: string } | null): boolean =>
   account?.platform === 'openai' &&
@@ -5018,7 +5020,7 @@ const configCheck = computed<AccountConfigCheck>(() => ({
   compactMapping: openAICompactModelMappings.value.some(row => row.from && row.to),
   textDisabled: props.account?.type === 'apikey' && !openAITextGenerationCapabilityEnabled.value,
   proxyMissing: !isSparkShadow.value && !!form.proxy_id && !props.proxies.some(p => p.id === form.proxy_id),
-  codexMode: extensions.value.codex_strategy_enabled ? codexFingerprintMode.value : undefined,
+  codexMode: extensions.value.codex_strategy_enabled && environmentSupported.value ? codexFingerprintMode.value : undefined,
   experimental: codexFingerprintConvergence.value,
   compression: extensions.value.codex_zstd_enabled && !isSparkShadow.value ? codexCompressionOverride.value : undefined,
   cliOff: !codexCLIOnlyEnabled.value, appServer: codexCLIOnlyAppServerEnabled.value
@@ -5712,7 +5714,7 @@ watch(
       syncFormFromAccount(newAccount)
       draftOwner.value = { id: newAccount.id, updated_at: newAccount.updated_at }
       draftVisible.value = true
-      loadTLSProfiles()
+      if (environmentSupported.value) loadTLSProfiles()
     }
   },
   { immediate: true }
@@ -6038,7 +6040,7 @@ function loadTempUnschedRules(credentials?: Record<string, unknown>) {
 
 // Load quota control settings from account (Anthropic OAuth/SetupToken only)
 function loadQuotaControlSettings(account: Account) {
-  browserIdentityExtra.value = (account.extra as Record<string, unknown>) || {}
+  browserIdentityExtra.value = environmentSupported.value ? (account.extra ?? {}) : {}
   browserIdentityOptions.value = readBrowserIdentity(browserIdentityExtra.value)
   // Reset all quota control state first
   windowCostEnabled.value = false
@@ -6060,9 +6062,11 @@ function loadQuotaControlSettings(account: Account) {
   customBaseUrlEnabled.value = false
   customBaseUrl.value = ''
 
-  const tlsState = readAccountTLSFingerprint(account)
-  tlsFingerprintEnabled.value = tlsState.enabled
-  tlsFingerprintProfileId.value = tlsState.profileId
+  if (environmentSupported.value) {
+    const tlsState = readAccountTLSFingerprint(account)
+    tlsFingerprintEnabled.value = tlsState.enabled
+    tlsFingerprintProfileId.value = tlsState.profileId
+  }
 
   // Remaining quota control settings only apply to Anthropic accounts
   if (account.platform !== 'anthropic') {
@@ -7115,7 +7119,7 @@ const handleSubmit = async () => {
 
       // 指纹收敛模式：默认 off（不写入）；device/session/full 是显式 opt-in，
       // 必须落键，否则管理员的选择会被后端当作"未设置"而回落到 off（#5610）。
-      if (extensions.value.codex_strategy_enabled && (props.account.type === 'oauth' || props.account.type === 'setup-token')) {
+      if (extensions.value.codex_strategy_enabled && environmentSupported.value) {
         if (codexFingerprintMode.value !== 'off') {
           newExtra.codex_fingerprint_mode = codexFingerprintMode.value
         } else {
@@ -7128,7 +7132,7 @@ const handleSubmit = async () => {
           delete newExtra.codex_experimental_fingerprint_convergence
         }
       }
-      if (props.account.type === 'oauth') {
+      if (props.account.type === 'oauth' && !isSparkShadow.value) {
         // 账号级出站 UA：留空删键，回落到全局设置
         const codexUA = codexUserAgent.value.trim()
         if (codexUA) {
@@ -7222,14 +7226,14 @@ const handleSubmit = async () => {
       updatePayload.extra = newExtra
     }
 
-    if (extensions.value.antigravity_identity_enabled && props.account.platform === 'antigravity' && props.account.type === 'oauth') {
+    if (extensions.value.antigravity_identity_enabled && environmentSupported.value && props.account.platform === 'antigravity' && props.account.type === 'oauth') {
       updatePayload.extra = applyAntigravityIdentity(
         (updatePayload.extra as Record<string, unknown>) ||
           (props.account.extra as Record<string, unknown>),
         antigravityIdentity.value
       )
     }
-    if (supportsAccountTLSFingerprint(props.account.platform, props.account.type)) {
+    if (environmentSupported.value) {
       updatePayload.extra = applyAccountTLSFingerprint(
         (updatePayload.extra as Record<string, unknown>) ||
           (props.account.extra as Record<string, unknown>) || {},
@@ -7244,13 +7248,21 @@ const handleSubmit = async () => {
         claudeCompression.value !== readClaudeCompression(props.account.extra)) {
       updatePayload.extra = applyClaudeCompression((updatePayload.extra ?? props.account.extra) as Record<string, unknown>, claudeCompression.value)
     }
-    if (extensions.value.browser_identity_enabled && !isSparkShadow.value && supportsBrowserIdentity(props.account.platform, props.account.type)) {
+    if (extensions.value.browser_identity_enabled && environmentSupported.value) {
       // Omitted browser fields retain server state, including a version restored in another editor.
       const extra = { ...((updatePayload.extra ?? props.account.extra) as Record<string, unknown>) }
       for (const key of Object.keys(extra)) if (key.startsWith('browser_id_')) delete extra[key]
       updatePayload.extra = browserDirty.value || identityUpdated.value
         ? applyBrowserIdentity({ ...extra, browser_id_mode: browserIdentityOptions.value.mode }, browserIdentityOptions.value)
         : extra
+    }
+    if (isSparkShadow.value && updatePayload.extra) {
+      // A shadow response can include its parent's projected identity. Never copy it into the shadow.
+      const extra: Record<string, unknown> = { ...updatePayload.extra }
+      for (const key of Object.keys(extra)) if (key.startsWith('browser_id_')) delete extra[key]
+      delete extra.enable_tls_fingerprint
+      delete extra.tls_fingerprint_profile_id
+      updatePayload.extra = extra
     }
     if (
       updatePayload.extra &&

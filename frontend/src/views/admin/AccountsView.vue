@@ -482,7 +482,7 @@
     </TablePageLayout>
     <CreateAccountModal :show="showCreate" :proxies="proxies" :groups="groups" @close="showCreate = false" @created="handleAccountsCreated" />
     <EditAccountModal :show="showEdit" :account="edAcc" :proxies="proxies" :groups="groups" @close="showEdit = false" @updated="handleAccountUpdated" />
-    <ReAuthAccountModal :show="showReAuth" :account="reAuthAcc" @close="closeReAuthModal" @reauthorized="handleAccountUpdated" />
+    <ReAuthAccountModal :key="reAuthAcc?.id" :show="showReAuth" :account="reAuthAcc" @close="closeReAuthModal" @reauthorized="handleAccountUpdated" />
     <AccountTestModal :show="showTest" :account="testingAcc" @close="closeTestModal" />
     <AccountStatsModal :show="showStats" :account="statsAcc" @close="closeStatsModal" />
     <ScheduledTestsPanel :show="showSchedulePanel" :account-id="scheduleAcc?.id ?? null" :model-options="scheduleModelOptions" @close="closeSchedulePanel" />
@@ -559,6 +559,7 @@ import Icon from '@/components/icons/Icon.vue'
 import ErrorPassthroughRulesModal from '@/components/admin/ErrorPassthroughRulesModal.vue'
 import TLSFingerprintProfilesModal from '@/components/admin/TLSFingerprintProfilesModal.vue'
 import { fetchAllAccountIds } from '@/utils/accountSelection'
+import { supportsBrowserIdentity } from '@/utils/accountBrowserIdentity'
 import { buildGrokUsageRefreshKey, buildAccountUsageRefreshKey, isOpenAICodexUsageAccount } from '@/utils/accountUsageRefresh'
 import { formatDateTime, formatRelativeTime } from '@/utils/format'
 import { proxyExpiryBadgeClass, proxyExpiryLabelKey } from '@/utils/proxyExpiry'
@@ -571,7 +572,7 @@ import type { Account, AccountListItem, AccountPlatform, AccountSchedulerGroupSc
 
 const { t } = useI18n()
 const appStore = useAppStore()
-provideAdminExtensions(() => appStore.showError(t('admin.settings.extensions.loadFailed')))
+const extensions = provideAdminExtensions(() => appStore.showError(t('admin.settings.extensions.loadFailed')))
 const authStore = useAuthStore()
 
 const proxies = ref<AccountProxy[]>([])
@@ -588,11 +589,15 @@ type AccountBulkEditTarget =
   | {
       mode: 'selected'
       accountIds: number[]
+      environmentEligible: boolean
+      codexStrategyEligible: boolean
       selectedPlatforms: AccountPlatform[]
       selectedTypes: AccountType[]
     }
   | {
       mode: 'filtered'
+      environmentEligible: boolean
+      codexStrategyEligible: boolean
       filters: {
         platform?: string
         type?: string
@@ -1207,6 +1212,21 @@ const {
 
 const selectingAllResults = ref(false)
 const selectedAllResultIDs = ref<Set<number> | null>(null)
+const canEditEnvironment = (row: AccountListItem) =>
+  supportsBrowserIdentity(row.platform, row.type, row.parent_account_id) && row.extra?.browser_id_handover_status !== 'pending'
+const canEditCodexStrategy = (row: AccountListItem) => row.platform === 'openai' && canEditEnvironment(row)
+// Selection survives page changes. Retain eligibility, never credentials.
+let selectedOwners = new Map<number, AccountPlatform>()
+watch([selIds, accounts], ([ids, rows]) => {
+  if (!ids.length) {
+    selectedOwners.clear()
+    return
+  }
+  for (const row of rows) {
+    if (isSelected(row.id) && canEditEnvironment(row)) selectedOwners.set(row.id, row.platform)
+    else selectedOwners.delete(row.id)
+  }
+})
 const selectionRequestVersion = ref(0)
 const allResultsSelected = computed(() => {
   const snapshot = selectedAllResultIDs.value
@@ -2197,12 +2217,18 @@ const handleSelectAllResults = async () => {
   const filters = buildBulkEditFilterSnapshot()
   selectingAllResults.value = true
   try {
+    const owners = new Map<number, AccountPlatform>()
     const ids = await fetchAllAccountIds(
-      (page, pageSize, requestFilters) => adminAPI.accounts.list(page, pageSize, requestFilters),
+      async (page, pageSize, requestFilters) => {
+        const result = await adminAPI.accounts.list(page, pageSize, requestFilters)
+        for (const row of result.items) if (canEditEnvironment(row)) owners.set(row.id, row.platform)
+        return result
+      },
       filters
     )
     if (requestVersion !== selectionRequestVersion.value) return
 
+    selectedOwners = owners
     setSelectedIds(ids)
     selectedAllResultIDs.value = new Set(ids)
   } catch (error) {
@@ -2226,6 +2252,8 @@ const openBulkEditSelected = () => {
   bulkEditTarget.value = {
     mode: 'selected',
     accountIds: [...selIds.value],
+    environmentEligible: selIds.value.some(id => selectedOwners.has(id)),
+    codexStrategyEligible: selIds.value.length > 0 && selIds.value.every(id => selectedOwners.get(id) === 'openai'),
     selectedPlatforms: [...selPlatforms.value],
     selectedTypes: [...selTypes.value]
   }
@@ -2236,14 +2264,36 @@ const openBulkEditFiltered = async () => {
   const filters = buildBulkEditFilterSnapshot()
   const preview = await adminAPI.accounts.list(1, 100, filters)
   const { selectedPlatforms, selectedTypes } = collectSelectionMetadata(preview.items)
+  const eligiblePreview = preview.items.length > 0 && preview.items.every(canEditCodexStrategy)
   bulkEditTarget.value = {
     mode: 'filtered',
     filters,
     previewCount: preview.total,
+    environmentEligible: preview.items.some(canEditEnvironment) || (preview.total > preview.items.length &&
+      (!filters.type || supportsBrowserIdentity(filters.platform || 'any', filters.type))),
+    codexStrategyEligible: eligiblePreview && preview.items.length === preview.total,
     selectedPlatforms,
     selectedTypes
   }
   showBulkEdit.value = true
+
+  // Don't infer eligibility for a whole filter from its first page. Other edits stay available.
+  const target = bulkEditTarget.value
+  if (!eligiblePreview || target.codexStrategyEligible || !extensions.value.codex_strategy_enabled) return
+  const seen = new Set(preview.items.map(row => row.id))
+  const lite = { ...filters, lite: '1', include_scheduler_score: '0' }
+  try {
+    for (let page = 2; page <= preview.pages; page++) {
+      const result = await adminAPI.accounts.list(page, preview.page_size, lite)
+      if (!showBulkEdit.value || bulkEditTarget.value !== target || result.total !== preview.total ||
+          !result.items.every(canEditCodexStrategy)) return
+      for (const row of result.items) seen.add(row.id)
+    }
+    target.codexStrategyEligible = seen.size === preview.total
+  } catch {
+    // An incomplete snapshot cannot authorize a bulk strategy change.
+    return
+  }
 }
 
 const handleBulkUpdated = () => {

@@ -72,9 +72,10 @@ func accountTLSExtraChanged(extra map[string]any) bool {
 func (r *tlsFingerprintProfileRepository) EnsureAccountProfiles(ctx context.Context) error {
 	var after int64
 	for {
-		accounts, err := r.client.Account.Query().Where(account.IDGT(after), func(s *entsql.Selector) {
-			s.Where(entsql.ExprP(s.C(account.FieldExtra) + "->>'enable_tls_fingerprint' = 'true' AND NOT EXISTS (SELECT 1 FROM tls_fingerprint_profiles p WHERE p.owner_account_id = " + s.C(account.FieldID) + " AND p.id::text = " + s.C(account.FieldExtra) + "->>'tls_fingerprint_profile_id')"))
-		}).Order(account.ByID()).Limit(100).
+		accounts, err := r.client.Account.Query().Where(account.IDGT(after),
+			account.TypeIn(service.AccountTypeOAuth, service.AccountTypeSetupToken), account.ParentAccountIDIsNil(), func(s *entsql.Selector) {
+				s.Where(entsql.ExprP(s.C(account.FieldExtra) + "->>'enable_tls_fingerprint' = 'true' AND NOT EXISTS (SELECT 1 FROM tls_fingerprint_profiles p WHERE p.owner_account_id = " + s.C(account.FieldID) + " AND p.id::text = " + s.C(account.FieldExtra) + "->>'tls_fingerprint_profile_id')"))
+			}).Order(account.ByID()).Limit(100).
 			Select(account.FieldID, account.FieldPlatform, account.FieldType, account.FieldExtra).All(ctx)
 		if err != nil {
 			return err

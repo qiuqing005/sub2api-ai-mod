@@ -26,6 +26,7 @@ import (
 	dbpredicate "github.com/Wei-Shaw/sub2api/ent/predicate"
 	dbproxy "github.com/Wei-Shaw/sub2api/ent/proxy"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/adminaccess"
+	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
 	"github.com/Wei-Shaw/sub2api/internal/service"
@@ -2972,8 +2973,21 @@ func (r *accountRepository) UpdateExtra(ctx context.Context, id int64, updates m
 		extraExpression = fableSampleExtraMergeSQL
 	}
 	if manageTLS {
-		if _, err := client.Account.Query().Where(dbaccount.IDEQ(id)).ForUpdate().Only(ctx); err != nil {
+		row, err := client.Account.Query().Where(dbaccount.IDEQ(id)).ForUpdate().Only(ctx)
+		if err != nil {
 			return err
+		}
+		if !service.BrowserIdentityEligible(accountEntityToService(row)) {
+			delete(updates, "enable_tls_fingerprint")
+			delete(updates, "tls_fingerprint_profile_id")
+			if len(updates) == 0 {
+				return nil
+			}
+			payload, err = json.Marshal(updates)
+			if err != nil {
+				return err
+			}
+			manageTLS = false
 		}
 	}
 	if clearProbeSnapshot {
@@ -3495,7 +3509,7 @@ func (r *accountRepository) BulkUpdate(ctx context.Context, ids []int64, updates
 		setClauses = append(setClauses, "extra = "+extraExpression)
 	}
 
-	if len(setClauses) == 0 && len(browserOptions) == 0 {
+	if len(setClauses) == 0 && len(browserOptions) == 0 && updates.Environment == nil {
 		return 0, nil
 	}
 
@@ -3530,11 +3544,39 @@ func (r *accountRepository) BulkUpdate(ctx context.Context, ids []int64, updates
 	}
 
 	var browserPrevious []*dbent.Account
-	if r.client != nil && (len(updates.Credentials) > 0 || len(browserOptions) > 0 || updates.Schedulable != nil || accountTLSExtraChanged(updates.Extra)) {
+	if r.client != nil && (updates.Environment != nil || len(updates.Credentials) > 0 || len(browserOptions) > 0 || updates.Schedulable != nil || accountTLSExtraChanged(updates.Extra)) {
 		var err error
 		browserPrevious, err = clientFromContext(ctx, r.client).Account.Query().Where(dbaccount.IDIn(ids...)).Order(dbaccount.ByID()).ForUpdate().All(ctx)
 		if err != nil {
 			return 0, err
+		}
+		if updates.EnvironmentTargets != nil && len(browserPrevious) != len(updates.EnvironmentTargets) {
+			return 0, service.ErrAccountNotFound
+		}
+		for _, row := range browserPrevious {
+			if updates.EnvironmentTargets != nil {
+				want, present := updates.EnvironmentTargets[row.ID]
+				if !present || want != service.BrowserEnvironmentEditable(accountEntityToService(row)) {
+					return 0, infraerrors.Conflict("ACCOUNT_ENVIRONMENT_STALE", "Account authorization changed; refresh and try again")
+				}
+			}
+			if row.Extra["browser_id_handover_status"] != "pending" {
+				continue
+			}
+			// Changing the subject or proxy would invalidate the pending claim.
+			for _, key := range []string{"access_token", "refresh_token", "chatgpt_account_id", "chatgpt_user_id", "email", "sub", "team_id"} {
+				if _, ok := updates.Credentials[key]; ok {
+					return 0, infraerrors.Conflict("ACCOUNT_HANDOVER_PENDING", "Wait for account authorization before changing credentials")
+				}
+			}
+			for _, key := range []string{"org_uuid", "account_uuid", "email_address"} {
+				if _, ok := updates.Extra[key]; ok {
+					return 0, infraerrors.Conflict("ACCOUNT_HANDOVER_PENDING", "Wait for account authorization before changing identity")
+				}
+			}
+			if updates.ProxyID != nil || len(browserOptions) > 0 || accountTLSExtraChanged(updates.Extra) {
+				return 0, infraerrors.Conflict("ACCOUNT_HANDOVER_PENDING", "Wait for account authorization before changing transport")
+			}
 		}
 	}
 	result, err := exec.ExecContext(ctx, query, args...)
@@ -3562,6 +3604,10 @@ func (r *accountRepository) BulkUpdate(ctx context.Context, ids []int64, updates
 	if rows > 0 {
 		for _, before := range browserPrevious {
 			current := accountEntityToService(before)
+			if updates.Environment != nil && !service.BrowserEnvironmentEditable(current) &&
+				len(updates.Credentials) == 0 && updates.Schedulable == nil {
+				continue
+			}
 			nextEntity, err := clientFromContext(ctx, r.client).Account.Get(ctx, before.ID)
 			if err != nil {
 				return 0, err
@@ -3573,6 +3619,7 @@ func (r *accountRepository) BulkUpdate(ctx context.Context, ids []int64, updates
 			for key, value := range browserOptions {
 				next.Extra[key] = value
 			}
+			updates.Environment.Apply(next)
 			if err := service.NormalizeBrowserIdentityRecord(service.WithBrowserIdentityEdit(ctx), current, next); err != nil {
 				return 0, err
 			}
@@ -3597,7 +3644,7 @@ func (r *accountRepository) BulkUpdate(ctx context.Context, ids []int64, updates
 		}
 	}
 	if rows > 0 && contextTx == nil {
-		shouldSync := false
+		shouldSync := updates.Environment != nil
 		if updates.Status != nil && (*updates.Status == service.StatusError || *updates.Status == service.StatusDisabled) {
 			shouldSync = true
 		}

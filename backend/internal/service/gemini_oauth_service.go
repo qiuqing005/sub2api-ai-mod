@@ -14,7 +14,6 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/geminicli"
-	"github.com/Wei-Shaw/sub2api/internal/pkg/httpclient"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 )
 
@@ -50,12 +49,13 @@ const (
 )
 
 type GeminiOAuthService struct {
-	sessionStore *geminicli.SessionStore
-	proxyRepo    ProxyRepository
-	oauthClient  GeminiOAuthClient
-	codeAssist   GeminiCliCodeAssistClient
-	driveClient  geminicli.DriveClient
-	cfg          *config.Config
+	sessionStore    *geminicli.SessionStore
+	proxyRepo       ProxyRepository
+	oauthClient     GeminiOAuthClient
+	codeAssist      GeminiCliCodeAssistClient
+	driveClient     geminicli.DriveClient
+	cfg             *config.Config
+	browserIdentity *BrowserIdentityService
 }
 
 type GeminiOAuthCapabilities struct {
@@ -78,6 +78,23 @@ func NewGeminiOAuthService(
 		driveClient:  driveClient,
 		cfg:          cfg,
 	}
+}
+
+func ProvideGeminiOAuthService(
+	proxyRepo ProxyRepository,
+	oauthClient GeminiOAuthClient,
+	codeAssist GeminiCliCodeAssistClient,
+	driveClient geminicli.DriveClient,
+	cfg *config.Config,
+	browserIdentity *BrowserIdentityService,
+) *GeminiOAuthService {
+	s := NewGeminiOAuthService(proxyRepo, oauthClient, codeAssist, driveClient, cfg)
+	s.browserIdentity = browserIdentity
+	return s
+}
+
+func (s *GeminiOAuthService) accountOperation(ctx context.Context, account *Account, proxyURL string) (context.Context, func(), error) {
+	return s.browserIdentity.nativeOAuthOperation(ctx, account, proxyURL, s.proxyRepo)
 }
 
 func (s *GeminiOAuthService) GetOAuthConfig() *GeminiOAuthCapabilities {
@@ -415,6 +432,12 @@ func (s *GeminiOAuthService) RefreshAccountGoogleOneTier(
 		proxyURL = account.Proxy.URL()
 	}
 
+	ctx, release, err := s.accountOperation(ctx, account, proxyURL)
+	if err != nil {
+		return "", nil, nil, err
+	}
+	defer release()
+
 	// 调用 Drive API
 	tierID, storageInfo, err := s.FetchGoogleOneTier(ctx, accessToken, proxyURL)
 	if err != nil {
@@ -463,7 +486,6 @@ func (s *GeminiOAuthService) ExchangeCode(ctx context.Context, input *GeminiExch
 			proxyURL = proxy.URL()
 		}
 	}
-	logger.LegacyPrintf("service.gemini_oauth", "[GeminiOAuth] ProxyURL: %s", proxyURL)
 
 	redirectURI := session.RedirectURI
 
@@ -747,12 +769,20 @@ func (s *GeminiOAuthService) RefreshAccountToken(ctx context.Context, account *A
 	}
 
 	var proxyURL string
-	if account.ProxyID != nil {
+	if account.ProxyID != nil && s.proxyRepo != nil {
 		proxy, err := s.proxyRepo.GetByID(ctx, *account.ProxyID)
 		if err == nil && proxy != nil {
 			proxyURL = proxy.URL()
 		}
 	}
+
+	// Manual, request-time and scheduled refreshes converge here. Keep the
+	// same operation through client fallback and project/tier discovery.
+	ctx, release, err := s.accountOperation(ctx, account, proxyURL)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
 
 	tokenInfo, err := s.RefreshToken(ctx, oauthType, refreshToken, proxyURL)
 	// Backward compatibility:
@@ -1039,11 +1069,7 @@ func fetchProjectIDFromResourceManager(ctx context.Context, accessToken, proxyUR
 	req.Header.Set("Authorization", "Bearer "+accessToken)
 	req.Header.Set("User-Agent", geminicli.GeminiCLIUserAgent)
 
-	client, err := httpclient.GetClient(httpclient.Options{
-		ProxyURL:           strings.TrimSpace(proxyURL),
-		Timeout:            30 * time.Second,
-		ValidateResolvedIP: true,
-	})
+	client, err := geminicli.OAuthHTTPClient(ctx, strings.TrimSpace(proxyURL), 30*time.Second, true)
 	if err != nil {
 		return "", fmt.Errorf("create http client failed: %w", err)
 	}

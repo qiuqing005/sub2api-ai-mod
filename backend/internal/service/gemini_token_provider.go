@@ -123,7 +123,12 @@ func (p *GeminiTokenProvider) GetAccessToken(ctx context.Context, account *Accou
 			}
 		}
 
-		detected, tierID, err := p.geminiOAuthService.fetchProjectID(ctx, accessToken, proxyURL)
+		operationCtx, release, err := p.geminiOAuthService.accountOperation(ctx, account, proxyURL)
+		if err != nil {
+			return "", err
+		}
+		detected, tierID, err := p.geminiOAuthService.fetchProjectID(operationCtx, accessToken, proxyURL)
+		release()
 		if err != nil {
 			log.Printf("[GeminiTokenProvider] Auto-detect project_id failed: %v, fallback to AI Studio API mode", err)
 			return accessToken, nil

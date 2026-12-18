@@ -205,7 +205,9 @@ func (s *BrowserIdentityService) identityHealth(ctx context.Context, a *Account)
 	for i, v := range result.History {
 		result.History[i].Restorable = enabled && canRestoreBrowserVersion(a, v)
 	}
-	result.TLS.ProfileID = a.GetTLSFingerprintProfileID()
+	if BrowserIdentityEligible(a) {
+		result.TLS.ProfileID = a.GetTLSFingerprintProfileID()
+	}
 	result.TLS.State = s.tlsHealthState(a)
 	if result.TLS.State != "active" && result.TLS.State != "disabled" {
 		result.Issues = append(result.Issues, "tls_"+result.TLS.State)

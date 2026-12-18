@@ -1205,12 +1205,16 @@ func TestGeminiOAuthService_RefreshAccountToken_CodeAssist_NoProjectID_FailsEmpt
 		},
 	}
 
-	svc := NewGeminiOAuthService(&mockGeminiProxyRepo{}, client, codeAssist, nil, &config.Config{})
+	// Fail Resource Manager client creation before DNS or a network dial.
+	proxy := &Proxy{ID: 1, Protocol: "invalid", Host: "offline.invalid", Port: 8080}
+	proxies := &mockGeminiProxyRepo{getByIDFunc: func(context.Context, int64) (*Proxy, error) { return proxy, nil }}
+	svc := NewGeminiOAuthService(proxies, client, codeAssist, nil, &config.Config{})
 	defer svc.Stop()
 
 	account := &Account{
 		Platform: PlatformGemini,
 		Type:     AccountTypeOAuth,
+		ProxyID:  &proxy.ID,
 		Credentials: map[string]any{
 			"refresh_token": "rt",
 			"oauth_type":    "code_assist",

@@ -31,10 +31,53 @@ func withBrowserIdentityHandover(ctx context.Context) context.Context {
 }
 
 func BrowserIdentityEligible(a *Account) bool {
-	if a == nil || a.IsShadow() {
-		return false
+	// Gate on the login method. Relay, service-account and signing-key
+	// credentials are not interactive logins, even if they mint bearer tokens.
+	return a != nil && a.Platform != "" && !a.IsShadow() && a.IsOAuth()
+}
+
+// Defaults apply once at creation. Never reinterpret an existing account's
+// settings on the request path or replace a pending authorization.
+func defaultBrowserMode(extra map[string]any) string {
+	if mode, present := extra["browser_id_mode"]; present {
+		value, _ := mode.(string)
+		return value
 	}
-	return ((a.Platform == PlatformOpenAI || a.Platform == PlatformAntigravity || a.Platform == PlatformGrok) && a.Type == AccountTypeOAuth) || (a.Platform == PlatformAnthropic && (a.Type == AccountTypeOAuth || a.Type == AccountTypeSetupToken))
+	if extensionEnabled(extBrowserAuto) && extensionEnabled(extBrowserIdentity) {
+		return "auto"
+	}
+	return ""
+}
+
+func BrowserEnvironmentEditable(a *Account) bool {
+	return BrowserIdentityEligible(a) && a.GetExtraString("browser_id_handover_status") != "pending"
+}
+
+// A cross-channel edit never copies a template, seed, cookie or TLS profile.
+// nil means keep; enabling an already configured browser keeps its preferences.
+type AccountEnvironmentPatch struct {
+	Browser *bool `json:"browser"`
+	TLS     *bool `json:"tls"`
+}
+
+func (p *AccountEnvironmentPatch) Apply(a *Account) {
+	if p == nil || !BrowserEnvironmentEditable(a) {
+		return
+	}
+	if a.Extra == nil {
+		a.Extra = make(map[string]any)
+	}
+	if p.Browser != nil {
+		mode := a.GetExtraString("browser_id_mode")
+		if !*p.Browser {
+			a.Extra["browser_id_mode"] = "off"
+		} else if mode == "" || mode == "off" {
+			a.Extra["browser_id_mode"] = "auto"
+		}
+	}
+	if p.TLS != nil {
+		a.Extra["enable_tls_fingerprint"] = *p.TLS
+	}
 }
 
 func browserAccountSubjectNamespace(a *Account) string {
@@ -42,6 +85,13 @@ func browserAccountSubjectNamespace(a *Account) string {
 		return ""
 	}
 	switch a.Platform {
+	case PlatformGemini:
+		if sub := strings.TrimSpace(a.GetCredential("sub")); sub != "" {
+			return fmt.Sprintf("gemini:sub:%q", sub)
+		}
+		if email := strings.ToLower(strings.TrimSpace(a.GetCredential("email"))); email != "" {
+			return fmt.Sprintf("gemini:email:%q", email)
+		}
 	case PlatformAntigravity:
 		if email := strings.ToLower(strings.TrimSpace(a.GetCredential("email"))); email != "" {
 			return fmt.Sprintf("antigravity:%q", email)
@@ -119,6 +169,22 @@ func NormalizeBrowserIdentityRecord(ctx context.Context, current, next *Account)
 			}
 		}
 	}
+	if !BrowserIdentityEligible(next) {
+		// A full edit or mixed bulk edit must not erase a legacy Key binding
+		// or assign a new one to an account that cannot use it.
+		for _, key := range []string{"enable_tls_fingerprint", "tls_fingerprint_profile_id"} {
+			delete(out, key)
+			if current != nil {
+				if value, ok := current.Extra[key]; ok {
+					out[key] = value
+				}
+			}
+		}
+		if current != nil && !BrowserIdentityEligible(current) {
+			next.Extra = out
+			return nil
+		}
+	}
 	if current == nil || editing {
 		for _, key := range []string{"browser_id_mode", "browser_id_template", "browser_id_lang"} {
 			if value, ok := incoming[key]; ok {
@@ -127,6 +193,9 @@ func NormalizeBrowserIdentityRecord(ctx context.Context, current, next *Account)
 				delete(out, key)
 			}
 		}
+	}
+	if current == nil && !write.Handover && BrowserEnvironmentEditable(next) && defaultBrowserMode(incoming) == "auto" {
+		out["browser_id_mode"] = "auto"
 	}
 	if write.Handover {
 		for k, v := range incoming {
@@ -241,7 +310,7 @@ func PreserveBrowserRefreshSubject(current *Account, credentials map[string]any)
 		merged = map[string]any{}
 	}
 	keys := []string{"chatgpt_account_id", "chatgpt_user_id", "sub", "team_id"}
-	if current.Platform == PlatformAntigravity {
+	if current.Platform == PlatformAntigravity || current.Platform == PlatformGemini {
 		keys = append(keys, "email")
 	}
 	for _, k := range keys {

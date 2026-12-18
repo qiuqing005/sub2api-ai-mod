@@ -7,11 +7,14 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/browserid"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/geminicli"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 
 	"github.com/imroc/req/v3"
 )
+
+const geminiTokenTimeout = 60 * time.Second
 
 type geminiOAuthClient struct {
 	tokenURL string
@@ -26,10 +29,11 @@ func NewGeminiOAuthClient(cfg *config.Config) service.GeminiOAuthClient {
 }
 
 func (c *geminiOAuthClient) ExchangeCode(ctx context.Context, oauthType, code, codeVerifier, redirectURI, proxyURL string) (*geminicli.TokenResponse, error) {
-	client, err := createGeminiReqClient(proxyURL)
+	request, cancel, err := browserid.NativeOAuthRequest(ctx, proxyURL, createGeminiReqClient, geminiTokenTimeout)
 	if err != nil {
 		return nil, fmt.Errorf("create HTTP client: %w", err)
 	}
+	defer cancel()
 
 	// Use different OAuth clients based on oauthType:
 	// - code_assist: always use built-in Gemini CLI OAuth client (public)
@@ -60,8 +64,7 @@ func (c *geminiOAuthClient) ExchangeCode(ctx context.Context, oauthType, code, c
 	formData.Set("redirect_uri", redirectURI)
 
 	var tokenResp geminicli.TokenResponse
-	resp, err := client.R().
-		SetContext(ctx).
+	resp, err := request.
 		SetFormDataFromValues(formData).
 		SetSuccessResult(&tokenResp).
 		Post(c.tokenURL)
@@ -75,10 +78,11 @@ func (c *geminiOAuthClient) ExchangeCode(ctx context.Context, oauthType, code, c
 }
 
 func (c *geminiOAuthClient) RefreshToken(ctx context.Context, oauthType, refreshToken, proxyURL string) (*geminicli.TokenResponse, error) {
-	client, err := createGeminiReqClient(proxyURL)
+	request, cancel, err := browserid.NativeOAuthRequest(ctx, proxyURL, createGeminiReqClient, geminiTokenTimeout)
 	if err != nil {
 		return nil, fmt.Errorf("create HTTP client: %w", err)
 	}
+	defer cancel()
 
 	oauthCfgInput := geminicli.OAuthConfig{
 		ClientID:     c.cfg.Gemini.OAuth.ClientID,
@@ -103,8 +107,7 @@ func (c *geminiOAuthClient) RefreshToken(ctx context.Context, oauthType, refresh
 	formData.Set("client_secret", oauthCfg.ClientSecret)
 
 	var tokenResp geminicli.TokenResponse
-	resp, err := client.R().
-		SetContext(ctx).
+	resp, err := request.
 		SetFormDataFromValues(formData).
 		SetSuccessResult(&tokenResp).
 		Post(c.tokenURL)
@@ -120,6 +123,6 @@ func (c *geminiOAuthClient) RefreshToken(ctx context.Context, oauthType, refresh
 func createGeminiReqClient(proxyURL string) (*req.Client, error) {
 	return getSharedReqClient(reqClientOptions{
 		ProxyURL: proxyURL,
-		Timeout:  60 * time.Second,
+		Timeout:  geminiTokenTimeout,
 	})
 }

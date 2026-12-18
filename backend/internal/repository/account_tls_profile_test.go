@@ -14,6 +14,76 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestBrowserIdentityPostgresCrossChannelBatch(t *testing.T) {
+	client, db, _, _, _ := browserPostgresFixture(t)
+	repo := NewAdminAccountRepository(client, db, nil)
+	ctx := t.Context()
+	rows := []*service.Account{
+		{Platform: "gemini", Type: "oauth"},
+		{Platform: "anthropic", Type: "setup-token"},
+		{Platform: "grok", Type: "oauth", Extra: map[string]any{"browser_id_mode": "custom", "browser_id_template": "ff120-macos", "browser_id_lang": "ja-JP"}},
+		{Platform: "openai", Type: "apikey"},
+	}
+	ids := []int64{}
+	for i, a := range rows {
+		a.Name, a.Status = a.Platform, service.StatusActive
+		require.NoError(t, repo.Create(ctx, a))
+		ids = append(ids, a.ID)
+		require.Positive(t, ids[i])
+	}
+	on, off := true, false
+	edit := func(browser, tls *bool) {
+		_, err := repo.BulkUpdate(ctx, ids, service.AccountBulkUpdate{
+			Environment: &service.AccountEnvironmentPatch{Browser: browser, TLS: tls},
+		})
+		require.NoError(t, err)
+	}
+	read := func(i int) *service.Account {
+		a, err := repo.GetByID(ctx, ids[i])
+		require.NoError(t, err)
+		return a
+	}
+	edit(&on, &on)
+	a, b, c, key := read(0), read(1), read(2), read(3)
+	require.Equal(t, "auto", a.GetExtraString("browser_id_mode"))
+	require.NotEmpty(t, b.GetExtraString("browser_id_seed"))
+	require.NotEqual(t, a.GetExtraString("browser_id_seed"), b.GetExtraString("browser_id_seed"))
+	require.Positive(t, a.GetTLSFingerprintProfileID())
+	require.NotEqual(t, a.GetTLSFingerprintProfileID(), b.GetTLSFingerprintProfileID())
+	require.Equal(t, "custom", c.GetExtraString("browser_id_mode"))
+	require.Equal(t, "ja-JP", c.GetExtraString("browser_id_lang"))
+	require.Equal(t, rows[2].GetExtraString("browser_id_seed"), c.GetExtraString("browser_id_seed"))
+	require.NotContains(t, key.Extra, "enable_tls_fingerprint")
+	require.NotContains(t, key.Extra, "browser_id_mode")
+	edit(&on, nil)
+	require.Equal(t, a.GetExtraString("browser_id_seed"), read(0).GetExtraString("browser_id_seed"))
+	edit(nil, &off)
+	require.False(t, read(0).IsTLSFingerprintEnabled())
+	require.Equal(t, "custom", read(2).GetExtraString("browser_id_mode"))
+	edit(&off, &on)
+	require.Equal(t, "off", read(1).GetExtraString("browser_id_mode"))
+	require.Equal(t, a.GetTLSFingerprintProfileID(), read(0).GetTLSFingerprintProfileID())
+	_, err := db.Exec(`UPDATE accounts SET extra=jsonb_set(extra,'{browser_id_handover_status}','"pending"'),schedulable=false WHERE id=$1`, a.ID)
+	require.NoError(t, err)
+	patch := &service.AccountEnvironmentPatch{Browser: &on}
+	priority := 11
+	_, err = repo.BulkUpdate(ctx, ids[:2], service.AccountBulkUpdate{Environment: patch,
+		EnvironmentTargets: map[int64]bool{a.ID: true, b.ID: true}, Priority: &priority})
+	require.Error(t, err)
+	require.NotEqual(t, priority, read(1).Priority)
+	_, err = repo.BulkUpdate(ctx, ids[:2], service.AccountBulkUpdate{Environment: patch, Credentials: map[string]any{"sub": "other"}})
+	require.Error(t, err)
+	require.Empty(t, read(1).GetCredential("sub"))
+	_, err = repo.BulkUpdate(ctx, ids[:2], service.AccountBulkUpdate{Environment: patch, Priority: &priority,
+		EnvironmentTargets: map[int64]bool{a.ID: false, b.ID: true}, Schedulable: &on})
+	require.NoError(t, err)
+	require.Equal(t, priority, read(0).Priority)
+	require.False(t, read(0).Schedulable)
+	require.Equal(t, true, read(0).Extra["browser_id_resume_schedulable"])
+	require.Equal(t, "off", read(0).GetExtraString("browser_id_mode"))
+	require.Equal(t, "auto", read(1).GetExtraString("browser_id_mode"))
+}
+
 func TestAccountTLSPostgresOwnershipAndLifecycle(t *testing.T) {
 	client, db, _, _, _ := browserPostgresFixture(t)
 	_, err := db.Exec("ALTER TABLE tls_fingerprint_profiles DROP COLUMN owner_account_id")

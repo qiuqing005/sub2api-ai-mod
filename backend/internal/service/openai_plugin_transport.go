@@ -87,6 +87,9 @@ func (s *OpenAIGatewayService) doOpenAIUpstreamRoundTrip(request *http.Request, 
 	if traced := TraceUsageConnection(observer, request); traced != request {
 		*request = *traced
 	}
+	if nativeBrowserEnabled(account) {
+		return s.browserIdentity.doNativeRequest(s.httpUpstream, request, proxyURL, account, account.Concurrency, observer)
+	}
 	if profile := s.resolveTLSProfile(account); profile != nil {
 		observeUsageIdentity(observer, account, request, "account_tls", "")
 		return s.httpUpstream.DoWithTLS(request, proxyURL, account.ID, account.Concurrency, profile)
@@ -111,6 +114,9 @@ func (s *AccountTestService) doOpenAIAccountTestUpstream(
 		if handled {
 			return response, err
 		}
+	}
+	if nativeBrowserEnabled(account) {
+		return s.browserIdentity.doNativeRequest(s.httpUpstream, request, proxyURL, account, account.Concurrency, nil)
 	}
 	if useTLSFallback || account.IsTLSFingerprintEnabled() {
 		return s.httpUpstream.DoWithTLS(

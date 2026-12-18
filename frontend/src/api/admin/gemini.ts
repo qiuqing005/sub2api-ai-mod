@@ -4,6 +4,7 @@
  */
 
 import { apiClient } from '../client'
+import { browserPreauthHeaders, type BrowserPreauthFields } from '@/utils/accountBrowserIdentity'
 
 export interface GeminiAuthUrlResponse {
   auth_url: string
@@ -16,14 +17,14 @@ export interface GeminiOAuthCapabilities {
   required_redirect_uris: string[]
 }
 
-export interface GeminiAuthUrlRequest {
+export interface GeminiAuthUrlRequest extends BrowserPreauthFields {
   proxy_id?: number
   project_id?: string
   oauth_type?: 'code_assist' | 'google_one' | 'ai_studio'
   tier_id?: string
 }
 
-export interface GeminiExchangeCodeRequest {
+export interface GeminiExchangeCodeRequest extends BrowserPreauthFields {
   session_id: string
   state: string
   code: string
@@ -51,7 +52,7 @@ export async function generateAuthUrl(
 ): Promise<GeminiAuthUrlResponse> {
   const { data } = await apiClient.post<GeminiAuthUrlResponse>(
     '/admin/gemini/oauth/auth-url',
-    payload
+    payload, browserPreauthHeaders(payload)
   )
   return data
 }
@@ -59,7 +60,7 @@ export async function generateAuthUrl(
 export async function exchangeCode(payload: GeminiExchangeCodeRequest): Promise<GeminiTokenInfo> {
   const { data } = await apiClient.post<GeminiTokenInfo>(
     '/admin/gemini/oauth/exchange-code',
-    payload
+    payload, browserPreauthHeaders(payload)
   )
   return data
 }

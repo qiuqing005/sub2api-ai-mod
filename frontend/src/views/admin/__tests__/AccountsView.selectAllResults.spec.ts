@@ -58,11 +58,17 @@ vi.mock('@/stores/auth', () => ({
   })
 }))
 
+vi.mock('@/composables/useAdminExtensions', async () => ({
+  ...await vi.importActual<typeof import('@/composables/useAdminExtensions')>('@/composables/useAdminExtensions'),
+  provideAdminExtensions: () => ({ value: { codex_strategy_enabled: true } })
+}))
+
 vi.mock('vue-i18n', async () => {
   const actual = await vi.importActual<typeof import('vue-i18n')>('vue-i18n')
   return {
     ...actual,
     useI18n: () => ({
+      locale: { value: 'zh' },
       t: (key: string) => key
     })
   }
@@ -81,7 +87,7 @@ const makeAccounts = (count: number) => Array.from({ length: count }, (_, index)
 
 const AccountBulkActionsBarStub = {
   props: ['selectedIds', 'totalResults', 'selectingAll', 'allResultsSelected'],
-  emits: ['select-all-results', 'select-page', 'clear', 'refresh-token'],
+  emits: ['select-all-results', 'select-page', 'clear', 'refresh-token', 'edit-selected', 'edit-filtered'],
   template: `
     <div>
       <span data-test="selected-count">{{ selectedIds.length }}</span>
@@ -89,6 +95,8 @@ const AccountBulkActionsBarStub = {
       <span data-test="all-results-selected">{{ String(allResultsSelected) }}</span>
       <button data-test="select-page" @click="$emit('select-page')">select page</button>
       <button data-test="select-all-results" @click="$emit('select-all-results')">select all</button>
+      <button data-test="edit-selected" @click="$emit('edit-selected')">edit selected</button>
+      <button data-test="edit-filtered" @click="$emit('edit-filtered')">edit filtered</button>
       <button data-test="clear" @click="$emit('clear')">clear</button>
       <button data-test="refresh-token" @click="$emit('refresh-token')">refresh token</button>
     </div>
@@ -128,7 +136,10 @@ const mountView = () => mount(AccountsView, {
       TLSFingerprintProfilesModal: true,
       CreateAccountModal: true,
       EditAccountModal: true,
-      BulkEditAccountModal: true,
+      BulkEditAccountModal: {
+        props: ['target'],
+        template: '<div data-test="eligible" :data-environment="target?.environmentEligible">{{ target?.codexStrategyEligible }}</div>'
+      },
       PlatformTypeBadge: true,
       AccountCapacityCell: true,
       AccountStatusIndicator: true,
@@ -191,6 +202,46 @@ describe('admin AccountsView select all filtered results', () => {
       await wrapper.get('[data-test="refresh-token"]').trigger('click')
       await flushPromises()
       expect(batchRefresh).toHaveBeenLastCalledWith(expectedIds)
+    }
+    wrapper.unmount()
+  })
+
+  it.each([
+    ['oauth', null, true], ['setup-token', null, true], ['apikey', null, false], ['oauth', 1, false]
+  ] as const)('checks off-page %s (parent %s) for selected and filtered Codex strategies', async (type, parent, eligible) => {
+    const first = { ...makeAccounts(1)[0], platform: 'openai' }
+    const last = { ...first, id: 2, type, parent_account_id: parent }
+    listAccounts.mockImplementation(async (page: number, size: number) => size === 1000
+      ? { items: [first, last], total: 2, page: 1, page_size: size, pages: 1 }
+      : { items: [page === 1 ? first : last], total: 2, page, page_size: 1, pages: 2 })
+    const wrapper = mountView()
+    await flushPromises()
+    await wrapper.get('[data-test="select-all-results"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-test="edit-selected"]').trigger('click')
+    expect(wrapper.get('[data-test="eligible"]').text()).toBe(String(eligible))
+    await wrapper.get('[data-test="edit-filtered"]').trigger('click')
+    await flushPromises()
+    expect(listAccounts).toHaveBeenCalledWith(2, 1, expect.objectContaining({ lite: '1', include_scheduler_score: '0' }))
+    expect(wrapper.get('[data-test="eligible"]').text()).toBe(String(eligible))
+    wrapper.unmount()
+  })
+
+  it('keeps the environment editor available when the only eligible login is on a later page', async () => {
+    const first = { ...makeAccounts(1)[0], type: 'apikey' }
+    const last = { ...first, id: 2, type: 'oauth', platform: 'gemini' }
+    listAccounts.mockImplementation(async (page: number, size: number) => size === 1000
+      ? { items: [first, last], total: 2, page: 1, page_size: size, pages: 1 }
+      : { items: [page === 1 ? first : last], total: 2, page, page_size: 1, pages: 2 })
+    const wrapper = mountView()
+    await flushPromises()
+    await wrapper.get('[data-test="select-all-results"]').trigger('click')
+    await flushPromises()
+    for (const mode of ['selected', 'filtered']) {
+      await wrapper.get(`[data-test="edit-${mode}"]`).trigger('click')
+      await flushPromises()
+      expect(wrapper.get('[data-test="eligible"]').attributes('data-environment')).toBe('true')
+      expect(wrapper.get('[data-test="eligible"]').text()).toBe('false')
     }
     wrapper.unmount()
   })

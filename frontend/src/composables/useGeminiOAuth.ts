@@ -3,7 +3,8 @@ import { useI18n } from 'vue-i18n'
 import { useAppStore } from '@/stores/app'
 import { adminAPI } from '@/api/admin'
 import { extractApiErrorMessage } from '@/utils/apiError'
-import type { GeminiOAuthCapabilities } from '@/api/admin/gemini'
+import type { GeminiAuthUrlRequest, GeminiExchangeCodeRequest, GeminiOAuthCapabilities } from '@/api/admin/gemini'
+import type { BrowserPreauthSource } from '@/utils/accountBrowserIdentity'
 
 export interface GeminiTokenInfo {
   access_token?: string
@@ -18,7 +19,7 @@ export interface GeminiTokenInfo {
   [key: string]: unknown
 }
 
-export function useGeminiOAuth() {
+export function useGeminiOAuth(preauth: BrowserPreauthSource = async () => ({})) {
   const appStore = useAppStore()
   const { t } = useI18n()
 
@@ -39,7 +40,7 @@ export function useGeminiOAuth() {
   const generateAuthUrl = async (
     proxyId: number | null | undefined,
     projectId?: string | null,
-    oauthType?: string,
+    oauthType?: GeminiAuthUrlRequest['oauth_type'],
     tierId?: string
   ): Promise<boolean> => {
     loading.value = true
@@ -49,7 +50,7 @@ export function useGeminiOAuth() {
     error.value = ''
 
     try {
-      const payload: Record<string, unknown> = {}
+      const payload: GeminiAuthUrlRequest = { ...await preauth() }
       if (proxyId) payload.proxy_id = proxyId
       const trimmedProjectID = projectId?.trim()
       if (trimmedProjectID) payload.project_id = trimmedProjectID
@@ -57,7 +58,7 @@ export function useGeminiOAuth() {
       const trimmedTierID = tierId?.trim()
       if (trimmedTierID) payload.tier_id = trimmedTierID
 
-      const response = await adminAPI.gemini.generateAuthUrl(payload as any)
+      const response = await adminAPI.gemini.generateAuthUrl(payload)
       authUrl.value = response.auth_url
       sessionId.value = response.session_id
       state.value = response.state
@@ -76,7 +77,7 @@ export function useGeminiOAuth() {
     sessionId: string
     state: string
     proxyId?: number | null
-    oauthType?: string
+    oauthType?: GeminiExchangeCodeRequest['oauth_type']
     tierId?: string
   }): Promise<GeminiTokenInfo | null> => {
     const code = params.code?.trim()
@@ -89,7 +90,8 @@ export function useGeminiOAuth() {
     error.value = ''
 
     try {
-      const payload: Record<string, unknown> = {
+      const payload: GeminiExchangeCodeRequest = {
+        ...await preauth(),
         session_id: params.sessionId,
         state: params.state,
         code
@@ -99,8 +101,7 @@ export function useGeminiOAuth() {
       const trimmedTierID = params.tierId?.trim()
       if (trimmedTierID) payload.tier_id = trimmedTierID
 
-      const tokenInfo = await adminAPI.gemini.exchangeCode(payload as any)
-      return tokenInfo as GeminiTokenInfo
+      return await adminAPI.gemini.exchangeCode(payload)
     } catch (err: any) {
       // Check for specific missing project_id error
       const errorMessage = err.message || err.response?.data?.message || ''

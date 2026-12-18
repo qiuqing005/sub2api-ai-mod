@@ -11,6 +11,7 @@ import (
 
 const (
 	extBrowserIdentity = "browser_identity_enabled"
+	extBrowserAuto     = "browser_identity_cross_channel_default"
 	extCodexStrategy   = "codex_strategy_enabled"
 	extAntigravity     = "antigravity_identity_enabled"
 	extCodexZstd       = "codex_zstd_enabled"
@@ -28,7 +29,7 @@ const (
 )
 
 var extensionKeys = []string{
-	extBrowserIdentity, extCodexStrategy, extAntigravity, extCodexZstd,
+	extBrowserIdentity, extBrowserAuto, extCodexStrategy, extAntigravity, extCodexZstd,
 	extClaudeGzip, extLiveUsage, extInspection,
 	extStreamBodyZstd, extStreamBodyDisk, extExportDisk, extSegmentedJSON, extSegmentedZstd, extToolMemory,
 	extSmartResources, extRustCore,
@@ -38,7 +39,7 @@ type ExtensionFlags map[string]bool
 
 func extensionDefault(key string) bool {
 	switch key {
-	case extStreamBodyZstd, extStreamBodyDisk, extExportDisk, extSegmentedJSON, extSegmentedZstd, extToolMemory,
+	case extBrowserAuto, extStreamBodyZstd, extStreamBodyDisk, extExportDisk, extSegmentedJSON, extSegmentedZstd, extToolMemory,
 		extSmartResources, extRustCore:
 		return false
 	default:

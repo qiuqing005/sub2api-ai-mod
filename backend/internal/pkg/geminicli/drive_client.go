@@ -8,8 +8,6 @@ import (
 	"net/http"
 	"strconv"
 	"time"
-
-	"github.com/Wei-Shaw/sub2api/internal/pkg/httpclient"
 )
 
 // DriveStorageInfo represents Google Drive storage quota information
@@ -42,10 +40,7 @@ func (c *driveClient) GetStorageQuota(ctx context.Context, accessToken, proxyURL
 	req.Header.Set("Authorization", "Bearer "+accessToken)
 
 	// Get HTTP client with proxy support
-	client, err := httpclient.GetClient(httpclient.Options{
-		ProxyURL: proxyURL,
-		Timeout:  10 * time.Second,
-	})
+	client, err := OAuthHTTPClient(ctx, proxyURL, 10*time.Second, false)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create HTTP client: %w", err)
 	}

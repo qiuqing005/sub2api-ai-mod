@@ -154,7 +154,7 @@ func (s *GeminiMessagesCompatService) forwardClaudeBodyAsOpenAI(
 		}
 		requestIDHeader = idHeader
 
-		resp, err = observeHTTPUpstream(c, s.httpUpstream).Do(upstreamReq, proxyURL, account.ID, account.Concurrency)
+		resp, err = s.browserIdentity.forwardNativeRequest(c, s.httpUpstream, upstreamReq, proxyURL, account)
 		if err != nil {
 			return nil, s.handleUpstreamTransportError(ctx, c, account, err)
 		}

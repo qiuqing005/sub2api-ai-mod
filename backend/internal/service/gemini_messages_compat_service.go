@@ -78,6 +78,7 @@ type GeminiMessagesCompatService struct {
 	tokenProvider             *GeminiTokenProvider
 	rateLimitService          *RateLimitService
 	httpUpstream              HTTPUpstream
+	browserIdentity           *BrowserIdentityService
 	antigravityGatewayService *AntigravityGatewayService
 	cfg                       *config.Config
 	responseHeaderFilter      *responseheaders.CompiledHeaderFilter
@@ -742,7 +743,7 @@ func (s *GeminiMessagesCompatService) Forward(ctx context.Context, c *gin.Contex
 		}
 		requestIDHeader = idHeader
 
-		resp, err = observeHTTPUpstream(c, s.httpUpstream).Do(upstreamReq, proxyURL, account.ID, account.Concurrency)
+		resp, err = s.browserIdentity.forwardNativeRequest(c, s.httpUpstream, upstreamReq, proxyURL, account)
 		if err != nil {
 			return nil, s.handleUpstreamTransportError(ctx, c, account, err)
 		}
@@ -1307,7 +1308,7 @@ func (s *GeminiMessagesCompatService) ForwardNative(ctx context.Context, c *gin.
 		}
 		requestIDHeader = idHeader
 
-		resp, err = observeHTTPUpstream(c, s.httpUpstream).Do(upstreamReq, proxyURL, account.ID, account.Concurrency)
+		resp, err = s.browserIdentity.forwardNativeRequest(c, s.httpUpstream, upstreamReq, proxyURL, account)
 		if err != nil {
 			transportErr := s.handleUpstreamTransportError(ctx, c, account, err)
 			// countTokens 不因上游链路故障而失败：本地估算兜底，不换号。

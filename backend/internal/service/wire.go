@@ -18,8 +18,9 @@ import (
 	"go.uber.org/zap"
 )
 
-func ProvideGrokOAuthService(proxyRepo ProxyRepository, oauthClient GrokOAuthClient, cfg *config.Config, redisClient *redis.Client) *GrokOAuthService {
+func ProvideGrokOAuthService(proxyRepo ProxyRepository, oauthClient GrokOAuthClient, cfg *config.Config, redisClient *redis.Client, browser *BrowserIdentityService) *GrokOAuthService {
 	svc := NewGrokOAuthService(proxyRepo, oauthClient, cfg)
+	svc.browserIdentity = browser
 	// wire.go is depguard-exempt for redis; construct the Redis session store here.
 	if redisClient != nil {
 		svc = svc.WithSessionStore(xai.NewRedisSessionStore(redisClient))
@@ -52,6 +53,7 @@ func ProvideOpenAIGatewayService(
 	settingService *SettingService,
 	userPlatformQuotaRepo UserPlatformQuotaRepository,
 	profiles *TLSFingerprintProfileService,
+	browser *BrowserIdentityService,
 ) *OpenAIGatewayService {
 	svc := NewOpenAIGatewayService(
 		accountRepo, usageLogRepo, usageBillingRepo, userRepo, userSubRepo, userGroupRateRepo,
@@ -60,6 +62,7 @@ func ProvideOpenAIGatewayService(
 		resolver, channelService, balanceNotifyService, settingService, userPlatformQuotaRepo,
 	)
 	svc.SetTLSFingerprintProfileService(profiles)
+	svc.browserIdentity = browser
 	return svc
 }
 
@@ -316,6 +319,7 @@ func ProvideAccountTestService(
 	openAIGatewayService *OpenAIGatewayService,
 	settingService *SettingService,
 	pluginManager *PluginManager,
+	browser *BrowserIdentityService,
 ) *AccountTestService {
 	service := NewAccountTestService(
 		accountRepo,
@@ -328,6 +332,7 @@ func ProvideAccountTestService(
 		tlsFPProfileService,
 	)
 	service.agentIdentityWS = openAIGatewayService
+	service.browserIdentity = browser
 	service.SetOpenAIGatewayService(openAIGatewayService)
 	service.SetSettingService(settingService)
 	service.SetPluginManager(pluginManager)
@@ -342,8 +347,10 @@ func ProvideGrokQuotaService(
 	cfg *config.Config,
 	usageLogRepo UsageLogRepository,
 	settingService *SettingService,
+	browser *BrowserIdentityService,
 ) *GrokQuotaService {
 	service := NewGrokQuotaService(accountRepo, proxyRepo, tokenProvider, httpUpstream, cfg, usageLogRepo)
+	service.browserIdentity = browser
 	service.SetSettingService(settingService)
 	return service
 }
@@ -949,7 +956,7 @@ var ProviderSet = wire.NewSet(
 	NewAnnouncementService,
 	NewTicketService,
 	NewAdminService,
-	NewGatewayService,
+	ProvideGatewayService,
 	ProvideOpenAIGatewayService,
 	ProvideImageStorageSettingService,
 	ProvideImageTaskService,
@@ -964,7 +971,7 @@ var ProviderSet = wire.NewSet(
 	ProvideOpenAIOAuthService,
 	ProvideGrokOAuthService,
 	wire.Bind(new(GrokOAuthTokenService), new(*GrokOAuthService)),
-	NewGeminiOAuthService,
+	ProvideGeminiOAuthService,
 	ProvideGeminiCachedContentService,
 	NewGeminiQuotaService,
 	NewCompositeTokenCacheInvalidator,
@@ -974,7 +981,7 @@ var ProviderSet = wire.NewSet(
 	ProvideBrowserIdentityService,
 	ProvideOAuthRefreshAPI,
 	ProvideGeminiTokenProvider,
-	NewGeminiMessagesCompatService,
+	ProvideGeminiMessagesCompatService,
 	ProvideAntigravityTokenProvider,
 	ProvideGrokTokenProvider,
 	ProvideOpenAITokenProvider,

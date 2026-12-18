@@ -3054,7 +3054,7 @@
         </div>
       </div>
 
-      <AccountIdentityPanel :platform="form.platform" :type="form.type"
+      <AccountIdentityPanel v-if="environmentSupported" :platform="form.platform" :type="form.type"
         :browser="browserIdentity.options.value" :browser-enabled="extensions.browser_identity_enabled"
         :tls="tlsFingerprintEnabled" :strategy-enabled="extensions.codex_strategy_enabled" :mode="codexFingerprintMode"
         :experimental="codexFingerprintConvergence" :zstd-enabled="extensions.codex_zstd_enabled" :compression="codexCompressionOverride"
@@ -3068,12 +3068,12 @@
         v-model="claudeCompression"
       />
       <AccountBrowserIdentitySettings
-        v-if="extensions.browser_identity_enabled && supportsBrowserIdentity(form.platform, form.type)"
+        v-if="extensions.browser_identity_enabled && environmentSupported"
         v-model="browserIdentity.options.value"
+        @update:model-value="browserTouched = true"
       >
         <template #tls="{ inline }">
           <AccountTLSSettings
-            v-if="tlsFingerprintSupported"
             :inline="inline"
             v-model:enabled="tlsFingerprintEnabled"
             v-model:profile-id="tlsFingerprintProfileId"
@@ -3082,7 +3082,7 @@
         </template>
       </AccountBrowserIdentitySettings>
       <AccountTLSSettings
-        v-else-if="tlsFingerprintSupported"
+        v-else-if="environmentSupported"
         v-model:enabled="tlsFingerprintEnabled"
         v-model:profile-id="tlsFingerprintProfileId"
         :profiles="tlsFingerprintProfiles"
@@ -4545,7 +4545,7 @@ import {
   type OpenCodeAccountMode,
   type OpenCodeGoProtocolRule
 } from '@/components/account/credentialsBuilder'
-import { applyAccountTLSFingerprint, supportsAccountTLSFingerprint } from '@/utils/accountTLS'
+import { applyAccountTLSFingerprint } from '@/utils/accountTLS'
 import { listPlatforms } from '@/constants/platformCatalog'
 import {
   formatDateTimeLocalInput,
@@ -4690,7 +4690,7 @@ const hideAccountLongContextBilling = computed(() => {
 // OAuth composables
 const oauth = useAccountOAuth(() => browserIdentity.authorize()) // For Anthropic OAuth
 const openaiOAuth = useOpenAIOAuth(() => browserIdentity.authorize()) // For OpenAI OAuth
-const geminiOAuth = useGeminiOAuth() // For Gemini OAuth
+const geminiOAuth = useGeminiOAuth(() => browserIdentity.authorize()) // For Gemini OAuth
 const antigravityOAuth = useAntigravityOAuth(() => browserIdentity.authorize()) // For Antigravity OAuth
 const grokOAuth = useGrokOAuth(() => browserIdentity.authorize()) // For Grok OAuth
 
@@ -5358,9 +5358,6 @@ const tlsFingerprintEnabled = ref(false)
 const antigravityIdentity = ref(readAntigravityIdentity())
 const tlsFingerprintProfileId = ref<number | null>(null)
 const tlsFingerprintProfiles = ref<{ id: number; name: string; owner_account_id?: number | null }[]>([])
-const tlsFingerprintSupported = computed(() =>
-  supportsAccountTLSFingerprint(form.platform, form.type)
-)
 const sessionIdMaskingEnabled = ref(false)
 const cacheTTLOverrideEnabled = ref(false)
 const cacheTTLOverrideTarget = ref<string>('5m')
@@ -5538,8 +5535,37 @@ const accountDraft = useDialogDraft({
   open: () => props.show
 })
 
-// Helper to check if current type needs OAuth flow
-const browserIdentity = useBrowserIdentity(() => ({ platform: form.platform, type: form.type, proxy_id: form.proxy_id }))
+const environmentSupported = computed(() => supportsBrowserIdentity(form.platform, form.type))
+const browserIdentity = useBrowserIdentity(() => ({
+  platform: form.platform, type: form.type, proxy_id: form.proxy_id,
+  enabled: extensions.value.browser_identity_enabled
+}))
+const browserDefault = computed(() => environmentSupported.value && extensions.value.browser_identity_enabled &&
+  extensions.value.browser_identity_cross_channel_default)
+const browserTouched = ref(false)
+const browserSelected = computed(() => environmentSupported.value && extensions.value.browser_identity_enabled && browserIdentity.options.value.mode !== 'off')
+function resetBrowserDefault() {
+  browserTouched.value = false
+  browserIdentity.reset()
+  if (browserDefault.value) browserIdentity.options.value.mode = 'auto'
+}
+watch([() => form.platform, environmentSupported], () => {
+  resetBrowserDefault()
+  tlsFingerprintEnabled.value = false
+  tlsFingerprintProfileId.value = null
+})
+watch(browserDefault, resetBrowserDefault, { immediate: true })
+watch(geminiOAuthType, browserIdentity.clear)
+
+// Server-side batch imports accept options in extra, never a shared preauth ID.
+function withEnvironment(extra?: Record<string, unknown>) {
+  if (!environmentSupported.value) return extra
+  if (tlsFingerprintEnabled.value) {
+    extra = applyAccountTLSFingerprint(extra, { enabled: true, profileId: tlsFingerprintProfileId.value })
+  }
+  if (browserSelected.value) return applyBrowserIdentity(extra, browserIdentity.options.value)
+  return browserDefault.value ? { ...extra, browser_id_mode: 'off' } : extra
+}
 
 const createWithBrowserIdentity = async (payload: CreateAccountRequest) => {
   if (extensions.value.antigravity_identity_enabled && payload.platform === 'antigravity' && payload.type === 'oauth') {
@@ -5548,10 +5574,10 @@ const createWithBrowserIdentity = async (payload: CreateAccountRequest) => {
   if (extensions.value.claude_gzip_enabled && supportsClaudeCompression(payload.platform, payload.type) && claudeCompression.value !== 'auto') {
     payload = { ...payload, extra: applyClaudeCompression(payload.extra, claudeCompression.value) }
   }
-  const input = extensions.value.browser_identity_enabled && supportsBrowserIdentity(payload.platform, payload.type) && browserIdentity.options.value.mode !== 'off'
-    ? { ...payload, ...browserIdentity.preauth.value, extra: applyBrowserIdentity(payload.extra, browserIdentity.options.value) }
-    : payload
-  const account = await adminAPI.accounts.create(input)
+  if (supportsBrowserIdentity(payload.platform, payload.type)) {
+    payload = { ...payload, ...(browserSelected.value && browserIdentity.preauth.value), extra: withEnvironment(payload.extra) }
+  }
+  const account = await adminAPI.accounts.create(payload)
   browserIdentity.clear()
   return account
 }
@@ -6156,7 +6182,7 @@ const submitCreateAccount = async (payload: CreateAccountRequest) => {
 
 // Methods
 const resetForm = () => {
-  browserIdentity.reset()
+  resetBrowserDefault()
   step.value = 1
   form.name = ''
   form.notes = ''
@@ -6404,13 +6430,20 @@ const buildOpenAIExtra = (base?: Record<string, unknown>): Record<string, unknow
   return Object.keys(extra).length > 0 ? extra : undefined
 }
 
-const buildOpenAICodexImportExtra = (): Record<string, unknown> | undefined => {
-  const extra = buildOpenAIExtra()
+const buildOpenAICodexImportExtra = (updateExisting = false): Record<string, unknown> | undefined => {
+  const extra = withEnvironment(buildOpenAIExtra())
   if (!extra) {
     return undefined
   }
   if (!openAILongContextBillingTouched.value) {
     delete extra.openai_long_context_billing_enabled
+  }
+  // The same import may create and update rows. Only the server knows
+  // which rows are new, so leave implicit defaults to its create path.
+  if (updateExisting && !browserTouched.value) {
+    delete extra.browser_id_mode
+    delete extra.browser_id_template
+    delete extra.browser_id_lang
   }
   return Object.keys(extra).length > 0 ? extra : undefined
 }
@@ -6442,22 +6475,13 @@ const buildAnthropicExtra = (base?: Record<string, unknown>): Record<string, unk
 
 // Helper function to create account with mixed channel warning handling
 const doCreateAccount = async (payload: CreateAccountRequest) => {
-  const normalizedPayload = supportsAccountTLSFingerprint(payload.platform, payload.type)
-    ? {
-        ...payload,
-        extra: applyAccountTLSFingerprint(payload.extra, {
-          enabled: tlsFingerprintEnabled.value,
-          profileId: tlsFingerprintProfileId.value
-        })
-      }
-    : payload
   const canContinue = await ensureAntigravityMixedChannelConfirmed(async () => {
-    await submitCreateAccount(normalizedPayload)
+    await submitCreateAccount(payload)
   })
   if (!canContinue) {
     return
   }
-  await submitCreateAccount(normalizedPayload)
+  await submitCreateAccount(payload)
 }
 
 // Handle mixed channel warning confirmation
@@ -6891,6 +6915,7 @@ const handleSubmit = async () => {
 
 const goBackToBasicInfo = () => {
   step.value = 1
+  browserIdentity.clear()
   oauth.resetState()
   openaiOAuth.resetState()
   geminiOAuth.resetState()
@@ -7046,6 +7071,7 @@ const handleGrokValidateRT = async (refreshTokenInput: string) => {
   try {
     for (let i = 0; i < refreshTokens.length; i++) {
       try {
+        browserIdentity.clear()
         const tokenInfo = await grokOAuth.validateRefreshToken(refreshTokens[i], form.proxy_id)
         if (!tokenInfo) {
           failedCount++
@@ -7138,6 +7164,7 @@ const handleGrokImportSSO = async (ssoInput: string) => {
   try {
     const result = await adminAPI.grok.createFromSSO({
       sso_tokens: ssoTokens,
+      extra: withEnvironment(),
       name: form.name || undefined,
       notes: form.notes || undefined,
       proxy_id: form.proxy_id,
@@ -7216,6 +7243,7 @@ const handleGrokAuthorizePassword = async (emailPasswordInput: string) => {
   try {
     for (let i = 0; i < lines.length; i++) {
       try {
+        browserIdentity.clear()
         const tokenInfo = await grokOAuth.authorizePassword(lines[i], form.proxy_id)
         if (!tokenInfo) {
           failedCount++
@@ -7450,7 +7478,7 @@ const handleOpenAIImportCodexSession = async (content: string) => {
   oauthClient.error.value = ''
 
   try {
-    const extra = buildOpenAICodexImportExtra()
+    const extra = buildOpenAICodexImportExtra(true)
     const result = await adminAPI.accounts.importCodexSession({
       content: trimmed,
       name: form.name,
@@ -7586,6 +7614,7 @@ const handleOpenAIBatchRT = async (refreshTokenInput: string, clientId?: string)
   try {
     for (let i = 0; i < refreshTokens.length; i++) {
       try {
+        browserIdentity.clear()
         const tokenInfo = await oauthClient.validateRefreshToken(
           refreshTokens[i],
           form.proxy_id,
@@ -7729,10 +7758,7 @@ const handleAntigravityValidateRT = async (refreshTokenInput: string) => {
           platform: 'antigravity',
           type: 'oauth',
           credentials,
-          extra: applyAccountTLSFingerprint(withUpstreamRequestIdHeader(buildAntigravityExtra() ?? {}), {
-            enabled: tlsFingerprintEnabled.value,
-            profileId: tlsFingerprintProfileId.value
-          }),
+          extra: withUpstreamRequestIdHeader(buildAntigravityExtra() ?? {}),
           proxy_id: form.proxy_id,
           concurrency: form.concurrency,
           load_factor: form.load_factor ?? undefined,
@@ -7949,14 +7975,6 @@ const handleAnthropicExchange = async (authCode: string) => {
       extra.user_msg_queue_mode = userMsgQueueMode.value
     }
 
-    // Add TLS fingerprint settings
-    if (tlsFingerprintEnabled.value) {
-      extra.enable_tls_fingerprint = true
-      if (tlsFingerprintProfileId.value) {
-        extra.tls_fingerprint_profile_id = tlsFingerprintProfileId.value
-      }
-    }
-
     // Add session ID masking settings
     if (sessionIdMaskingEnabled.value) {
       extra.session_id_masking_enabled = true
@@ -8035,6 +8053,7 @@ const handleCookieAuth = async (sessionKey: string) => {
 
     for (let i = 0; i < keys.length; i++) {
       try {
+        browserIdentity.clear()
         const tokenInfo = await adminAPI.accounts.exchangeCode(endpoint, {
           ...await browserIdentity.authorize(),
           session_id: '',
@@ -8073,14 +8092,6 @@ const handleCookieAuth = async (sessionKey: string) => {
         // UMQ mode（独立于 RPM）
         if (userMsgQueueMode.value) {
           extra.user_msg_queue_mode = userMsgQueueMode.value
-        }
-
-        // Add TLS fingerprint settings
-        if (tlsFingerprintEnabled.value) {
-          extra.enable_tls_fingerprint = true
-          if (tlsFingerprintProfileId.value) {
-            extra.tls_fingerprint_profile_id = tlsFingerprintProfileId.value
-          }
         }
 
         // Add session ID masking settings

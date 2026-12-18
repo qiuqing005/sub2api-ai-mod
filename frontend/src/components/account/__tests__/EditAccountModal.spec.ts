@@ -4,6 +4,7 @@ import { adminExtensionsKey, extensionValues } from '@/composables/useAdminExten
 import { flushPromises, mount } from '@vue/test-utils'
 import { setDialogDraftUserIdResolver } from '@/composables/useDialogDraft'
 import { getAccountIdentityHealth, restoreBrowserIdentityVersion, type AccountIdentityHealth } from '@/api/admin/accountIdentityHealth'
+import { getBrowserIdentityStatus } from '@/api/admin/browserIdentity'
 import {
   BUILTIN_PLATFORM_CATALOG,
   resetPlatformCatalog,
@@ -648,9 +649,78 @@ describe('EditAccountModal', () => {
 
   afterEach(() => vi.useRealTimers())
 
-  it('loads and preserves OpenAI TLS settings then clears them without losing other extra fields', async () => {
+  it('allows saving environment settings with an unchanged legacy priority of zero', async () => {
+    const account = { ...buildOpenAIOAuthParentAccount(), platform: 'gemini', priority: 0 }
+    const wrapper = mountModal(account)
+    await flushPromises()
+    const priority = wrapper.get<HTMLInputElement>('[data-tour="account-form-priority"]')
+    expect(priority.element.value).toBe('0')
+    expect(priority.element.checkValidity()).toBe(true)
+    await priority.setValue('-1')
+    expect(priority.element.checkValidity()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it.each(['gemini', 'grok'])('edits a %s OAuth profile and TLS independently of platform strategies', async platform => {
+    const account = platform === 'grok' ? buildGrokOAuthAccount() : { ...buildOpenAIOAuthParentAccount(), platform }
+    account.extra = { other_setting: 'keep', browser_id_mode: 'auto', browser_id_lang: 'ja-JP' }
+    updateAccountMock.mockReset().mockResolvedValue(account)
+    checkMixedChannelRiskMock.mockReset().mockResolvedValue({ has_risk: false })
+    vi.mocked(getBrowserIdentityStatus).mockResolvedValueOnce({ enabled: true, templates: [], stats: {} })
+    const wrapper = mountModal(account)
+    await flushPromises()
+    const section = wrapper.get('[data-account-section="environment"]')
+    expect(section.find('[data-testid="edit-codex-strategy"]').exists()).toBe(false)
+    expect(section.find('[data-testid="antigravity-identity-settings"]').exists()).toBe(false)
+    const mode = section.get<HTMLSelectElement>('[data-testid="browser-account-mode"] select')
+    expect(mode.element.value).toBe('auto')
+    await mode.setValue('custom')
+    await section.get('[data-testid="account-tls-toggle"]').trigger('click')
+    await wrapper.get('#edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+    expect(updateAccountMock.mock.calls[0][1].extra).toMatchObject({
+      other_setting: 'keep', browser_id_mode: 'custom', browser_id_lang: 'ja-JP',
+      browser_id_template: 'ff120-macos', enable_tls_fingerprint: true
+    })
+    wrapper.unmount()
+  })
+
+  it.each([
+    ['openai', 'apikey'], ['openai', 'cpr'], ['grok', 'apikey'], ['antigravity', 'upstream'],
+    ['gemini', 'apikey'], ['gemini', 'service_account'], ['anthropic', 'bedrock']
+  ])('hides the environment section for %s %s', (platform, type) => {
+    const wrapper = mountModal({ ...buildAccount(), platform, type })
+    expect(wrapper.find('[data-account-section="environment"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="identity-panel"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="account-tls-settings"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('does not rewrite hidden API key settings from flattened values or the preceding OAuth draft', async () => {
+    const account = buildAccount()
+    account.extra = {
+      enable_tls_fingerprint: false, tls_fingerprint_profile_id: 42,
+      browser_id_mode: 'custom', browser_id_template: 'legacy', browser_id_lang: 'en-GB'
+    }
+    account.enable_tls_fingerprint = true
+    account.tls_fingerprint_profile_id = 83
+    updateAccountMock.mockReset().mockResolvedValue(account)
+    checkMixedChannelRiskMock.mockReset().mockResolvedValue({ has_risk: false })
+    const wrapper = mountModal(buildOpenAISetupTokenAccount())
+    await wrapper.get('[data-testid="account-tls-toggle"]').trigger('click')
+    await wrapper.setProps({ account })
+    expect(wrapper.find('[data-account-section="environment"]').exists()).toBe(false)
+    await wrapper.get('#edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+    const payload = updateAccountMock.mock.calls[0][1]
+    expect(payload.extra).toMatchObject(account.extra)
+    expect(payload).not.toHaveProperty('browser_preauth_id')
+    wrapper.unmount()
+  })
+
+  it('loads and preserves OpenAI OAuth TLS settings then clears them without losing other extra fields', async () => {
     const account = {
-      ...buildAccount(),
+      ...buildOpenAIOAuthParentAccount(),
       enable_tls_fingerprint: true,
       tls_fingerprint_profile_id: -1,
       extra: { custom_test: 'keep', enable_tls_fingerprint: true, tls_fingerprint_profile_id: -1 }
@@ -671,7 +741,7 @@ describe('EditAccountModal', () => {
     expect(extra).not.toHaveProperty('enable_tls_fingerprint')
     expect(extra).not.toHaveProperty('tls_fingerprint_profile_id')
     await wrapper.setProps({ account: buildAccount() })
-    expect(settings.props('enabled')).toBe(false)
+    expect(wrapper.findComponent({ name: 'AccountTLSSettings' }).exists()).toBe(false)
   })
 
   it('uses the saved connection until the administrator changes the upstream', async () => {
@@ -1733,6 +1803,10 @@ describe('EditAccountModal', () => {
   it('only submits model mapping credentials when saving an OpenAI spark shadow account', async () => {
     authIsSimpleMode.value = false
     const account = buildOpenAISparkShadowAccount()
+    account.extra = {
+      browser_id_gen: 5, browser_id_mode: 'auto', browser_id_template: 'parent',
+      enable_tls_fingerprint: true, tls_fingerprint_profile_id: 19, unrelated: 7
+    }
     updateAccountMock.mockReset()
     checkMixedChannelRiskMock.mockReset()
     checkMixedChannelRiskMock.mockResolvedValue({ has_risk: false })
@@ -1740,12 +1814,15 @@ describe('EditAccountModal', () => {
 
     const wrapper = mountModal(account)
 
+    expect(wrapper.find('[data-account-section="environment"]').exists()).toBe(false)
     await wrapper.get('[data-testid="set-shadow-group"]').trigger('click')
     await wrapper.get('form#edit-account-form').trigger('submit.prevent')
 
     expect(updateAccountMock).toHaveBeenCalledTimes(1)
     const payload = updateAccountMock.mock.calls[0]?.[1]
     expect(payload?.group_ids).toEqual([7])
+    expect(payload.extra.unrelated).toBe(7)
+    expect(Object.keys(payload.extra).filter(key => key.startsWith('browser_id_') || key.includes('tls_fingerprint'))).toEqual([])
     expect(payload?.credentials).toEqual({
       model_mapping: {
         'gpt-5.3-codex-spark': 'gpt-5.3-codex-spark'

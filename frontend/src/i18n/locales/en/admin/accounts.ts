@@ -94,7 +94,7 @@ export default {
         proxy: 'Proxy',
         tools: 'Tools',
         images: 'Images',
-        environment: 'Environment',
+        environment: 'Environment simulation',
         groups: 'Groups',
         extension: 'Extension',
         expand: 'Expand all',
@@ -614,6 +614,9 @@ export default {
         partialSuccess: 'Partially completed: {success} succeeded, {failed} failed'
       },
       bulkEdit: {
+        crossChannel: 'Across providers',
+        environmentScope: 'OAuth and setup-token owners only. Active templates are preserved. Pending handovers are skipped.',
+        environmentSkipped: 'Environment changes skipped {count} ineligible or pending accounts',
         title: 'Bulk Edit Accounts',
         selectionInfo:
           '{count} account(s) selected. Only checked or filled fields will be updated; others stay unchanged.',

@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"log"
 	"log/slog"
+	"maps"
 	"net/http"
 	"sort"
 	"strconv"
@@ -168,21 +169,22 @@ type UpdateAccountRequest struct {
 
 // BulkUpdateAccountsRequest represents the payload for bulk editing accounts
 type BulkUpdateAccountsRequest struct {
-	AccountIDs              []int64                   `json:"account_ids"`
-	Filters                 *BulkUpdateAccountFilters `json:"filters"`
-	Name                    string                    `json:"name"`
-	ProxyID                 *int64                    `json:"proxy_id"`
-	Concurrency             *int                      `json:"concurrency"`
-	Priority                *int                      `json:"priority"`
-	RateMultiplier          *float64                  `json:"rate_multiplier"`
-	LoadFactor              *int                      `json:"load_factor"`
-	Status                  string                    `json:"status" binding:"omitempty,oneof=active inactive error"`
-	Schedulable             *bool                     `json:"schedulable"`
-	GroupIDs                *[]int64                  `json:"group_ids"`
-	Credentials             map[string]any            `json:"credentials"`
-	Extra                   map[string]any            `json:"extra"`
-	ProbeEnabled            *bool                     `json:"upstream_billing_probe_enabled"`
-	ConfirmMixedChannelRisk *bool                     `json:"confirm_mixed_channel_risk"` // 用户确认混合渠道风险
+	Environment             *service.AccountEnvironmentPatch `json:"environment"`
+	AccountIDs              []int64                          `json:"account_ids"`
+	Filters                 *BulkUpdateAccountFilters        `json:"filters"`
+	Name                    string                           `json:"name"`
+	ProxyID                 *int64                           `json:"proxy_id"`
+	Concurrency             *int                             `json:"concurrency"`
+	Priority                *int                             `json:"priority"`
+	RateMultiplier          *float64                         `json:"rate_multiplier"`
+	LoadFactor              *int                             `json:"load_factor"`
+	Status                  string                           `json:"status" binding:"omitempty,oneof=active inactive error"`
+	Schedulable             *bool                            `json:"schedulable"`
+	GroupIDs                *[]int64                         `json:"group_ids"`
+	Credentials             map[string]any                   `json:"credentials"`
+	Extra                   map[string]any                   `json:"extra"`
+	ProbeEnabled            *bool                            `json:"upstream_billing_probe_enabled"`
+	ConfirmMixedChannelRisk *bool                            `json:"confirm_mixed_channel_risk"` // 用户确认混合渠道风险
 }
 
 type BulkUpdateAccountFilters struct {
@@ -1665,7 +1667,20 @@ func (h *AccountHandler) ApplyOAuthCredentials(c *gin.Context) {
 	// Re-auth only returns authentication fields. Preserve account configuration
 	// stored alongside them (for example model_mapping), while allowing the new
 	// OAuth values to replace their existing counterparts.
-	req.Credentials = service.MergeCredentials(existing.Credentials, req.Credentials)
+	previous := existing.Credentials
+	if existing.Platform == service.PlatformGemini {
+		// A code exchange, unlike a refresh, can change the Google account.
+		// Missing subject claims must not be inferred from the previous login.
+		for _, key := range []string{"access_token", "refresh_token"} {
+			if value, _ := req.Credentials[key].(string); value != "" && value != existing.GetCredential(key) {
+				previous = maps.Clone(previous)
+				delete(previous, "sub")
+				delete(previous, "email")
+				break
+			}
+		}
+	}
+	req.Credentials = service.MergeCredentials(previous, req.Credentials)
 	// Drop SSO/password residue; re-auth must leave only OAuth tokens on disk.
 	req.Credentials = service.SanitizeStoredCredentials(existing.Platform, req.Credentials)
 
@@ -2362,7 +2377,7 @@ func (h *AccountHandler) BulkUpdate(c *gin.Context) {
 	// 确定是否跳过混合渠道检查
 	skipCheck := req.ConfirmMixedChannelRisk != nil && *req.ConfirmMixedChannelRisk
 
-	hasUpdates := req.Name != "" ||
+	hasUpdates := req.Environment != nil || req.Name != "" ||
 		req.ProxyID != nil ||
 		req.Concurrency != nil ||
 		req.Priority != nil ||
@@ -2381,6 +2396,7 @@ func (h *AccountHandler) BulkUpdate(c *gin.Context) {
 	}
 
 	result, err := h.adminService.BulkUpdateAccounts(c.Request.Context(), &service.BulkUpdateAccountsInput{
+		Environment:           req.Environment,
 		AccountIDs:            req.AccountIDs,
 		Filters:               toServiceBulkUpdateAccountFilters(req.Filters),
 		Name:                  req.Name,

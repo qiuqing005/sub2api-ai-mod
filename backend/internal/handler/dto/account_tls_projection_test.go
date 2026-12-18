@@ -20,13 +20,16 @@ func TestAccountTLSProjection(t *testing.T) {
 	}{
 		{"antigravity_oauth", "antigravity", "oauth", true, 71, true},
 		{"openai_oauth", "openai", "oauth", true, 72, true},
-		{"openai_apikey", "openai", "apikey", true, 73, true},
+		{"openai_apikey", "openai", "apikey", true, 73, false},
 		{"anthropic_oauth", "anthropic", "oauth", true, 74, true},
 		{"anthropic_setup", "anthropic", "setup-token", true, 75, true},
 		{"legacy_default_profile", "antigravity", "oauth", true, -1, true},
 		{"disabled", "antigravity", "oauth", false, 0, false},
 		{"unsupported_upstream", "antigravity", "upstream", true, 76, false},
-		{"unsupported_platform", "gemini", "oauth", true, 77, false},
+		{"gemini_oauth", "gemini", "oauth", true, 77, true},
+		{"grok_oauth", "grok", "oauth", true, 78, true},
+		{"gemini_key", "gemini", "apikey", true, 79, false},
+		{"openai_relay", "openai", "cpr", true, 80, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			src := &service.Account{
@@ -49,6 +52,7 @@ func TestAccountTLSProjection(t *testing.T) {
 						require.Equal(t, float64(tc.profileID), body["tls_fingerprint_profile_id"])
 					} else {
 						require.NotEqual(t, true, body["enable_tls_fingerprint"])
+						require.Empty(t, body["tls_fingerprint_profile_id"])
 					}
 				})
 			}

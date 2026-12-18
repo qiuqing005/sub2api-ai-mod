@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { applyAccountTLSFingerprint, readAccountTLSFingerprint, supportsAccountTLSFingerprint } from '../accountTLS'
+import { supportsBrowserIdentity } from '../accountBrowserIdentity'
 
 describe('account TLS configuration', () => {
   it('reads stored TLS settings when older API projections omit the flattened fields', () => {
@@ -11,19 +12,19 @@ describe('account TLS configuration', () => {
       .toEqual({ enabled: false, profileId: null })
   })
 
-  it('supports OpenAI and Anthropic OAuth without enabling other platforms', () => {
-    for (const type of ['oauth', 'apikey', 'setup-token']) {
-      expect(supportsAccountTLSFingerprint('openai', type)).toBe(true)
+  it.each(['openai', 'anthropic', 'antigravity', 'gemini', 'grok', 'new-provider'])(
+    'only allows OAuth credential owners to configure browser and TLS on %s', platform => {
+      for (const supports of [supportsAccountTLSFingerprint, supportsBrowserIdentity]) {
+        for (const type of ['oauth', 'setup-token']) {
+          expect(supports(platform, type)).toBe(true)
+          expect(supports(platform, type, 42)).toBe(false)
+        }
+        for (const type of ['apikey', 'upstream', 'cpr', 'service_account', 'bedrock', '']) {
+          expect(supports(platform, type)).toBe(false)
+        }
+      }
     }
-    expect(supportsAccountTLSFingerprint('anthropic', 'oauth')).toBe(true)
-    expect(supportsAccountTLSFingerprint('anthropic', 'setup-token')).toBe(true)
-    expect(supportsAccountTLSFingerprint('anthropic', 'apikey')).toBe(false)
-    expect(supportsAccountTLSFingerprint('gemini', 'oauth')).toBe(false)
-    expect(supportsAccountTLSFingerprint('antigravity', 'oauth')).toBe(true)
-    expect(supportsAccountTLSFingerprint('antigravity', 'upstream')).toBe(false)
-    expect(supportsAccountTLSFingerprint('antigravity', 'apikey')).toBe(false)
-    expect(supportsAccountTLSFingerprint('grok', 'oauth')).toBe(false)
-  })
+  )
 
   it('preserves stable assignment and clears only TLS fields', () => {
     const base = { custom: 42, enable_tls_fingerprint: true, tls_fingerprint_profile_id: 7 }

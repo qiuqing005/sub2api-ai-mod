@@ -1,4 +1,4 @@
-import type { AccountPlatform, AccountType } from '@/types'
+export { supportsBrowserIdentity as supportsAccountTLSFingerprint } from './accountBrowserIdentity'
 
 export interface AccountTLSState {
   enabled: boolean
@@ -9,19 +9,6 @@ export interface TLSFingerprintProfile {
   id: number
   name: string
   owner_account_id?: number | null
-}
-
-export function supportsAccountTLSFingerprint(
-  platform: AccountPlatform | string,
-  type: AccountType | string
-): boolean {
-  return (
-    platform === 'openai'
-  ) || (
-    platform === 'anthropic' && (type === 'oauth' || type === 'setup-token')
-  ) || (
-    platform === 'antigravity' && type === 'oauth'
-  )
 }
 
 export function applyAccountTLSFingerprint(

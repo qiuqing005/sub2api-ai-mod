@@ -40,7 +40,7 @@ func TestTLSFingerprintProfileStableAccountAssignment(t *testing.T) {
 func TestTLSFingerprintProfileExplicitDefaultAndDisabled(t *testing.T) {
 	service := &TLSFingerprintProfileService{}
 	service.setLocalCache([]*model.TLSFingerprintProfile{{ID: 7, Name: "chosen"}})
-	account := &Account{Platform: PlatformOpenAI,
+	account := &Account{Platform: PlatformOpenAI, Type: AccountTypeOAuth,
 		Extra: map[string]any{"enable_tls_fingerprint": true, "tls_fingerprint_profile_id": 7}}
 	require.Equal(t, "chosen", service.ResolveTLSProfile(account).Name)
 	account.Extra["tls_fingerprint_profile_id"] = 0

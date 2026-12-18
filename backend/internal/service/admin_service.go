@@ -474,6 +474,7 @@ type UpdateAccountInput struct {
 
 // BulkUpdateAccountsInput describes the payload for bulk updating accounts.
 type BulkUpdateAccountsInput struct {
+	Environment    *AccountEnvironmentPatch
 	AccountIDs     []int64
 	Filters        *BulkUpdateAccountFilters
 	Name           string
@@ -540,6 +541,7 @@ type UserGroupRPMStatus struct {
 
 // BulkUpdateAccountsResult is the aggregated response for bulk updates.
 type BulkUpdateAccountsResult struct {
+	EnvironmentSkipped        int                       `json:"environment_skipped,omitempty"`
 	Success                   int                       `json:"success"`
 	Failed                    int                       `json:"failed"`
 	SuccessIDs                []int64                   `json:"success_ids"`

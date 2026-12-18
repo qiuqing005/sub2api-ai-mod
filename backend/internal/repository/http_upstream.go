@@ -28,6 +28,7 @@ import (
 	"golang.org/x/net/http2"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/browserid"
 	pkghttputil "github.com/Wei-Shaw/sub2api/internal/pkg/httputil"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/proxyurl"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/proxyutil"
@@ -218,10 +219,7 @@ func (s *httpUpstreamService) Do(req *http.Request, proxyURL string, accountID i
 	}
 
 	// 执行请求（按配置对上游 JSON 请求体做 gzip 压缩）
-	client := s.httpClientForUpstreamRequest(entry.client, req)
-	client = s.httpClientWithGzip(client)
-	client = httpClientWithGrokAccessDeniedFallback(client)
-	resp, err := doUpstreamRequest(client, req, s.upstreamDrainTimeout())
+	resp, err := s.sendWithPolicies(entry.client, req)
 	if err != nil {
 		s.recordOpenAIHTTP2Failure(profile, entry.protocolMode, entry.proxyKey, err)
 		// 请求失败，立即减少计数
@@ -277,10 +275,7 @@ func (s *httpUpstreamService) DoWithTLS(req *http.Request, proxyURL string, acco
 		return nil, err
 	}
 
-	client := s.httpClientForUpstreamRequest(entry.client, req)
-	client = s.httpClientWithGzip(client)
-	client = httpClientWithGrokAccessDeniedFallback(client)
-	resp, err := doUpstreamRequest(client, req, s.upstreamDrainTimeout())
+	resp, err := s.sendWithPolicies(entry.client, req)
 	if err != nil {
 		atomic.AddInt64(&entry.inFlight, -1)
 		atomic.StoreInt64(&entry.lastUsed, time.Now().UnixNano())
@@ -294,6 +289,33 @@ func (s *httpUpstreamService) DoWithTLS(req *http.Request, proxyURL string, acco
 	})
 
 	return resp, nil
+}
+
+func (s *httpUpstreamService) sendWithPolicies(client *http.Client, req *http.Request) (*http.Response, error) {
+	client = s.httpClientForUpstreamRequest(client, req)
+	client = s.httpClientWithGzip(client)
+	client = httpClientWithGrokAccessDeniedFallback(client)
+	return doUpstreamRequest(client, req, s.upstreamDrainTimeout())
+}
+
+func (s *httpUpstreamService) BrowserHeaderTimeout(req *http.Request) time.Duration {
+	return s.applyProfilePoolSettings(defaultPoolSettings(s.cfg), service.HTTPUpstreamProfileFromContext(req.Context())).responseHeaderTimeout
+}
+
+func (s *httpUpstreamService) DoWithBrowser(req *http.Request, id int64) (*http.Response, error) {
+	lease := browserid.Operation(req.Context())
+	if lease == nil || lease.Client == nil || id <= 0 || lease.Identity.AccountID != id || lease.Identity.PreAuthID != "" {
+		return nil, browserid.ErrRetiredIdentity
+	}
+	applyGrokCLIProxyHeaders(req)
+	if err := s.validateRequestHost(req); err != nil {
+		return nil, err
+	}
+	client := &http.Client{Transport: lease.Client.GetTransport()}
+	if s.shouldValidateResolvedIP() {
+		client.CheckRedirect = s.redirectChecker
+	}
+	return s.sendWithPolicies(client, req)
 }
 
 func (s *httpUpstreamService) upstreamDrainTimeout() time.Duration {

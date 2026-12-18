@@ -295,9 +295,7 @@ func AccountFromServiceShallow(a *service.Account) *Account {
 		QuotaDimension:          a.QuotaDimension,
 	}
 
-	// TLS identity is shared by these platforms, unlike Anthropic quota settings.
-	if a.Platform == service.PlatformOpenAI || a.IsAnthropicOAuthOrSetupToken() ||
-		(a.Platform == service.PlatformAntigravity && a.Type == service.AccountTypeOAuth) {
+	if service.BrowserIdentityEligible(a) {
 		if a.IsTLSFingerprintEnabled() {
 			enabled := true
 			out.EnableTLSFingerprint = &enabled

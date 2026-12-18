@@ -16,10 +16,11 @@ import (
 const grokDefaultAccessTokenTTL = 6 * time.Hour
 
 type GrokOAuthService struct {
-	sessionStore *xai.SessionStore
-	proxyRepo    ProxyRepository
-	oauthClient  GrokOAuthClient
-	config       *config.Config
+	browserIdentity *BrowserIdentityService
+	sessionStore    *xai.SessionStore
+	proxyRepo       ProxyRepository
+	oauthClient     GrokOAuthClient
+	config          *config.Config
 }
 
 func NewGrokOAuthService(proxyRepo ProxyRepository, oauthClient GrokOAuthClient, configs ...*config.Config) *GrokOAuthService {
@@ -264,6 +265,40 @@ func (s *GrokOAuthService) ConvertFromSSO(ctx context.Context, ssoToken string, 
 	return s.ValidateSSOToken(ctx, ssoToken, proxyID)
 }
 
+// A batch has no single authorization context: each row owns its own
+// preauthorization and only the matching credentials can claim it.
+func (s *GrokOAuthService) ConvertSSOForImport(ctx context.Context, token, operator string, proxyID *int64, extra map[string]any) (*GrokTokenInfo, string, error) {
+	mode := defaultBrowserMode(extra)
+	if mode == "" || mode == "off" {
+		info, err := s.ConvertFromSSO(ctx, token, proxyID)
+		return info, "", err
+	}
+	if s.browserIdentity == nil || operator == "" {
+		return nil, "", ErrBrowserPreauthMismatch
+	}
+	template, _ := extra["browser_id_template"].(string)
+	language, _ := extra["browser_id_lang"].(string)
+	id, err := s.browserIdentity.Prepare(ctx, operator, BrowserPreauthInput{
+		Platform: PlatformGrok, ProxyID: proxyID, Mode: mode, Template: template, Language: language,
+	})
+	if err != nil {
+		return nil, "", err
+	}
+	op, release, err := s.browserIdentity.BeginPreauth(ctx, id, operator, PlatformGrok, proxyID)
+	if err != nil {
+		return nil, "", err
+	}
+	defer release()
+	info, err := s.ConvertFromSSO(op, token, proxyID)
+	if err != nil {
+		return nil, "", err
+	}
+	if err := s.browserIdentity.RecordAuthorization(op, id, operator, PlatformGrok, proxyID, s.BuildAccountCredentials(info)); err != nil {
+		return nil, "", err
+	}
+	return info, id, nil
+}
+
 // AuthorizePassword logs in with email/password, converts the resulting SSO cookie
 // to Build OAuth, and returns OAuth tokens only. Password and raw SSO are never persisted.
 func (s *GrokOAuthService) AuthorizePassword(ctx context.Context, email, password string, proxyID *int64) (*GrokTokenInfo, error) {
@@ -326,6 +361,11 @@ func (s *GrokOAuthService) RefreshAccountToken(ctx context.Context, account *Acc
 	}
 
 	clientID := account.GetCredential("client_id")
+	ctx, release, err := s.browserIdentity.nativeOAuthOperation(ctx, account, proxyURL, s.proxyRepo)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
 	tokenInfo, err := s.RefreshToken(ctx, refreshToken, proxyURL, clientID)
 	if err != nil {
 		return nil, err

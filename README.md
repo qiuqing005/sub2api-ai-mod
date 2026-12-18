@@ -6,19 +6,19 @@
 
 多平台 AI 网关 · 混合分组 · 实时请求 · 额度与计费
 
-**[下载 v0.2.30-q1](https://github.com/qiuqing005/sub2api-ai-mod/releases/tag/v0.2.30-q1)** · [完整功能清单](docs/FORK-FEATURES.md) · [移植与参考项目](docs/FORK-SOURCES.md)
+**[下载 v0.2.30-q2](https://github.com/qiuqing005/sub2api-ai-mod/releases/tag/v0.2.30-q2)** · [完整功能清单](docs/FORK-FEATURES.md) · [移植与参考项目](docs/FORK-SOURCES.md)
 
 </div>
 
 基于 [Wei-Shaw/sub2api](https://github.com/Wei-Shaw/sub2api) `v0.2.30` 的社区二改版，使用 AI 辅助开发。
 
-## v0.2.30-q1 更新
+## v0.2.30-q2 更新
 
-- **使用记录** 支持自定义显示参数、缓存命中率和资源快照。点开单次请求可查看首字耗时瀑布图、重试、缓存和结算明细。
-- **账号管理** 新增配置冲突提示、模板差异预览、近 24 小时性能对照、额度异常提示和身份档案版本恢复。
-- **请求处理** 支持按资源压力调整压缩、同账号重试复用压缩结果、优化命中率统计和非流式断连续跑设置。
+- **新账号** 在「系统设置 → 扩展功能 → 账号身份」中，可为所有渠道的 OAuth 和 Setup Token 主账号默认自动绑定浏览器档案。默认关闭，单账号设置优先。
+- **已有账号** 在「账号管理 → 批量编辑 → 环境模拟」中，跨渠道分别设置浏览器档案和 TLS。可按选中项或筛选结果应用，开启时保留已有自定义模板。
+- **Gemini、Grok** 扩展授权、续期和请求链路的账号隔离，修复切换账号后迟到的授权结果可能错绑的问题。
 
-首次启动自动为结算表增加可空字段 `partial_delivery`。升级前请备份数据库和配置，旧记录缺少结算依据时显示待核对。
+密钥、中继、服务账号和影子账号不参与。由 q1 升级无新增数据库迁移，不自动改动已有账号。
 
 ## 内存和 CPU 占用优化
 
@@ -100,13 +100,13 @@ q6 使用 Linux AMD64 混合构建，开启 JSON 分段转发、Zstd 分段压�
 
 | `uname -m` | 安装包 |
 | --- | --- |
-| `x86_64` | [Linux AMD64 · Intel / AMD](https://github.com/qiuqing005/sub2api-ai-mod/releases/download/v0.2.30-q1/sub2api_0.2.30-q1_linux_amd64.tar.gz) |
-| `aarch64` | [Linux ARM64](https://github.com/qiuqing005/sub2api-ai-mod/releases/download/v0.2.30-q1/sub2api_0.2.30-q1_linux_arm64.tar.gz) |
+| `x86_64` | [Linux AMD64 · Intel / AMD](https://github.com/qiuqing005/sub2api-ai-mod/releases/download/v0.2.30-q2/sub2api_0.2.30-q2_linux_amd64.tar.gz) |
+| `aarch64` | [Linux ARM64](https://github.com/qiuqing005/sub2api-ai-mod/releases/download/v0.2.30-q2/sub2api_0.2.30-q2_linux_arm64.tar.gz) |
 
 安装包已内嵌管理界面，另需 **PostgreSQL 和 Redis**。在空目录解压对应架构的安装包并启动。以下以 AMD64 为例。
 
 ```bash
-tar -xzf sub2api_0.2.30-q1_linux_amd64.tar.gz
+tar -xzf sub2api_0.2.30-q2_linux_amd64.tar.gz
 SERVER_HOST=127.0.0.1 SERVER_PORT=8080 ./sub2api
 ```
 
@@ -116,15 +116,15 @@ SERVER_HOST=127.0.0.1 SERVER_PORT=8080 ./sub2api
 <summary>用 Docker 构建二改版</summary>
 
 ```bash
-git clone --branch v0.2.30-q1 --depth 1 https://github.com/qiuqing005/sub2api-ai-mod.git
+git clone --branch v0.2.30-q2 --depth 1 https://github.com/qiuqing005/sub2api-ai-mod.git
 cd sub2api-ai-mod
-docker build -t sub2api-ai-mod:0.2.30-q1 .
+docker build -t sub2api-ai-mod:0.2.30-q2 .
 cd deploy
 cp -n .env.example .env
 ```
 
 1. 在 `.env` 中设置 `POSTGRES_PASSWORD`、`ADMIN_EMAIL` 和 `ADMIN_PASSWORD`。分别运行 `openssl rand -hex 32` 生成 `JWT_SECRET` 和 `TOTP_ENCRYPTION_KEY`，并妥善保存。
-2. 在 `docker-compose.yml` 中把 `services.sub2api.image` 从 `weishaw/sub2api:latest` 改为 `sub2api-ai-mod:0.2.30-q1`。仅本机访问时，在 `.env` 中设置 `BIND_HOST=127.0.0.1`。
+2. 在 `docker-compose.yml` 中把 `services.sub2api.image` 从 `weishaw/sub2api:latest` 改为 `sub2api-ai-mod:0.2.30-q2`。仅本机访问时，在 `.env` 中设置 `BIND_HOST=127.0.0.1`。
 3. 运行 `docker compose up -d`。首次启动会自动初始化 PostgreSQL、Redis 和管理员账号。
 
 </details>

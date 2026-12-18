@@ -190,8 +190,7 @@ import {
   type AuthInputMethod
 } from '@/composables/useAccountOAuth'
 import { useOpenAIOAuth } from '@/composables/useOpenAIOAuth'
-import { useBrowserIdentity } from '@/composables/useBrowserIdentity'
-import { readBrowserIdentity } from '@/utils/accountBrowserIdentity'
+import { useReauthBrowserIdentity } from '@/composables/useBrowserIdentity'
 import { useGeminiOAuth } from '@/composables/useGeminiOAuth'
 import { useAntigravityOAuth } from '@/composables/useAntigravityOAuth'
 import type { Account } from '@/types'
@@ -225,11 +224,10 @@ const appStore = useAppStore()
 const { t } = useI18n()
 
 // OAuth composables
-const browserIdentity = useBrowserIdentity(() => ({ platform: props.account?.platform || '', type: props.account?.type || '', proxy_id: props.account?.proxy_id, target_account_id: props.account?.id }))
-watch(() => props.account, account => { browserIdentity.options.value = readBrowserIdentity(account?.extra) }, { immediate: true })
+const browserIdentity = useReauthBrowserIdentity(() => props.account)
 const claudeOAuth = useAccountOAuth(browserIdentity.authorize)
 const openaiOAuth = useOpenAIOAuth(browserIdentity.authorize)
-const geminiOAuth = useGeminiOAuth()
+const geminiOAuth = useGeminiOAuth(browserIdentity.authorize)
 const antigravityOAuth = useAntigravityOAuth(browserIdentity.authorize)
 
 // Refs
@@ -286,9 +284,11 @@ const canExchangeCode = computed(() => {
 })
 
 // Watchers
+watch([addMethod, geminiOAuthType], browserIdentity.clear)
 watch(
-  () => props.show,
-  (newVal) => {
+  [() => props.show, () => props.account?.id],
+  ([newVal]) => {
+    resetState()
     if (newVal && props.account) {
       // Initialize addMethod based on current account type (Claude only)
       if (
@@ -306,14 +306,13 @@ watch(
               ? 'ai_studio'
               : 'code_assist'
       }
-    } else {
-      resetState()
     }
-  }
+  },
+  { immediate: true }
 )
 
 // Methods
-const resetState = () => {
+function resetState() {
   browserIdentity.clear()
   addMethod.value = 'oauth'
   geminiOAuthType.value = 'code_assist'
@@ -325,6 +324,7 @@ const resetState = () => {
 }
 
 const handleClose = () => {
+  browserIdentity.clear()
   emit('close')
 }
 
@@ -347,6 +347,7 @@ const handleGenerateUrl = async () => {
 
 const handleExchangeCode = async () => {
   if (!props.account) return
+  const current = browserIdentity.capture()
 
   const authCode = oauthFlowRef.value?.authCode || ''
   if (!authCode.trim()) return
@@ -369,7 +370,7 @@ const handleExchangeCode = async () => {
       stateToUse,
       props.account.proxy_id
     )
-    if (!tokenInfo) return
+    if (!tokenInfo || !current()) return
 
     // Build credentials and extra info
     const credentials = oauthClient.buildCredentials(tokenInfo)
@@ -377,15 +378,14 @@ const handleExchangeCode = async () => {
 
     try {
       // Update account with new credentials
-      await adminAPI.accounts.update(props.account.id, {
+      await adminAPI.accounts.applyOAuthCredentials(props.account.id, {
         type: 'oauth', // OpenAI OAuth is always 'oauth' type
         ...browserIdentity.preauth.value,
         credentials,
         extra
       })
 
-      // Clear error status after successful re-authorization
-      await adminAPI.accounts.clearError(props.account.id)
+      if (!current()) return
 
       appStore.showSuccess(t('admin.accounts.reAuthorizedSuccess'))
       emit('reauthorized')
@@ -410,16 +410,17 @@ const handleExchangeCode = async () => {
       oauthType: geminiOAuthType.value,
       tierId: typeof (props.account.credentials as any)?.tier_id === 'string' ? ((props.account.credentials as any).tier_id as string) : undefined
     })
-    if (!tokenInfo) return
+    if (!tokenInfo || !current()) return
 
     const credentials = geminiOAuth.buildCredentials(tokenInfo)
 
     try {
-      await adminAPI.accounts.update(props.account.id, {
+      await adminAPI.accounts.applyOAuthCredentials(props.account.id, {
         type: 'oauth',
+        ...browserIdentity.preauth.value,
         credentials
       })
-      await adminAPI.accounts.clearError(props.account.id)
+      if (!current()) return
       appStore.showSuccess(t('admin.accounts.reAuthorizedSuccess'))
       emit('reauthorized')
       handleClose()
@@ -442,7 +443,7 @@ const handleExchangeCode = async () => {
       state: stateToUse,
       proxyId: props.account.proxy_id
     })
-    if (!tokenInfo) return
+    if (!tokenInfo || !current()) return
 
     const credentials = antigravityOAuth.buildCredentials(tokenInfo)
 
@@ -452,7 +453,7 @@ const handleExchangeCode = async () => {
         type: 'oauth',
         credentials
       })
-      await adminAPI.accounts.clearError(props.account.id)
+      if (!current()) return
       appStore.showSuccess(t('admin.accounts.reAuthorizedSuccess'))
       emit('reauthorized')
       handleClose()
@@ -482,18 +483,18 @@ const handleExchangeCode = async () => {
         ...proxyConfig
       })
 
+      if (!current()) return
       const extra = claudeOAuth.buildExtraInfo(tokenInfo)
 
       // Update account with new credentials and type
-      await adminAPI.accounts.update(props.account.id, {
+      await adminAPI.accounts.applyOAuthCredentials(props.account.id, {
         type: addMethod.value, // Update type based on selected method
         ...browserIdentity.preauth.value,
-        credentials: tokenInfo,
+        credentials: tokenInfo as unknown as Record<string, unknown>,
         extra
       })
 
-      // Clear error status after successful re-authorization
-      await adminAPI.accounts.clearError(props.account.id)
+      if (!current()) return
 
       appStore.showSuccess(t('admin.accounts.reAuthorizedSuccess'))
       emit('reauthorized')
@@ -509,6 +510,7 @@ const handleExchangeCode = async () => {
 
 const handleCookieAuth = async (sessionKey: string) => {
   if (!props.account || isOpenAILike.value) return
+  const current = browserIdentity.capture()
 
   claudeOAuth.loading.value = true
   claudeOAuth.error.value = ''
@@ -527,18 +529,18 @@ const handleCookieAuth = async (sessionKey: string) => {
       ...proxyConfig
     })
 
+    if (!current()) return
     const extra = claudeOAuth.buildExtraInfo(tokenInfo)
 
     // Update account with new credentials and type
-    await adminAPI.accounts.update(props.account.id, {
+    await adminAPI.accounts.applyOAuthCredentials(props.account.id, {
       type: addMethod.value, // Update type based on selected method
       ...browserIdentity.preauth.value,
-      credentials: tokenInfo,
+      credentials: tokenInfo as unknown as Record<string, unknown>,
       extra
     })
 
-    // Clear error status after successful re-authorization
-    await adminAPI.accounts.clearError(props.account.id)
+    if (!current()) return
 
     appStore.showSuccess(t('admin.accounts.reAuthorizedSuccess'))
     emit('reauthorized')

@@ -10,9 +10,37 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/browserid"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/xai"
 	"github.com/stretchr/testify/require"
 )
+
+func TestGrokOAuthPreauthKeepsNativeTokenHeaders(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.UserAgent() != "sub2api-grok-oauth/1.0" || !strings.HasPrefix(r.Header.Get("Accept-Language"), "zh-CN") {
+			t.Error("native token request did not preserve user agent and language")
+		}
+		for _, key := range []string{"Cookie", "Origin", "Referer", "Sec-Fetch-Mode", "Sec-Ch-Ua", "X-Browser-Preauth"} {
+			if r.Header.Get(key) != "" {
+				t.Errorf("unexpected navigation header %s", key)
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"access_token": "local", "expires_in": 3600})
+	}))
+	defer server.Close()
+	id := browserid.Identity{PreAuthID: "pa_test", Generation: 1, TemplateID: "chrome120-win11", Revision: 1, Language: "zh-CN"}
+	client, err := browserid.NewClient(id, browserid.Options{}, nil)
+	require.NoError(t, err)
+	defer client.GetClient().CloseIdleConnections()
+	ctx := browserid.WithOperation(t.Context(), &browserid.Lease{Client: client, Identity: id})
+	oauth := &grokOAuthClient{tokenURL: server.URL}
+	_, err = oauth.ExchangeCode(ctx, "local", "fixture", "", "invalid://must-not-fallback", "test")
+	require.NoError(t, err)
+	_, err = oauth.RefreshToken(ctx, "local", "invalid://must-not-fallback", "test")
+	require.NoError(t, err)
+	require.NotEmpty(t, client.Headers)
+}
 
 func TestGrokOAuthClientExchangeAndRefreshUseFormFields(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

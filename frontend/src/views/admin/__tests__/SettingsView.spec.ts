@@ -1551,6 +1551,8 @@ describe("admin SettingsView payment visible method controls", () => {
     await wrapper.get("#settings-tab-extensions").trigger("click");
     const get = (id: string) => wrapper.get<HTMLInputElement>(`[data-testid="extension-${id}"]`);
     expect(get("browser_identity_enabled").element.checked).toBe(false);
+    expect(get("browser_identity_cross_channel_default").element.checked).toBe(false);
+    expect(get("browser_identity_cross_channel_default").attributes("disabled")).toBeDefined();
     expect(get("codex_zstd_enabled").element.checked).toBe(true);
     for (const key of ["smart_resources_enabled", "rust_core_enabled", "stream_body_zstd_enabled", "stream_body_disk_enabled", "usage_export_disk_enabled", "responses_segmented_json_enabled", "responses_segmented_zstd_enabled", "responses_tool_memory_enabled"]) {
       expect(get(key).element.checked).toBe(false);
@@ -1559,6 +1561,17 @@ describe("admin SettingsView payment visible method controls", () => {
     await wrapper.get("form").trigger("submit.prevent");
     await flushPromises();
     expect(updateSettings).toHaveBeenLastCalledWith(expect.objectContaining({ extension_flags: { codex_zstd_enabled: false } }));
+  });
+
+  it("persists cross-channel defaults independently of other settings", async () => {
+    getSettings.mockResolvedValueOnce({ ...baseSettingsResponse, extension_flags: { browser_identity_enabled: true } });
+    const wrapper = mountView();
+    await flushPromises();
+    await wrapper.get("#settings-tab-extensions").trigger("click");
+    await wrapper.get('[data-testid="extension-browser_identity_cross_channel_default"]').setValue(true);
+    await wrapper.get("form").trigger("submit.prevent");
+    await flushPromises();
+    expect(updateSettings).toHaveBeenLastCalledWith(expect.objectContaining({ extension_flags: { browser_identity_cross_channel_default: true } }));
   });
 
   it("sends drain settings only after loading and changing them, with strict limits", async () => {

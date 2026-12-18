@@ -33,6 +33,7 @@ func DefaultPoolLimits() PoolLimits {
 
 type Options struct {
 	NativeAPI      bool
+	HeaderTimeout  time.Duration
 	TLSProfile     *tlsfingerprint.Profile
 	Proxy          string
 	Timeout        time.Duration
@@ -57,6 +58,9 @@ func NewClient(id Identity, opts Options, jar http.CookieJar) (*req.Client, erro
 	if opts.NativeAPI {
 		client.Headers = make(http.Header)
 		client.SetTimeout(0)
+	}
+	if opts.NativeAPI || opts.HeaderTimeout > 0 {
+		client.GetTransport().SetResponseHeaderTimeout(opts.HeaderTimeout)
 	}
 	if proxy != "" {
 		client.SetProxyURL(proxy)
@@ -181,7 +185,7 @@ func (p *Pool) Acquire(ctx context.Context, id Identity, opts Options) (*Lease, 
 		opts.Timeout = 30 * time.Second
 	}
 	proxyHash := sha256.Sum256([]byte(opts.Proxy))
-	key := fmt.Sprintf("%s|%s@%d|%s|%x|%s|%t|%t|%s", id.Scope(), id.TemplateID, id.Revision, id.Language, proxyHash, opts.Timeout, opts.ChatGPTCookies, opts.NativeAPI, opts.TLSProfile.CacheKey())
+	key := fmt.Sprintf("%s|%s@%d|%s|%x|%s|%t|%t|%s|%s", id.Scope(), id.TemplateID, id.Revision, id.Language, proxyHash, opts.Timeout, opts.ChatGPTCookies, opts.NativeAPI, opts.TLSProfile.CacheKey(), opts.HeaderTimeout)
 	waitCtx, cancel := context.WithTimeout(ctx, p.limits.Wait)
 	defer cancel()
 	for {

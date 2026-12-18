@@ -33,7 +33,7 @@ func TestProvideOpenAIGatewayServiceOwnedTLSProfile(t *testing.T) {
 	// Use the production provider and an initially cold cache: templates may be
 	// assigned after process startup, while the request must preserve their identity.
 	svc := ProvideOpenAIGatewayService(nil, nil, nil, nil, nil, nil, nil, nil,
-		nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, profiles)
+		nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, profiles, nil)
 	account := &Account{ID: owner, Platform: PlatformOpenAI, Type: AccountTypeOAuth,
 		Extra: map[string]any{"enable_tls_fingerprint": true, "tls_fingerprint_profile_id": float64(8)}}
 	profile := svc.resolveTLSProfile(account)

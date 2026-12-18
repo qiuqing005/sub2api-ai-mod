@@ -7,8 +7,10 @@ export interface BrowserPreauthFields { browser_preauth_id?: string }
 export type BrowserPreauthSource = () => Promise<BrowserPreauthFields>
 
 export const defaultBrowserIdentity = (): BrowserIdentityOptions => ({ mode: 'off', template: 'ff120-macos', language: 'en-US' })
-export const supportsBrowserIdentity = (platform: string, type: string) =>
-  (['openai', 'grok', 'antigravity'].includes(platform) && type === 'oauth') || (platform === 'anthropic' && ['oauth', 'setup-token'].includes(type))
+// Credential ownership and type determine eligibility, not the provider or OAuth variant.
+export function supportsBrowserIdentity(platform: string, type: string, parentAccountId?: number | null): boolean {
+  return !!platform && parentAccountId == null && (type === 'oauth' || type === 'setup-token')
+}
 
 export function readBrowserIdentity(extra?: Record<string, unknown> | null): BrowserIdentityOptions {
   return {

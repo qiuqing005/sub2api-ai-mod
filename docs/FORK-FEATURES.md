@@ -1,6 +1,6 @@
 # Sub2API 二改功能清单
 
-[0.2.30-q1](../backend/cmd/server/VERSION) · 基于官方 v0.2.30 · [功能来源与致谢](FORK-SOURCES.md)
+[0.2.30-q2](../backend/cmd/server/VERSION) · 基于官方 v0.2.30 · [功能来源与致谢](FORK-SOURCES.md)
 
 ## 版本管理
 
@@ -40,6 +40,7 @@
 - 单个和批量编辑共用折叠表单，批量仅更新勾选项
 - 按上游域名批量同步模型，保留已有映射，可单独重试失败项
 - 账号级浏览器身份档案可自动绑定、指定模板或重新生成
+- 跨渠道批量设置 OAuth 和 Setup Token 主账号的浏览器档案及 TLS，支持新账号默认自动绑定
 - 账号独立 TLS 模板，Codex 可选设备预设或自定义 User-Agent
 - Codex 指纹收敛可选基础和 `klno` 实验策略，支持一键全开
 - 估算 Anthropic、Antigravity、OpenCode Go 和 SuperGrok 的总额度与剩余额度

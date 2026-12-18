@@ -1181,6 +1181,47 @@ describe('BulkEditAccountModal', () => {
   // payload 退化成 {extra:{}}，被后端 len(req.Extra) > 0 判为空更新直接 400
   // "No updates provided"。Create/Edit 那两个表单能删键，是因为它们提交完整 extra 对象、
   // 后端整体 SetExtra 覆盖——两种持久化语义不能共用同一套写法。
+  it('only offers the existing bulk strategy for an all-OpenAI OAuth selection', async () => {
+    const wrapper = mountModal({ selectedPlatforms: ['openai'], selectedTypes: ['oauth', 'setup-token'] })
+    const section = '[data-account-section="environment"] #bulk-edit-openai-codex-fingerprint-mode-enabled'
+    expect(wrapper.find(section).exists()).toBe(true)
+    await wrapper.get('#bulk-edit-openai-codex-fingerprint-mode-enabled').setValue(true)
+    await wrapper.setProps({ target: { mode: 'selected', codexStrategyEligible: false } })
+    expect(wrapper.find(section).exists()).toBe(false)
+    await wrapper.setProps({ target: undefined })
+    await wrapper.setProps({ selectedTypes: ['apikey', 'oauth'] })
+    expect(wrapper.find(section).exists()).toBe(false)
+    await wrapper.setProps({ selectedTypes: ['apikey'] })
+    expect(wrapper.find(section).exists()).toBe(false)
+    await wrapper.setProps({ selectedPlatforms: ['gemini'], selectedTypes: ['oauth'] })
+    expect(wrapper.find(section).exists()).toBe(false)
+    await wrapper.get('#bulk-edit-priority-enabled').setValue(true)
+    await wrapper.get('#bulk-edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+    expect(vi.mocked(adminAPI.accounts.bulkUpdate).mock.calls[0][1]).not.toHaveProperty('extra')
+  })
+
+  it('applies sparse environment changes across providers without submitting a Codex strategy', async () => {
+    const wrapper = mountModal({ selectedPlatforms: ['gemini', 'anthropic', 'grok'], selectedTypes: ['oauth', 'setup-token', 'apikey'] })
+    await wrapper.get('[data-testid="bulk-environment-browser"]').setValue('true')
+    await wrapper.get('[data-testid="bulk-environment-tls"]').setValue('false')
+    await wrapper.get('#bulk-edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+    expect(adminAPI.accounts.bulkUpdate).toHaveBeenCalledWith([1, 2], { environment: { browser: true, tls: false } })
+    await wrapper.setProps({ target: { mode: 'selected', environmentEligible: false } })
+    expect(wrapper.find('[data-account-section="environment"]').exists()).toBe(false)
+    await wrapper.setProps({ target: undefined, selectedTypes: ['apikey'] })
+    expect(wrapper.find('[data-testid="bulk-environment-tls"]').exists()).toBe(false)
+  })
+
+  it('applies an explicit browser opt-out across a filter without resetting TLS', async () => {
+    const wrapper = mountModal({ target: { mode: 'filtered', filters: { group: '2' }, environmentEligible: true, previewCount: 200 } })
+    await wrapper.get('[data-testid="bulk-environment-browser"]').setValue('false')
+    await wrapper.get('#bulk-edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+    expect(adminAPI.accounts.bulkUpdate).toHaveBeenCalledWith({ filters: { group: '2' }, environment: { browser: false } })
+  })
+
   it('OpenAI OAuth 批量编辑选择「关闭」时应显式提交 codex_fingerprint_mode=off（issue #6327）', async () => {
     const wrapper = mountModal({
       selectedPlatforms: ['openai'],

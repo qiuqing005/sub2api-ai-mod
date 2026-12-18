@@ -1569,8 +1569,22 @@
           </div>
         </AccountEditSection>
 
-        <AccountEditSection section="environment" :changes="changes.environment">
-          <div v-if="extensions.codex_strategy_enabled && allOpenAIOAuth" data-account-extension class="border-t border-gray-200 pt-4 dark:border-dark-600">
+        <AccountEditSection v-if="canEditEnvironment || canEditCodexStrategy" section="environment"
+          :hint="t('admin.accounts.bulkEdit.crossChannel')" :changes="changes.environment">
+          <div v-if="canEditEnvironment" data-account-extension class="border-t border-gray-200 pt-4 dark:border-dark-600">
+            <div class="grid gap-3 sm:grid-cols-2">
+              <label v-for="field in environmentFields" :key="field.key" class="min-w-0 text-sm text-gray-700 dark:text-gray-200">
+                {{ t(field.label) }}
+                <select v-model="environment[field.key]" :data-testid="`bulk-environment-${field.key}`" class="input mt-1 w-full">
+                  <option :value="undefined">{{ t('admin.accounts.openai.strategyUnchanged') }}</option>
+                  <option :value="true">{{ t('admin.accounts.openai.compressionOn') }}</option>
+                  <option :value="false">{{ t('admin.accounts.openai.compressionOff') }}</option>
+                </select>
+              </label>
+            </div>
+            <p class="mt-2 text-xs leading-5 text-gray-500 dark:text-gray-400">{{ t('admin.accounts.bulkEdit.environmentScope') }}</p>
+          </div>
+          <div v-if="canEditCodexStrategy" data-account-extension class="border-t border-gray-200 pt-4 dark:border-dark-600">
             <div class="flex items-center justify-between">
               <label for="bulk-edit-openai-codex-fingerprint-mode-enabled" class="input-label mb-0">{{ t('admin.accounts.openai.codexFingerprintMode') }}</label>
               <input
@@ -1690,6 +1704,7 @@ import BaseDialog from '@/components/common/BaseDialog.vue'
 import ConfirmDialog from '@/components/common/ConfirmDialog.vue'
 import Select from '@/components/common/Select.vue'
 import CodexStrategySettings from './CodexStrategySettings.vue'
+import { supportsBrowserIdentity } from '@/utils/accountBrowserIdentity'
 import ExpandablePanel from '@/components/common/ExpandablePanel.vue'
 import { useAdminExtensions } from '@/composables/useAdminExtensions'
 import { supportsClaudeCompression, type CodexFingerprintMode } from '@/utils/accountExtensions'
@@ -1745,6 +1760,8 @@ interface Props {
     mode: 'selected' | 'filtered'
     filters?: Record<string, unknown>
     previewCount?: number
+    environmentEligible?: boolean
+    codexStrategyEligible?: boolean
     selectedPlatforms?: AccountPlatform[]
     selectedTypes?: AccountType[]
   }
@@ -1959,6 +1976,24 @@ const upstreamBillingAutoProbeMode = ref<'enabled' | 'disabled'>('enabled')
 const codexCLIOnlyEnabled = ref(false)
 const codexCLIOnlyAppServerEnabled = ref(false)
 const extensions = useAdminExtensions()
+const canEditEnvironment = computed(() => props.target?.environmentEligible ??
+  targetSelectedTypes.value.some(type => supportsBrowserIdentity(targetSelectedPlatforms.value[0], type)))
+const environment = ref<{ browser?: boolean; tls?: boolean }>({})
+const environmentFields = computed(() => {
+  const fields = [
+    { key: 'browser', label: 'admin.settings.extensions.browser_identity_enabled' },
+    { key: 'tls', label: 'admin.accounts.quotaControl.tlsFingerprint.label' }
+  ] as const
+  return fields.filter(field => field.key === 'tls' || extensions.value.browser_identity_enabled)
+})
+const environmentPatch = computed(() => canEditEnvironment.value
+  ? Object.fromEntries(environmentFields.value.filter(({ key }) => environment.value[key] !== undefined)
+    .map(({ key }) => [key, environment.value[key]]))
+  : {})
+watch([() => props.target, canEditEnvironment], () => { environment.value = {} })
+watch(() => extensions.value.browser_identity_enabled, () => { delete environment.value.browser })
+const canEditCodexStrategy = computed(() => extensions.value.codex_strategy_enabled &&
+  allOpenAIOAuth.value && props.target?.codexStrategyEligible !== false)
 const compression = ref<boolean>()
 const bulkCompression = computed(() => {
   if (allOpenAIOAuth.value && extensions.value.codex_zstd_enabled) return 'codex_request_compression'
@@ -2001,7 +2036,7 @@ const changes = computed(() => ({
   proxy: countSelected(enableProxy.value, enableHeaderOverride.value, !!bulkCompression.value && compression.value !== undefined),
   tools: countSelected(enableOpenAIFlattenNamespaces.value, enableCodexVideoReadBridge.value && allOpenAIOAuthOnly.value),
   images: Number(enableOpenAIImageSizeTiers.value && allOpenAIPassthroughCapable.value),
-  environment: Number(enableCodexFingerprintMode.value && extensions.value.codex_strategy_enabled && allOpenAIOAuth.value),
+  environment: Object.keys(environmentPatch.value).length + Number(enableCodexFingerprintMode.value && canEditCodexStrategy.value),
   groups: Number(enableGroups.value)
 }))
 const changeCount = computed(() => Object.values(changes.value).reduce((sum, value) => sum + value, 0))
@@ -2102,7 +2137,7 @@ const configCheck = computed<AccountConfigCheck>(() => ({
   compactMapping: enableOpenAICompactModelMapping.value && openAICompactModelMappings.value.some(row => row.from && row.to),
   textDisabled: allOpenAIAPIKey.value && !openAIResponsesModeApplicable.value,
   proxyMissing: enableProxy.value && !!proxyId.value && !props.proxies.some(p => p.id === proxyId.value),
-  codexMode: changes.value.environment ? codexFingerprintMode.value : undefined,
+  codexMode: enableCodexFingerprintMode.value && canEditCodexStrategy.value ? codexFingerprintMode.value : undefined,
   experimental: codexFingerprintConvergence.value, compression: compression.value,
   cliOff: !enableCodexCLIOnly.value || !codexCLIOnlyEnabled.value, appServer: enableCodexCLIOnlyAppServer.value
 }))
@@ -2234,6 +2269,7 @@ const buildOpenAICompactModelMapping = (): Record<string, string> | null => {
 
 const buildUpdatePayload = (): Record<string, unknown> | null => {
   const updates: Record<string, unknown> = {}
+  if (Object.keys(environmentPatch.value).length) updates.environment = environmentPatch.value
   const credentials: Record<string, unknown> = {}
   let credentialsChanged = false
   const applyOpenAILongContextBilling =
@@ -2448,7 +2484,7 @@ const buildUpdatePayload = (): Record<string, unknown> | null => {
   if (bulkCompression.value && compression.value !== undefined) {
     ensureExtra()[bulkCompression.value] = compression.value
   }
-  if (enableCodexFingerprintMode.value && extensions.value.codex_strategy_enabled && allOpenAIOAuth.value) {
+  if (enableCodexFingerprintMode.value && canEditCodexStrategy.value) {
     const extra = ensureExtra()
     // off 必须显式落键，不能靠删本地键表达。批量更新走 JSONB 顶层合并
     // （extra = COALESCE(extra,'{}') || payload），删掉 payload 里的键只表示
@@ -2635,6 +2671,8 @@ const submitBulkUpdate = async (baseUpdates: Record<string, unknown>) => {
     const success = res.success || 0
     const failed = res.failed || 0
     const inherited = res.long_context_inherited_count || 0
+    const skipped = res.environment_skipped || 0
+    if (skipped) appStore.showInfo(t('admin.accounts.bulkEdit.environmentSkipped', { count: skipped }))
 
     if (success > 0 && failed === 0) {
       if (inherited > 0) {
@@ -2650,7 +2688,7 @@ const submitBulkUpdate = async (baseUpdates: Record<string, unknown>) => {
         ? 'admin.accounts.bulkEdit.partialSuccessWithInherited'
         : 'admin.accounts.bulkEdit.partialSuccess'
       appStore.showError(t(key, { success, failed, inherited }))
-    } else {
+    } else if (failed || !skipped) {
       appStore.showError(t('admin.accounts.bulkEdit.failed'))
     }
 
@@ -2730,6 +2768,7 @@ watch(
       enableCodexVideoReadBridge.value = false
       codexVideoReadBridgeMode.value = 'inherit'
       enableCodexFingerprintMode.value = false
+      environment.value = {}
       codexFingerprintConvergence.value = undefined
       compression.value = undefined
       codexFingerprintMode.value = 'off'

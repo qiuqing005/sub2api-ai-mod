@@ -1225,6 +1225,19 @@ func (s *adminServiceImpl) UpdateAccountExtra(ctx context.Context, id int64, upd
 // BulkUpdateAccounts updates multiple accounts in one request.
 // It merges credentials/extra keys instead of overwriting the whole object.
 func (s *adminServiceImpl) BulkUpdateAccounts(ctx context.Context, input *BulkUpdateAccountsInput) (*BulkUpdateAccountsResult, error) {
+	if env := input.Environment; env != nil {
+		if env.Browser == nil && env.TLS == nil {
+			return nil, infraerrors.BadRequest("EMPTY_ENVIRONMENT", "Select a browser or TLS change")
+		}
+		if env.Browser != nil && *env.Browser && !extensionEnabled(extBrowserIdentity) {
+			return nil, infraerrors.Conflict("BROWSER_ID_GLOBAL_DISABLED", "Browser identity is disabled")
+		}
+		for key := range input.Extra {
+			if strings.HasPrefix(key, "browser_id_") || key == "enable_tls_fingerprint" || key == "tls_fingerprint_profile_id" {
+				return nil, infraerrors.BadRequest("CONFLICTING_ENVIRONMENT", "Specify environment changes only once")
+			}
+		}
+	}
 	if err := validateBalanceAlert(input.Extra); err != nil {
 		return nil, err
 	}
@@ -1277,7 +1290,7 @@ func (s *adminServiceImpl) BulkUpdateAccounts(ctx context.Context, input *BulkUp
 	// 避免多次 DB 查询。ollama_cloud 门禁需要读到「变更后状态」（credentials/extra 合并、
 	// status/schedulable 切换），所以携带这些输入时也必须预取。
 	var cachedTargets []*Account
-	if len(input.Credentials) > 0 || input.ProxyID != nil || needMixedChannelCheck || openAISettings.any() || input.ProbeEnabled != nil || input.RateMultiplier != nil || input.Schedulable != nil || input.Status != "" || len(input.Extra) > 0 {
+	if input.Environment != nil || len(input.Credentials) > 0 || input.ProxyID != nil || needMixedChannelCheck || openAISettings.any() || input.ProbeEnabled != nil || input.RateMultiplier != nil || input.Schedulable != nil || input.Status != "" || len(input.Extra) > 0 {
 		loaded, err := s.accountRepo.GetByIDs(ctx, input.AccountIDs)
 		if err != nil {
 			return nil, err
@@ -1289,6 +1302,36 @@ func (s *adminServiceImpl) BulkUpdateAccounts(ctx context.Context, input *BulkUp
 		if account != nil {
 			targetsByID[account.ID] = account
 		}
+	}
+	var environmentTargets map[int64]bool
+	if input.Environment != nil {
+		// Preserve the scope of unrelated fields in a combined edit. A pure
+		// environment change must not even bump updated_at on skipped rows.
+		onlyEnvironment := input.Name == "" && input.ProxyID == nil && input.Concurrency == nil &&
+			input.Priority == nil && input.RateMultiplier == nil && input.LoadFactor == nil &&
+			input.Status == "" && input.Schedulable == nil && input.GroupIDs == nil &&
+			len(input.Credentials) == 0 && len(input.Extra) == 0 && input.ProbeEnabled == nil
+		ids := make([]int64, 0, len(input.AccountIDs))
+		environmentTargets = make(map[int64]bool, len(input.AccountIDs))
+		for _, id := range input.AccountIDs {
+			account := targetsByID[id]
+			if account == nil {
+				return nil, ErrAccountNotFound
+			}
+			eligible := BrowserEnvironmentEditable(account)
+			if !eligible {
+				result.EnvironmentSkipped++
+				if onlyEnvironment {
+					continue
+				}
+			}
+			environmentTargets[id] = eligible
+			ids = append(ids, id)
+		}
+		if len(ids) == 0 {
+			return result, nil
+		}
+		input.AccountIDs = ids
 	}
 	if openAISettings.any() {
 		inheritedCount, err := validateBulkOpenAISettingsTargets(input, openAISettings, targetsByID)
@@ -1398,6 +1441,8 @@ func (s *adminServiceImpl) BulkUpdateAccounts(ctx context.Context, input *BulkUp
 
 	// Prepare bulk updates for columns and JSONB fields.
 	repoUpdates := AccountBulkUpdate{
+		Environment:                input.Environment,
+		EnvironmentTargets:         environmentTargets,
 		Credentials:                input.Credentials,
 		Extra:                      input.Extra,
 		ProbeEnabled:               input.ProbeEnabled,

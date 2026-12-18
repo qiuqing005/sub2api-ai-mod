@@ -497,6 +497,7 @@ type OpenAIGatewayService struct {
 	billingCacheService   *BillingCacheService
 	userGroupRateResolver *userGroupRateResolver
 	httpUpstream          HTTPUpstream
+	browserIdentity       *BrowserIdentityService
 	tlsFPProfileService   *TLSFingerprintProfileService
 	pluginManager         *PluginManager
 	deferredService       *DeferredService

@@ -47,10 +47,11 @@ func NewGrokOAuthClient() service.GrokOAuthClient {
 }
 
 func (c *grokOAuthClient) ExchangeCode(ctx context.Context, code, codeVerifier, redirectURI, proxyURL, clientID string) (*xai.TokenResponse, error) {
-	client, err := createGrokReqClient(proxyURL)
+	request, cancel, err := browserid.NativeOAuthRequest(ctx, proxyURL, createGrokReqClient, 60*time.Second)
 	if err != nil {
 		return nil, infraerrors.Newf(http.StatusBadGateway, "GROK_OAUTH_CLIENT_INIT_FAILED", "create HTTP client: %v", err)
 	}
+	defer cancel()
 
 	clientID = strings.TrimSpace(clientID)
 	if clientID == "" {
@@ -65,8 +66,7 @@ func (c *grokOAuthClient) ExchangeCode(ctx context.Context, code, codeVerifier, 
 	formData.Set("code_verifier", codeVerifier)
 
 	var tokenResp xai.TokenResponse
-	resp, err := client.R().
-		SetContext(ctx).
+	resp, err := request.
 		SetHeader("User-Agent", "sub2api-grok-oauth/1.0").
 		SetFormDataFromValues(formData).
 		SetSuccessResult(&tokenResp).
@@ -81,10 +81,11 @@ func (c *grokOAuthClient) ExchangeCode(ctx context.Context, code, codeVerifier, 
 }
 
 func (c *grokOAuthClient) RefreshToken(ctx context.Context, refreshToken, proxyURL, clientID string) (*xai.TokenResponse, error) {
-	client, err := createGrokReqClient(proxyURL)
+	request, cancel, err := browserid.NativeOAuthRequest(ctx, proxyURL, createGrokReqClient, 60*time.Second)
 	if err != nil {
 		return nil, infraerrors.Newf(http.StatusBadGateway, "GROK_OAUTH_CLIENT_INIT_FAILED", "create HTTP client: %v", err)
 	}
+	defer cancel()
 
 	clientID = strings.TrimSpace(clientID)
 	if clientID == "" {
@@ -97,8 +98,7 @@ func (c *grokOAuthClient) RefreshToken(ctx context.Context, refreshToken, proxyU
 	formData.Set("refresh_token", refreshToken)
 
 	var tokenResp xai.TokenResponse
-	resp, err := client.R().
-		SetContext(ctx).
+	resp, err := request.
 		SetHeader("User-Agent", "sub2api-grok-oauth/1.0").
 		SetFormDataFromValues(formData).
 		SetSuccessResult(&tokenResp).
@@ -146,6 +146,10 @@ func (c *grokOAuthClient) ConvertSSOToBuild(ctx context.Context, ssoToken, proxy
 	client, err := createGrokSSOHTTPClient(proxyURL)
 	if err != nil {
 		return nil, infraerrors.Newf(http.StatusBadGateway, "GROK_SSO_CLIENT_INIT_FAILED", "create HTTP client: %v", err)
+	}
+	if lease := browserid.Operation(ctx); lease != nil {
+		// Keep the SSO client's redirect guard and per-operation timeout.
+		client.Transport = lease.Client.GetTransport()
 	}
 
 	requestCtx, cancel := context.WithTimeout(ctx, xai.SSOConversionTimeout)

@@ -2775,10 +2775,9 @@ func (a *Account) IsAnthropicOAuthOrSetupToken() bool {
 }
 
 // IsTLSFingerprintEnabled 检查是否启用 TLS 指纹伪装。
-// TLS profile 由管理员按账号配置，适用于所有支持 TLS 的上游账号。
+// TLS 与浏览器档案共用登录方式限制，但各自独立开关。
 func (a *Account) IsTLSFingerprintEnabled() bool {
-	if a == nil || (a.Platform != PlatformOpenAI && !a.IsAnthropicOAuthOrSetupToken() &&
-		!(a.Platform == PlatformAntigravity && a.Type == AccountTypeOAuth)) {
+	if !BrowserIdentityEligible(a) {
 		return false
 	}
 	if a.Extra == nil {

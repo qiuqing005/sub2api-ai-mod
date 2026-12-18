@@ -14,6 +14,8 @@
             <p class="mt-0.5 text-xs text-gray-500 dark:text-gray-400">{{ t(`admin.settings.extensions.${id}_hint`) }}</p>
           </div>
           <Toggle :id="`extension-${id}`" :data-testid="`extension-${id}`" :model-value="flags[id]"
+            :disabled="id === 'browser_identity_cross_channel_default' && !flags.browser_identity_enabled"
+            class="disabled:cursor-not-allowed disabled:opacity-50"
             :aria-label="t(`admin.settings.extensions.${id}`)" @update:model-value="flags = { ...flags, [id]: $event }" />
         </div>
         <slot :name="group.key" />
@@ -31,7 +33,7 @@ import type { ExtensionFlags } from '@/composables/useAdminExtensions'
 const flags = defineModel<ExtensionFlags>({ required: true })
 const { t } = useI18n()
 const groups = [
-  { key: 'accounts', icon: 'user', items: ['browser_identity_enabled', 'codex_strategy_enabled', 'antigravity_identity_enabled'] },
+  { key: 'accounts', icon: 'user', items: ['browser_identity_enabled', 'browser_identity_cross_channel_default', 'codex_strategy_enabled', 'antigravity_identity_enabled'] },
   { key: 'gateway', icon: 'server', items: ['codex_zstd_enabled', 'claude_gzip_enabled'] },
   { key: 'memory', icon: 'server', items: [
     'smart_resources_enabled', 'rust_core_enabled',

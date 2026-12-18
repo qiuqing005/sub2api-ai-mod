@@ -5,12 +5,15 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/browserid"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/geminicli"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/googleapi"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 
 	"github.com/imroc/req/v3"
 )
+
+const geminiCodeAssistTimeout = 30 * time.Second
 
 type geminiCliCodeAssistClient struct {
 	baseURL string
@@ -26,12 +29,12 @@ func (c *geminiCliCodeAssistClient) LoadCodeAssist(ctx context.Context, accessTo
 	}
 
 	var out geminicli.LoadCodeAssistResponse
-	client, err := createGeminiCliReqClient(proxyURL)
+	request, cancel, err := browserid.NativeOAuthRequest(ctx, proxyURL, createGeminiCliReqClient, geminiCodeAssistTimeout)
 	if err != nil {
 		return nil, fmt.Errorf("create HTTP client: %w", err)
 	}
-	resp, err := client.R().
-		SetContext(ctx).
+	defer cancel()
+	resp, err := request.
 		SetHeader("Authorization", "Bearer "+accessToken).
 		SetHeader("Content-Type", "application/json").
 		SetHeader("User-Agent", geminicli.GeminiCLIUserAgent).
@@ -70,12 +73,12 @@ func (c *geminiCliCodeAssistClient) OnboardUser(ctx context.Context, accessToken
 	fmt.Printf("[CodeAssist] OnboardUser request body: %+v\n", reqBody)
 
 	var out geminicli.OnboardUserResponse
-	client, err := createGeminiCliReqClient(proxyURL)
+	request, cancel, err := browserid.NativeOAuthRequest(ctx, proxyURL, createGeminiCliReqClient, geminiCodeAssistTimeout)
 	if err != nil {
 		return nil, fmt.Errorf("create HTTP client: %w", err)
 	}
-	resp, err := client.R().
-		SetContext(ctx).
+	defer cancel()
+	resp, err := request.
 		SetHeader("Authorization", "Bearer "+accessToken).
 		SetHeader("Content-Type", "application/json").
 		SetHeader("User-Agent", geminicli.GeminiCLIUserAgent).
@@ -109,7 +112,7 @@ func (c *geminiCliCodeAssistClient) OnboardUser(ctx context.Context, accessToken
 func createGeminiCliReqClient(proxyURL string) (*req.Client, error) {
 	return getSharedReqClient(reqClientOptions{
 		ProxyURL: proxyURL,
-		Timeout:  30 * time.Second,
+		Timeout:  geminiCodeAssistTimeout,
 	})
 }
 

@@ -14,16 +14,39 @@ beforeEach(() => {
 })
 
 describe('browser authorization identity', () => {
-  it('leaves off mode and native platforms without additional requests', async () => {
+  it('skips off mode, hidden key settings, shadow accounts and disabled extensions', async () => {
     const scope = effectScope()
-    const account = reactive({ platform: 'openai', type: 'oauth' })
+    const account = reactive({ platform: 'gemini', type: 'oauth', parent_account_id: null as number | null, enabled: true })
     const identity = scope.run(() => useBrowserIdentity(() => account))!
     expect(await identity.authorize()).toEqual({})
     identity.options.value.mode = 'auto'
-    account.platform = 'gemini'
+    for (const type of ['apikey', 'upstream', 'cpr', 'service_account', 'bedrock']) {
+      account.type = type
+      expect(await identity.authorize()).toEqual({})
+    }
+    account.type = 'oauth'
+    account.parent_account_id = 42
+    expect(await identity.authorize()).toEqual({})
+    account.parent_account_id = null
+    account.enabled = false
     expect(await identity.authorize()).toEqual({})
     expect(getBrowserIdentityStatus).not.toHaveBeenCalled()
     expect(prepareBrowserIdentity).not.toHaveBeenCalled()
+    scope.stop()
+  })
+
+  it('invalidates a prepared identity on a change to API key and on return to OAuth', async () => {
+    const scope = effectScope()
+    const account = reactive({ platform: 'grok', type: 'oauth' })
+    const identity = scope.run(() => useBrowserIdentity(() => account))!
+    identity.options.value.mode = 'auto'
+    await identity.authorize()
+    account.type = 'apikey'
+    expect(identity.preauth.value).toEqual({})
+    expect(await identity.authorize()).toEqual({})
+    account.type = 'oauth'
+    await identity.authorize()
+    expect(prepareBrowserIdentity).toHaveBeenCalledTimes(2)
     scope.stop()
   })
 

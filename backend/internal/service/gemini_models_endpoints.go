@@ -416,7 +416,7 @@ func (s *GeminiMessagesCompatService) doGeminiModelsGET(req *http.Request, accou
 		proxyURL = account.Proxy.URL()
 	}
 
-	resp, err := s.httpUpstream.Do(req, proxyURL, account.ID, account.Concurrency)
+	resp, err := s.browserIdentity.doNativeRequest(s.httpUpstream, req, proxyURL, account, account.Concurrency, nil)
 	if err != nil {
 		return nil, err
 	}

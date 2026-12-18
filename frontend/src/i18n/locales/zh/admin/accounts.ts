@@ -748,6 +748,9 @@ export default {
         partialSuccess: '操作部分完成：{success} 成功，{failed} 失败'
       },
       bulkEdit: {
+        crossChannel: '跨渠道',
+        environmentScope: '仅适用于 OAuth 和 Setup Token 主账号。保留已启用的模板，跳过授权交接中的账号。',
+        environmentSkipped: '环境模拟已跳过 {count} 个不适用或授权中的账号',
         title: '批量编辑账号',
         selectionInfo: '已选择 {count} 个账号。只更新您勾选或填写的字段，未勾选的字段保持不变。',
         baseUrlPlaceholder: 'https://api.anthropic.com 或 https://api.openai.com',

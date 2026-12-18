@@ -117,9 +117,13 @@ func (s *BrowserIdentityService) Metrics() string {
 }
 
 func (s *BrowserIdentityService) AcquireAccount(ctx context.Context, a *Account) (context.Context, func(), error) {
+	return s.acquireAccount(ctx, a, false, 0)
+}
+
+func (s *BrowserIdentityService) acquireAccount(ctx context.Context, a *Account, native bool, headerTimeout time.Duration) (context.Context, func(), error) {
 	noop := func() {}
 	if lease := browserid.Operation(ctx); lease != nil {
-		if a == nil || lease.Identity.AccountID == a.ID {
+		if BrowserIdentityEligible(a) && a.ID > 0 && lease.Identity.PreAuthID == "" && lease.Identity.AccountID == a.ID {
 			return ctx, noop, nil
 		}
 		return ctx, noop, browserid.ErrRetiredIdentity
@@ -147,13 +151,20 @@ func (s *BrowserIdentityService) AcquireAccount(ctx context.Context, a *Account)
 	if browserSubjectHash(a) != browserSubjectHash(current) || a.GetExtraString("browser_id_seed") != current.GetExtraString("browser_id_seed") {
 		return ctx, noop, browserid.ErrRetiredIdentity
 	}
+	if (a.ProxyID == nil) != (current.ProxyID == nil) || (a.ProxyID != nil && *a.ProxyID != *current.ProxyID) {
+		return ctx, noop, browserid.ErrRetiredIdentity
+	}
 	proxy, err := resolveConfiguredProxyURL(ctx, s.proxies, current.ProxyID, current.Proxy)
 	if err != nil {
 		return ctx, noop, err
 	}
 	id := BrowserIdentityForAccount(current)
 	s.pool.RetireAccount(current.ID, id.Generation)
-	lease, err := s.pool.Acquire(ctx, id, browserid.Options{Proxy: proxy, Timeout: 30 * time.Second, ChatGPTCookies: current.Platform == PlatformOpenAI, NativeAPI: current.Platform == PlatformAntigravity, TLSProfile: s.profiles.ResolveTLSProfile(current)})
+	lease, err := s.pool.Acquire(ctx, id, browserid.Options{
+		Proxy: proxy, Timeout: 30 * time.Second, ChatGPTCookies: current.Platform == PlatformOpenAI,
+		NativeAPI:     native || current.Platform == PlatformAntigravity || current.Platform == PlatformGemini,
+		HeaderTimeout: headerTimeout, TLSProfile: s.profiles.ResolveTLSProfile(current),
+	})
 	if err != nil {
 		return ctx, noop, err
 	}
@@ -248,6 +259,11 @@ func (s *BrowserIdentityService) Prepare(ctx context.Context, operator string, i
 	}
 	if in.Mode != "auto" && in.Mode != "custom" {
 		return "", infraerrors.BadRequest("BROWSER_ID_MODE_INVALID", "select an enabled browser identity mode")
+	}
+	switch in.Platform {
+	case PlatformOpenAI, PlatformAnthropic, PlatformAntigravity, PlatformGemini, PlatformGrok:
+	default:
+		return "", infraerrors.BadRequest("BROWSER_ID_PLATFORM_INVALID", "platform has no browser authorization flow")
 	}
 	a := &Account{Platform: in.Platform, Type: AccountTypeOAuth, Extra: map[string]any{"browser_id_mode": in.Mode, "browser_id_template": in.Template, "browser_id_lang": in.Language}}
 	if err := NormalizeBrowserIdentityRecord(ctx, nil, a); err != nil {
@@ -382,7 +398,12 @@ func (s *BrowserIdentityService) BeginPreauth(ctx context.Context, id, operator,
 	if !enabled {
 		return ctx, func() {}, infraerrors.Conflict("BROWSER_ID_GLOBAL_DISABLED", "browser identity is globally disabled")
 	}
-	lease, err := s.pool.Acquire(ctx, session.Identity, browserid.Options{Proxy: proxy, Timeout: 30 * time.Second, ChatGPTCookies: platform == PlatformOpenAI, NativeAPI: platform == PlatformAntigravity, TLSProfile: session.TLSProfile})
+	options := browserid.Options{Proxy: proxy, Timeout: 30 * time.Second, ChatGPTCookies: platform == PlatformOpenAI,
+		NativeAPI: platform == PlatformAntigravity || platform == PlatformGemini, TLSProfile: session.TLSProfile}
+	if platform == PlatformGrok {
+		options.HeaderTimeout = 30 * time.Second
+	}
+	lease, err := s.pool.Acquire(ctx, session.Identity, options)
 	if err != nil {
 		return ctx, func() {}, err
 	}
@@ -393,7 +414,7 @@ func (s *BrowserIdentityService) BeginPreauth(ctx context.Context, id, operator,
 func (s *BrowserIdentityService) RecordAuthorization(ctx context.Context, id, operator, platform string, proxyID *int64, tokens map[string]any) error {
 	proof := map[string]string{}
 	keys := []string{"access_token", "refresh_token", "chatgpt_account_id", "chatgpt_user_id", "org_uuid", "account_uuid", "email_address", "sub", "team_id"}
-	if platform == PlatformAntigravity {
+	if platform == PlatformAntigravity || platform == PlatformGemini {
 		keys = append(keys, "email")
 	}
 	for _, key := range keys {
@@ -443,6 +464,9 @@ func (s *BrowserIdentityService) ClaimReauthorization(ctx context.Context, id, o
 }
 
 func (s *BrowserIdentityService) claimAccount(ctx context.Context, id, operator string, a *Account, groups []int64, requestedExtra map[string]any) (result *Account, resultErr error) {
+	if !BrowserIdentityEligible(a) {
+		return nil, ErrBrowserPreauthMismatch
+	}
 	defer func() {
 		if errors.Is(resultErr, ErrBrowserPreauthMismatch) {
 			s.preauthCounts[5].Add(1)
