@@ -43,6 +43,7 @@ func UserTraffic(recorder TrafficRecorder) gin.HandlerFunc {
 			return
 		}
 		started := time.Now()
+		service.MarkUsageIngress(c, started)
 		body := &trafficBody{ReadCloser: c.Request.Body, expected: c.Request.ContentLength}
 		if c.Request.Body != nil {
 			c.Request.Body = body

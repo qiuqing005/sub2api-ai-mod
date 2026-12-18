@@ -37,6 +37,7 @@ const (
 type PrereadBody struct {
 	body         []byte
 	reader       *bytes.Reader
+	readStarted  time.Time
 	readElapsed  time.Duration
 	readMeasured bool
 	// wire 是本包首读时记下的线上原文（解压前），wireEncoding 是它的 Content-Encoding。
@@ -88,7 +89,23 @@ func ForgetCommittedBody(req *http.Request) {
 // would present an incomplete upload as a successfully read, empty request.
 type failedUploadBody struct {
 	io.ReadCloser
+	started time.Time
 	elapsed time.Duration
+}
+
+// RequestBodyInterval keeps the first wire read separate from decompression and middleware rereads.
+func RequestBodyInterval(req *http.Request) (time.Time, time.Time) {
+	if req != nil {
+		switch b := req.Body.(type) {
+		case *failedUploadBody:
+			return b.started, b.started.Add(b.elapsed)
+		case *PrereadBody:
+			if b != nil && b.readMeasured {
+				return b.readStarted, b.readStarted.Add(b.readElapsed)
+			}
+		}
+	}
+	return time.Time{}, time.Time{}
 }
 
 // RequestBodyReadMillis reports the observed first read, excluding decoding and rereads.
@@ -120,7 +137,7 @@ func (p *PrereadBody) Wire() (wire []byte, encoding string, ok bool) {
 func NewPrereadBodyFrom(prev io.Reader, body []byte) *PrereadBody {
 	next := NewPrereadBody(body)
 	if p, ok := prev.(*PrereadBody); ok && p != nil {
-		next.readElapsed, next.readMeasured = p.readElapsed, p.readMeasured
+		next.readStarted, next.readElapsed, next.readMeasured = p.readStarted, p.readElapsed, p.readMeasured
 		if p.wire != nil && bytes.Equal(p.body, body) {
 			next.wire, next.wireEncoding = p.wire, p.wireEncoding
 		}
@@ -147,6 +164,7 @@ func ReadRequestBodyWithPrealloc(req *http.Request) ([]byte, error) {
 // owner may still retain it even if normalization creates a replacement.
 type requestBodyBuffer struct {
 	data         []byte
+	readStarted  time.Time
 	readElapsed  time.Duration
 	readMeasured bool
 	charged      int64
@@ -164,7 +182,7 @@ func (b *requestBodyBuffer) release(ctx context.Context) {
 
 func (b requestBodyBuffer) publish(req *http.Request) {
 	if !b.borrowed {
-		req.Body = &PrereadBody{body: b.data, reader: bytes.NewReader(b.data), wire: b.wire, wireEncoding: b.wireEncoding, readElapsed: b.readElapsed, readMeasured: b.readMeasured}
+		req.Body = &PrereadBody{body: b.data, reader: bytes.NewReader(b.data), wire: b.wire, wireEncoding: b.wireEncoding, readStarted: b.readStarted, readElapsed: b.readElapsed, readMeasured: b.readMeasured}
 	}
 }
 
@@ -180,7 +198,7 @@ func readRequestBodyWithBudget(req *http.Request, maxDecodedBytes int64) (reques
 		if maxDecodedBytes > 0 && int64(len(preread.Bytes())) > maxDecodedBytes {
 			return requestBodyBuffer{}, &http.MaxBytesError{Limit: maxDecodedBytes}
 		}
-		return requestBodyBuffer{data: preread.Bytes(), borrowed: true, readElapsed: preread.readElapsed, readMeasured: preread.readMeasured}, nil
+		return requestBodyBuffer{data: preread.Bytes(), borrowed: true, readStarted: preread.readStarted, readElapsed: preread.readElapsed, readMeasured: preread.readMeasured}, nil
 	}
 
 	capHint := requestBodyReadInitCap
@@ -213,12 +231,12 @@ func readRequestBodyWithBudget(req *http.Request, maxDecodedBytes int64) (reques
 			readErr.Elapsed = elapsed
 		}
 		if _, recorded := req.Body.(*failedUploadBody); !recorded {
-			req.Body = &failedUploadBody{ReadCloser: req.Body, elapsed: elapsed}
+			req.Body = &failedUploadBody{ReadCloser: req.Body, started: startedAt, elapsed: elapsed}
 		}
 		return requestBodyBuffer{}, err
 	}
 
-	raw.readElapsed, raw.readMeasured = time.Since(startedAt), true
+	raw.readStarted, raw.readElapsed, raw.readMeasured = startedAt, time.Since(startedAt), true
 	// 读完即回填成 PrereadBody：后续读取零拷贝拿到解码后的内容，同时留住线上原文。
 	if enc == "" || enc == "identity" {
 		raw.wire = raw.data
@@ -227,14 +245,14 @@ func readRequestBodyWithBudget(req *http.Request, maxDecodedBytes int64) (reques
 
 	decoded, err := decompressRequestBodyWithBudget(req.Context(), enc, raw.data, maxDecodedBytes)
 	if err != nil {
-		req.Body = &failedUploadBody{ReadCloser: req.Body, elapsed: raw.readElapsed}
+		req.Body = &failedUploadBody{ReadCloser: req.Body, started: startedAt, elapsed: raw.readElapsed}
 		raw.release(req.Context())
 		return requestBodyBuffer{}, fmt.Errorf("decode Content-Encoding %q: %w", enc, err)
 	}
 	// Raw relay keeps the compressed bytes alive alongside the decoded body.
 	// Transfer their reservation instead of refunding memory that is still held.
 	decoded.wire, decoded.wireCharged, decoded.wireEncoding = raw.data, raw.charged, enc
-	decoded.readElapsed, decoded.readMeasured = raw.readElapsed, raw.readMeasured
+	decoded.readStarted, decoded.readElapsed, decoded.readMeasured = raw.readStarted, raw.readElapsed, raw.readMeasured
 
 	req.Header.Del("Content-Encoding")
 	req.Header.Del("Content-Length")
@@ -397,14 +415,14 @@ func ReadLenientJSONRequestBodyWithPrealloc(req *http.Request, maxNormalizedByte
 	normalized, err := normalizeLenientJSONRequestBody(req.Context(), body.data, maxNormalizedBytes)
 	if err != nil {
 		if !body.borrowed && body.readMeasured {
-			req.Body = &failedUploadBody{ReadCloser: req.Body, elapsed: body.readElapsed}
+			req.Body = &failedUploadBody{ReadCloser: req.Body, started: body.readStarted, elapsed: body.readElapsed}
 		}
 		body.release(req.Context())
 		return nil, err
 	}
 	if normalized.charged > 0 {
 		borrowed := body.borrowed
-		normalized.readElapsed, normalized.readMeasured = body.readElapsed, body.readMeasured
+		normalized.readStarted, normalized.readElapsed, normalized.readMeasured = body.readStarted, body.readElapsed, body.readMeasured
 		body.release(req.Context())
 		normalized.borrowed = borrowed
 		normalized.publish(req)

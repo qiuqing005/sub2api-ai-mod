@@ -226,6 +226,7 @@ type AICredit struct {
 
 // UsageInfo 账号使用量信息
 type UsageInfo struct {
+	QuotaAnomalies     []QuotaAnomaly `json:"quota_anomalies,omitempty"`
 	Source             string         `json:"source,omitempty"`               // "passive" or "active"
 	UpdatedAt          *time.Time     `json:"updated_at,omitempty"`           // 更新时间
 	FiveHour           *UsageProgress `json:"five_hour"`                      // 5小时窗口
@@ -550,6 +551,7 @@ func (s *AccountUsageService) getUsageForAccount(ctx context.Context, account *A
 			}
 		}
 		s.addAnthropicQuotaWindowStats(ctx, account, usage)
+		usage.QuotaAnomalies = s.QuotaAnomalies(ctx, account, usage)
 
 		s.tryClearRecoverableAccountError(ctx, account)
 		return usage, nil
@@ -727,6 +729,7 @@ func (s *AccountUsageService) getPassiveUsageForAccount(ctx context.Context, acc
 	if account.IsSyntheticUITest() {
 		applySyntheticWindowStats(info, account.Extra)
 	}
+	info.QuotaAnomalies = s.QuotaAnomalies(ctx, account, info)
 
 	return info, nil
 }
@@ -909,6 +912,7 @@ func (s *AccountUsageService) getOpenAIUsage(ctx context.Context, account *Accou
 		}
 		usage.SevenDay.WindowStats = windowStatsFromAccountStats(stats)
 	}
+	usage.QuotaAnomalies = s.QuotaAnomalies(ctx, account, usage)
 
 	return usage, nil
 }

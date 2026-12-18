@@ -210,8 +210,7 @@
         <button type="button" class="btn btn-secondary px-2" :aria-label="t('common.reset')" :title="t('common.reset')" @click="reset">
           <Icon name="xCircle" size="sm" /><span class="max-sm:hidden">{{ t('common.reset') }}</span>
         </button>
-        <slot name="after-reset" />
-        <button v-if="mode === 'usage'" type="button" :disabled="pending || filters.has_retries != null || !!filters.request_id"
+        <button v-if="mode === 'usage'" type="button" :disabled="pending || filters.has_retries != null || !!filters.request_id || filters.native_compaction_v2 != null || filters.billing_mode != null || filters.upstream_model_mismatch != null"
           :title="t('admin.usage.cleanup.button')" :aria-label="t('admin.usage.cleanup.button')" class="p-2 text-gray-500 enabled:hover:text-red-600 disabled:opacity-40" @click="$emit('cleanup')">
           <Icon name="trash" size="sm" />
         </button>
@@ -223,6 +222,7 @@
             {{ t('usage.exportCsv') }}
           </button>
         </template>
+        <slot name="after-reset" />
       </div>
       <p v-if="manual && unresolved" role="status" class="mt-3 text-xs text-amber-700 dark:text-amber-400">
         {{ t('usage.workbench.chooseResult') }}
@@ -254,6 +254,7 @@ interface Props {
   /**
    * errors 模式:隐藏用量专属字段/按钮,显示错误类型+状态码(错误请求 tab 用)
    * ranking 模式:同 usage 但隐藏计费模式筛选与清理/导出按钮(用户排行 tab 用)
+   * cleanup 模式:只显示清理接口支持的筛选项(清理弹窗用)
    */
   // cleanup: 清理弹窗复用这张筛选条，但删除任务的 payload 只认其中一部分维度，
   // 不支持的维度必须不渲染——显示了却不生效，在不可逆删除上就是删多。

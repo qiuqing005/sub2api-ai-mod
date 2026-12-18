@@ -66,7 +66,7 @@ func (r *usageBillingRepository) Apply(ctx context.Context, cmd *service.UsageBi
 }
 
 func recordFailedSettlement(ctx context.Context, tx *sql.Tx, cmd *service.UsageBillingCommand) error {
-	if !cmd.FailedDelivery {
+	if !cmd.FailedDelivery && !cmd.DrainSettlement {
 		return nil
 	}
 	var balance, subscription float64
@@ -77,8 +77,8 @@ func recordFailedSettlement(ctx context.Context, tx *sql.Tx, cmd *service.UsageB
 		subscription = cmd.SubscriptionCost
 	}
 	_, err := tx.ExecContext(ctx, `INSERT INTO q_failed_request_settlements
-		(user_id, api_key_id, request_id, correlation_id, balance_usd, subscription_usd)
-		VALUES ($1, $2, $3, NULLIF($4,''), $5, $6)`, cmd.UserID, cmd.APIKeyID, cmd.RequestID, cmd.FailedCorrelationID, balance, subscription)
+		(user_id, api_key_id, request_id, correlation_id, balance_usd, subscription_usd, partial_delivery)
+		VALUES ($1, $2, $3, NULLIF($4,''), $5, $6, $7)`, cmd.UserID, cmd.APIKeyID, cmd.RequestID, cmd.FailedCorrelationID, balance, subscription, cmd.FailedDelivery)
 	return err
 }
 

@@ -53,6 +53,20 @@
             />
           </template>
           <template #gateway>
+            <div v-if="drainDraft" class="space-y-3 py-4 text-sm" data-testid="drain-settings">
+              <div>
+                <h4 class="font-medium text-gray-800 dark:text-gray-100">{{ localText('非流式断连续跑', 'Non-stream disconnect continuation') }}</h4>
+                <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">{{ localText('限制按单实例生效；仅客户端断连后续跑的请求占用并发。', 'Limits apply per instance; only requests continuing after a client disconnect consume slots.') }}</p>
+              </div>
+              <div class="grid gap-3 sm:grid-cols-2">
+                <label class="text-xs text-gray-700 dark:text-gray-300">{{ localText('续跑超时（秒，0 为禁用；启用时 30–3600）', 'Timeout (seconds, 0 disables; 30–3600 when enabled)') }}
+                  <input v-model.number="drainDraft.timeout_seconds" data-testid="drain-timeout" type="number" min="0" max="3600" step="1" class="input input-sm mt-1 w-full tabular-nums" />
+                </label>
+                <label class="text-xs text-gray-700 dark:text-gray-300">{{ localText('单实例并发上限（0 为不限）', 'Concurrent limit per instance (0 is unlimited)') }}
+                  <input v-model.number="drainDraft.max_concurrent" data-testid="drain-concurrency" type="number" min="0" max="100000" step="1" class="input input-sm mt-1 w-full tabular-nums" />
+                </label>
+              </div>
+            </div>
             <div class="flex items-center justify-between gap-4 py-3">
               <div>
                 <label class="text-sm font-medium text-gray-700 dark:text-gray-300">{{ t("admin.settings.scheduling.adaptiveTitle") }}</label>
@@ -8979,6 +8993,7 @@ import type {
   AuthSourceType,
   SystemSettings,
   MemorySettings,
+  NonStreamDrainSettings,
   UpdateSettingsRequest,
   DefaultSubscriptionSetting,
   DefaultPlatformQuotasMap,
@@ -9096,6 +9111,8 @@ let savedExtensions = extensionValues();
 const extensionDraft = ref(extensionValues());
 let savedMemory: MemorySettings | undefined;
 const memoryDraft = ref<MemorySettings>();
+let savedDrain: NonStreamDrainSettings | undefined;
+const drainDraft = ref<NonStreamDrainSettings>();
 const memoryRevision = ref(0);
 const settingsTabs = [
   { key: "general" as SettingsTab, icon: "home" as const },
@@ -11065,6 +11082,8 @@ async function loadSettings() {
     extensionDraft.value = { ...savedExtensions };
     savedMemory = settings.memory_settings;
     memoryDraft.value = savedMemory && { ...savedMemory };
+    savedDrain = settings.non_stream_drain_settings && { ...settings.non_stream_drain_settings };
+    drainDraft.value = savedDrain && { ...savedDrain };
     settings.payment_load_balance_strategy =
       settings.payment_load_balance_strategy || "round-robin";
     // Only assign non-null values from backend (null means unconfigured, keep defaults)
@@ -11864,6 +11883,16 @@ async function saveSettings() {
     appendAuthSourceDefaultsToUpdateRequest(payload, authSourceDefaults);
     const extensionPatch = changedExtensions(savedExtensions, extensionDraft.value);
     if (Object.keys(extensionPatch).length) payload.extension_flags = extensionPatch;
+    const drain = drainDraft.value;
+    if (drain && savedDrain && (drain.timeout_seconds !== savedDrain.timeout_seconds || drain.max_concurrent !== savedDrain.max_concurrent)) {
+      if (!Number.isInteger(drain.timeout_seconds) || (drain.timeout_seconds !== 0 && (drain.timeout_seconds < 30 || drain.timeout_seconds > 3600)) ||
+          !Number.isInteger(drain.max_concurrent) || drain.max_concurrent < 0 || drain.max_concurrent > 100000) {
+        activeTab.value = "extensions";
+        appStore.showError(localText('续跑超时须为 0 或 30 到 3600 的整数，并发上限须为 0 到 100000 的整数。', 'Timeout must be 0 or an integer from 30 to 3600; the concurrent limit must be an integer from 0 to 100000.'));
+        return;
+      }
+      payload.non_stream_drain_settings = { ...drain };
+    }
     const memory = memoryDraft.value;
     if (memory && savedMemory && (Object.keys(memory) as (keyof MemorySettings)[]).some(key => memory[key] !== savedMemory?.[key])) {
       const policy = { ...memory };
@@ -11883,6 +11912,10 @@ async function saveSettings() {
     );
     savedExtensions = { ...savedExtensions, ...extensionPatch, ...updated.extension_flags };
     extensionDraft.value = { ...savedExtensions };
+    if (payload.non_stream_drain_settings) {
+      savedDrain = { ...(updated.non_stream_drain_settings ?? payload.non_stream_drain_settings) };
+      drainDraft.value = { ...savedDrain };
+    }
     if (updated.memory_settings || payload.memory_settings) {
       savedMemory = updated.memory_settings ?? payload.memory_settings;
       memoryDraft.value = savedMemory && { ...savedMemory };

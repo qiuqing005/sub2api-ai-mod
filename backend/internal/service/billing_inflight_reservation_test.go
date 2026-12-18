@@ -121,6 +121,50 @@ func TestInflightEstimate_ChannelAliasUsesMappedModel(t *testing.T) {
 	require.InDelta(t, direct, est, 1e-12, "alias must be estimated as the channel-mapped billing model")
 }
 
+func TestInflightEstimate_UserRateTakesPrecedenceOverTemporaryRate(t *testing.T) {
+	gateway := newInflightEstimateGateway(t, nil)
+	rate := 1.0
+	// An explicit override can equal the regular group rate. Its source matters.
+	gateway.userGroupRateResolver = newUserGroupRateResolver(
+		&userGroupRateResolverRepoStub{rate: &rate}, gateway.userGroupRateCache, time.Minute, nil, "test",
+	)
+	openAI := &OpenAIGatewayService{
+		cfg: gateway.cfg, billingService: gateway.billingService, resolver: gateway.resolver,
+		userGroupRateResolver: gateway.userGroupRateResolver,
+	}
+	in, out := 1e-6, 2e-6
+	group := &Group{ID: 20, Platform: PlatformOpenAI, RateMultiplier: rate, ModelPricing: []ChannelModelPricing{
+		{Models: []string{"gpt-5.4"}, BillingMode: BillingModeToken, InputPrice: &in, OutputPrice: &out},
+	}}
+	key := &APIKey{User: &User{ID: 1}, GroupID: &group.ID, Group: group}
+	for _, tc := range []struct {
+		name  string
+		deps  inflightEstimateDeps
+		turns int
+	}{
+		{"single", gateway.inflightEstimateDeps(), 1},
+		{"video_read", openAI.inflightEstimateDeps(), 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := InflightEstimateRequest{Model: "gpt-5.4", BodyBytes: 4096, Turns: tc.turns}
+			group.TemporaryRateEnabled = false
+			want, priced := tc.deps.estimate(t.Context(), key, req)
+			require.True(t, priced)
+			require.Positive(t, want)
+			group.TemporaryRateEnabled = true
+			group.TemporaryRateMultiplier = 0
+			got, priced := tc.deps.estimate(t.Context(), key, req)
+			require.True(t, priced)
+			require.InDelta(t, want, got, 1e-12)
+			withoutOverride := tc.deps
+			withoutOverride.userGroupRate = nil
+			free, priced := withoutOverride.estimate(t.Context(), key, req)
+			require.True(t, priced)
+			require.Zero(t, free)
+		})
+	}
+}
+
 func TestInflightEstimate_GroupPerRequestPricing(t *testing.T) {
 	groupID := int64(20)
 	price := 0.5

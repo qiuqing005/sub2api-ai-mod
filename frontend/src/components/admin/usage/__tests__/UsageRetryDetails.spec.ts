@@ -7,6 +7,25 @@ vi.mock('vue-i18n', () => ({
 }))
 
 describe('UsageRetryDetails', () => {
+  it('separates same-account and switched attempts, and never substitutes header time for a missing stream failure time', async () => {
+    const row = { retry_count: 2, retry_attempts: [
+      { status: 200, stream_status: 503, elapsed_ms: 55, started_at_ms: 1000, account_id: 3, discarded: true },
+      { status: 429, elapsed_ms: 80, started_at_ms: 1300, account_id: 3, discarded: true },
+      { status: 200, elapsed_ms: 20, started_at_ms: 1500, account_id: 5 }
+    ] }
+    const w = mount(UsageRetryDetails, { props: { row, fields: ['attempts', 'route'], lastFirstMs: 90 } })
+    expect(w.text()).toContain('Same account')
+    expect(w.text()).toContain('Account switched')
+    expect(w.text()).toContain('Last dispatch to visible output · 90ms')
+    expect(w.findAll('li')[0].text()).toContain('503 · Not recorded')
+    expect(w.findAll('li')[0].text()).toContain('To next dispatch · 300ms')
+    await w.setProps({ fields: ['route'] })
+    expect(w.find('ol').exists()).toBe(false)
+    expect(w.text()).not.toContain('55ms')
+    await w.setProps({ row: { retry_count: 1, retry_attempts: [{ status: 502, elapsed_ms: 33 }, { status: 200, elapsed_ms: 20 }] } })
+    expect(w.text()).toContain('Account change unknown')
+    w.unmount()
+  })
   it('shows a stream failure separately from the HTTP headers of the same attempt', async () => {
     const row = { retry_count: 1, retry_duration_ms: 2050, retry_attempts: [
       { status: 200, elapsed_ms: 50, stream_status: 429, stream_failure_ms: 2050 },

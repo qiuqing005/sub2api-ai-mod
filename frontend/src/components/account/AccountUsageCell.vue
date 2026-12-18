@@ -668,6 +668,10 @@
     <template v-else>
       <div class="text-xs text-gray-400">-</div>
     </template>
+    <QuotaAnomalyNotice
+      v-if="usageInfo && !error && !loading && !activeQueryLoading && (isOpenAICodexUsageAccount || isAnthropicOAuthOrSetupToken)"
+      :usage="usageInfo"
+    />
   </div>
 
   <!-- Non-OAuth/Setup-Token accounts -->
@@ -768,6 +772,7 @@ import { formatCompactNumber, formatDateTime } from '@/utils/format'
 import { isOfficialGeminiBaseUrl } from '@/utils/geminiExplicitCache'
 import { supportsAccountQuota } from '@/utils/accountQuota'
 import UsageProgressBar from './UsageProgressBar.vue'
+import QuotaAnomalyNotice from './QuotaAnomalyNotice.vue'
 import AccountQuotaInfo from './AccountQuotaInfo.vue'
 import ClaudeResetCreditsCell from './ClaudeResetCreditsCell.vue'
 import OpenAIQuotaResetCell from './OpenAIQuotaResetCell.vue'
@@ -928,22 +933,7 @@ const hasOpenAIQuotaObservation = computed(() => {
 })
 
 function estimateWindowTotalCost(window?: AccountUsageInfo['seven_day']) {
-  const utilization = window?.utilization
-  const currentCost = window?.window_stats?.cost
-  if (
-    window?.utilization_unknown ||
-    typeof utilization !== 'number' ||
-    typeof currentCost !== 'number' ||
-    !Number.isFinite(utilization) ||
-    !Number.isFinite(currentCost) ||
-    utilization <= 0 ||
-    currentCost <= 0
-  ) {
-    return null
-  }
-
-  const estimate = (currentCost * 100) / utilization
-  return Number.isFinite(estimate) && estimate > 0 ? estimate : null
+  return window?.utilization_unknown ? null : estimateUsageTotalCost(window?.utilization, window?.window_stats)
 }
 
 const openAISevenDayEstimatedTotalCost = computed(() =>

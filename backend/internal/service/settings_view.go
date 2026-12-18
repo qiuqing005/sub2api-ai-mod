@@ -13,6 +13,7 @@ func firstNonEmpty(values ...string) string {
 
 type SystemSettings struct {
 	MemorySettings                      *MemorySettings
+	NonStreamDrainSettings              *NonStreamDrainSettings
 	ExtensionFlags                      ExtensionFlags
 	RegistrationEnabled                 bool
 	EmailVerifyEnabled                  bool

@@ -103,6 +103,9 @@ func (s *GatewayService) ForwardAsChatCompletions(
 	if !account.IsOAuth() {
 		// OAuth accounts get their id from the mimicry below.
 		anthropicBody = withChatCompletionsMetadataUserID(body, anthropicBody)
+		if account.Platform == PlatformAnthropic && account.Type == AccountTypeAPIKey && isClaudeAnthropicModel(mappedModel) {
+			anthropicBody = withClaudeChatSessionFallback(c, anthropicBody)
+		}
 	}
 
 	// 6. Apply Claude Code mimicry for OAuth accounts.
@@ -155,7 +158,7 @@ func (s *GatewayService) ForwardAsChatCompletions(
 				UpstreamURL: safeUpstreamURL(upstreamReq.URL.String()),
 			})
 		}
-		if resp.StatusCode == http.StatusUnauthorized && !retriedRotatedToken {
+		if resp.StatusCode == http.StatusUnauthorized && !retriedRotatedToken && (clientStream || ctx.Err() == nil) {
 			if rotatedToken := s.rotatedClaudeAccessToken(ctx, account, token); rotatedToken != "" {
 				_ = resp.Body.Close()
 				token = rotatedToken
@@ -376,6 +379,9 @@ func (s *GatewayService) handleCCBufferedFromAnthropic(
 	if failure := streamStatus.failure(); failure != nil {
 		_ = resp.Body.Close()
 		writeGatewayCCError(c, http.StatusBadGateway, "server_error", failure.message)
+		if skipDisconnectedBufferedUsage(c, &usage) {
+			return nil, failure.err
+		}
 		return &ForwardResult{
 			UpstreamResponseModel:         observer.Model(),
 			UpstreamResponseModelConflict: observer.Conflict(),

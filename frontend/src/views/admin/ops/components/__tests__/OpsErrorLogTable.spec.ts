@@ -9,7 +9,7 @@ vi.mock('vue-i18n', async (importOriginal) => {
   const actual = await importOriginal<typeof import('vue-i18n')>()
   return {
     ...actual,
-    useI18n: () => ({ t: (key: string) => key }),
+    useI18n: () => ({ t: (key: string) => key, locale: { value: 'zh' } }),
   }
 })
 
@@ -76,6 +76,20 @@ describe('OpsErrorLogTable user/api-key/account columns', () => {
 })
 
 describe('OpsErrorLogTable column order', () => {
+  it('keeps the diagnostic action when the usage page customizes error fields', async () => {
+    const wrapper = mountTable({ retry_count: 1, retry_duration_ms: 500 })
+    await wrapper.setProps({ display: ['gateway', 'status', 'category', 'retry', 'reason'] })
+    expect(wrapper.findAll('[data-field]').map(el => el.attributes('data-field'))).toEqual(['gateway', 'status', 'category', 'retry', 'reason'])
+    expect(wrapper.get('[data-field=gateway]').text()).toBe('anthropic')
+    expect(wrapper.get('[data-field=retry]').text()).not.toContain('500ms')
+    await wrapper.get('[data-sort=status]').trigger('click')
+    expect(wrapper.emitted('sort')?.[0]).toEqual(['status_code', 'desc'])
+    await wrapper.get('[data-row]').trigger('click')
+    expect(wrapper.get('.usage-drawer').text()).toContain('boom')
+    await wrapper.get('.usage-drawer .btn').trigger('click')
+    expect(wrapper.emitted('openErrorDetail')?.[0]).toEqual([1])
+  })
+
   it('puts time and response content first for ops without changing time sorting', async () => {
     const wrapper = mountTable({})
     await wrapper.setProps({ summaryFirst: true })

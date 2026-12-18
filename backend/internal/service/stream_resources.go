@@ -19,8 +19,9 @@ const (
 )
 
 type streamPressure struct {
-	at                time.Time
-	cpu, memory, disk bool
+	at                               time.Time
+	cpu, memory, disk                bool
+	cpuKnown, memoryKnown, diskKnown bool
 }
 
 type streamGovernor struct {
@@ -105,10 +106,11 @@ func streamIOPressure(raw string) float64 {
 func (p streamPressure) update(now time.Time, cpuPct, memoryPct, ioPct float64) streamPressure {
 	// Separate enter/exit thresholds. Missing signals revert to static policy.
 	return streamPressure{
-		at:     now,
-		cpu:    cpuPct >= 85 || (p.cpu && cpuPct >= 70),
-		memory: memoryPct >= 80 || (p.memory && memoryPct >= 70),
-		disk:   ioPct >= 10 || (p.disk && ioPct >= 4),
+		at:       now,
+		cpu:      cpuPct >= 85 || (p.cpu && cpuPct >= 70),
+		memory:   memoryPct >= 80 || (p.memory && memoryPct >= 70),
+		disk:     ioPct >= 10 || (p.disk && ioPct >= 4),
+		cpuKnown: cpuPct >= 0, memoryKnown: memoryPct >= 0, diskKnown: ioPct >= 0,
 	}
 }
 

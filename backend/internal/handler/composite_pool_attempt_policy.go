@@ -473,6 +473,9 @@ func (h *GatewayHandler) submitDelegatedOpenAIUsage(c *gin.Context, in delegated
 	if res == nil || in.APIKey == nil || in.Account == nil || h.openAIGatewayService == nil {
 		return
 	}
+	// Count the actual handoff, including partial results. The state transition
+	// is idempotent when the Messages path already recorded the same handoff.
+	service.NonStreamDisconnectDrainFromContext(c.Request.Context()).MarkBilling()
 	stampOpenAIRequestedReasoningEffort(res, c)
 	input := &service.OpenAIRecordUsageInput{
 		Result:             res,

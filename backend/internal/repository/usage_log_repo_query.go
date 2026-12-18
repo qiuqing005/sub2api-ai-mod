@@ -96,8 +96,9 @@ func (r *usageLogRepository) Delete(ctx context.Context, id int64) error {
 // UsageLogFilters represents filters for usage log queries
 type UsageLogFilters = usagestats.UsageLogFilters
 
-// ListWithFilters lists usage logs with optional filters (for admin)
-func (r *usageLogRepository) ListWithFilters(ctx context.Context, params pagination.PaginationParams, filters UsageLogFilters) ([]service.UsageLog, *pagination.PaginationResult, error) {
+// Keep the list and the unpaginated summary on the same predicates. Export
+// cursors belong only to the list.
+func usageLogConditions(filters UsageLogFilters) ([]string, []any) {
 	conditions := make([]string, 0, 9)
 	args := make([]any, 0, 9)
 
@@ -143,6 +144,11 @@ func (r *usageLogRepository) ListWithFilters(ctx context.Context, params paginat
 		conditions = append(conditions, fmt.Sprintf("created_at < $%d", len(args)+1))
 		args = append(args, *filters.EndTime)
 	}
+	return conditions, args
+}
+
+func (r *usageLogRepository) ListWithFilters(ctx context.Context, params pagination.PaginationParams, filters UsageLogFilters) ([]service.UsageLog, *pagination.PaginationResult, error) {
+	conditions, args := usageLogConditions(filters)
 	if cursor := filters.After; filters.Export && cursor != nil {
 		op := "<"
 		if params.NormalizedSortOrder("desc") == "asc" {
@@ -162,17 +168,9 @@ func (r *usageLogRepository) ListWithFilters(ctx context.Context, params paginat
 		args = append(args, cursor.ID)
 	}
 
-	whereClause := buildWhere(conditions)
-	var (
-		logs []service.UsageLog
-		page *pagination.PaginationResult
-		err  error
-	)
-	if filters.Export || shouldUseFastUsageLogTotal(filters) {
-		logs, page, err = r.listUsageLogsWithFastPagination(ctx, whereClause, args, params)
-	} else {
-		logs, page, err = r.listUsageLogsWithPagination(ctx, whereClause, args, params)
-	}
+	fast := filters.Export || shouldUseFastUsageLogTotal(filters)
+	adminSort := filters.AdminDiagnostics && !filters.Export
+	logs, page, err := r.listUsageLogPage(ctx, buildWhere(conditions), args, params, fast, adminSort)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -212,50 +210,82 @@ func shouldUseFastUsageLogTotal(filters UsageLogFilters) bool {
 }
 
 func (r *usageLogRepository) listUsageLogsWithPagination(ctx context.Context, whereClause string, args []any, params pagination.PaginationParams) ([]service.UsageLog, *pagination.PaginationResult, error) {
-	countQuery := "SELECT COUNT(*) FROM usage_logs " + whereClause
+	return r.listUsageLogPage(ctx, whereClause, args, params, false, false)
+}
+
+func (r *usageLogRepository) listUsageLogPage(ctx context.Context, whereClause string, args []any, params pagination.PaginationParams, fast, adminSort bool) ([]service.UsageLog, *pagination.PaginationResult, error) {
 	var total int64
-	if err := scanSingleRow(ctx, r.sql, countQuery, args, &total); err != nil {
-		return nil, nil, err
+	limit, offset := params.Limit(), params.Offset()
+	if fast {
+		limit++ // One extra row indicates another page without COUNT(*).
+	} else {
+		if err := scanSingleRow(ctx, r.sql, "SELECT COUNT(*) FROM usage_logs "+whereClause, args, &total); err != nil {
+			return nil, nil, err
+		}
 	}
 
-	limitPos := len(args) + 1
-	offsetPos := len(args) + 2
-	listArgs := append(append([]any{}, args...), params.Limit(), params.Offset())
-	query := fmt.Sprintf("SELECT %s FROM usage_logs %s ORDER BY %s LIMIT $%d OFFSET $%d", usageLogSelectColumns, whereClause, usageLogOrderBy(params), limitPos, offsetPos)
+	query := usageLogPageQuery(whereClause, len(args)+1, params, adminSort)
+	listArgs := append(append([]any{}, args...), limit, offset)
 	logs, err := r.queryUsageLogs(ctx, query, listArgs...)
 	if err != nil {
 		return nil, nil, err
+	}
+	if fast {
+		total = int64(offset) + int64(len(logs))
+		if len(logs) == limit {
+			logs = logs[:limit-1]
+		}
 	}
 	return logs, paginationResultFromTotal(total, params), nil
 }
 
-func (r *usageLogRepository) listUsageLogsWithFastPagination(ctx context.Context, whereClause string, args []any, params pagination.PaginationParams) ([]service.UsageLog, *pagination.PaginationResult, error) {
-	limit := params.Limit()
-	offset := params.Offset()
-
-	limitPos := len(args) + 1
-	offsetPos := len(args) + 2
-	listArgs := append(append([]any{}, args...), limit+1, offset)
-	query := fmt.Sprintf("SELECT %s FROM usage_logs %s ORDER BY %s LIMIT $%d OFFSET $%d", usageLogSelectColumns, whereClause, usageLogOrderBy(params), limitPos, offsetPos)
-
-	logs, err := r.queryUsageLogs(ctx, query, listArgs...)
-	if err != nil {
-		return nil, nil, err
+func usageLogPageQuery(where string, limitPos int, params pagination.PaginationParams, adminSort bool) string {
+	if adminSort {
+		if keys := usageLatencyKeys(params.SortBy, where); keys != "" {
+			// Sort narrow keys across the full selection before fetching wide rows.
+			dir := strings.ToUpper(params.NormalizedSortOrder(pagination.SortOrderDesc))
+			order := "sort_value " + dir + " NULLS LAST, id " + dir
+			return fmt.Sprintf(`SELECT %s FROM (
+				%s
+				ORDER BY %s LIMIT $%d OFFSET $%d
+			) page JOIN usage_logs USING (id) ORDER BY %s`,
+				usageLogSelectColumns, keys, order, limitPos, limitPos+1, order)
+		}
 	}
+	return fmt.Sprintf("SELECT %s FROM usage_logs %s ORDER BY %s LIMIT $%d OFFSET $%d",
+		usageLogSelectColumns, where, usageLogOrderBy(params), limitPos, limitPos+1)
+}
 
-	hasMore := false
-	if len(logs) > limit {
-		hasMore = true
-		logs = logs[:limit]
+func usageLatencyKeys(key, where string) string {
+	var metric string
+	switch strings.ToLower(strings.TrimSpace(key)) {
+	case "first_token_ms":
+		metric = "first_token_ms"
+	case "duration_ms":
+		metric = "duration_ms"
+	case "output_tps":
+		// Match formatUsageOutputRate, including legacy request types and full duration.
+		metric = fmt.Sprintf(`CASE WHEN output_tokens > 0 AND duration_ms > 0
+			AND image_count = 0 AND image_output_tokens = 0 AND billing_mode IS DISTINCT FROM 'image'
+			AND request_type <> %d THEN output_tokens::double precision * 1000 / duration_ms END`, service.RequestTypeLive)
+	case "body_read_ms":
+		// Match hydrateBodyReadTimes, counting even events without a measurement.
+		// A join lets PostgreSQL choose between a bulk scan and request ID lookups.
+		return `SELECT id, CASE WHEN ms ~ '^[0-9]{1,19}$' THEN ms::numeric END AS sort_value
+			FROM (
+				SELECT u.id, CASE WHEN count(*) = 1 THEN max(t.connection_metrics->>'body_read_ms') END AS ms
+				FROM (SELECT id, user_id, api_key_id,
+					CASE WHEN request_id LIKE 'client:%' THEN substr(request_id, 8) END AS correlation
+					FROM usage_logs ` + where + `) u
+				LEFT JOIN user_traffic_events t ON t.request_id <> '' AND t.request_id = u.correlation
+					AND t.user_id = u.user_id AND t.api_key_id = u.api_key_id
+					AND t.started_at >= (SELECT retained_from FROM user_traffic_retention WHERE singleton)
+				GROUP BY u.id
+			) timings`
+	default:
+		return ""
 	}
-
-	total := int64(offset) + int64(len(logs))
-	if hasMore {
-		// 只保证“还有下一页”，避免对超大表做全量 COUNT(*)。
-		total = int64(offset) + int64(limit) + 1
-	}
-
-	return logs, paginationResultFromTotal(total, params), nil
+	return "SELECT id, " + metric + " AS sort_value FROM usage_logs " + where
 }
 
 func usageLogOrderBy(params pagination.PaginationParams) string {

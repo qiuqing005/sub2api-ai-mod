@@ -298,6 +298,13 @@ type UsageLogFilters struct {
 	EndTime               *time.Time
 	// ExactTotal requests exact COUNT(*) for pagination. Default false for fast large-table paging.
 	ExactTotal bool
+	// Only the full admin handler may opt in to diagnostic aggregates and ordering.
+	AdminDiagnostics bool `json:"-"`
+}
+
+type AdminUsageMetrics struct {
+	TotalRetries    int64    `json:"total_retries"`
+	FirstTokenP50Ms *float64 `json:"first_token_p50_ms"`
 }
 
 // UsageStats represents usage statistics
@@ -316,6 +323,8 @@ type UsageStats struct {
 	Endpoints                []EndpointStat `json:"endpoints,omitempty"`
 	UpstreamEndpoints        []EndpointStat `json:"upstream_endpoints,omitempty"`
 	EndpointPaths            []EndpointStat `json:"endpoint_paths,omitempty"`
+	// Ordinary usage responses serialize UsageStats directly.
+	AdminMetrics AdminUsageMetrics `json:"-"`
 }
 
 // PlatformUsage 表示某用户/某 API key 在单个"有效平台"维度的用量明细。

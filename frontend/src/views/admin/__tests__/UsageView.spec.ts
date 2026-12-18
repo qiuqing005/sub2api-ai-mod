@@ -87,6 +87,12 @@ vi.mock('xlsx', () => ({
 
 vi.mock('@/api/admin/ops', () => ({
   listErrorLogs,
+  getDashboardOverview: vi.fn().mockResolvedValue({ system_metrics: null }),
+}))
+vi.mock('@/stores/auth', () => ({ useAuthStore: () => ({ user: { id: 27, role: 'admin' }, isAdmin: true }) }))
+vi.mock('@/stores/adminSettings', () => ({ useAdminSettingsStore: () => ({ opsMonitoringEnabled: true }) }))
+vi.mock('@/api/client', () => ({
+  apiClient: { get: vi.fn().mockResolvedValue({ data: { items: [] } }) },
 }))
 
 vi.mock('@/stores/app', () => ({
@@ -138,7 +144,7 @@ const UsageFiltersStub = defineComponent({
   template: '<div><span data-test="user-filter-label">{{ userKeyword }}</span><slot name="after-reset" /></div>',
 })
 const UsageTableStub = {
-  props: ['columns'],
+  props: ['display'],
   emits: ['userClick'],
   template: '<div data-test="usage-table"><button class="user-click" @click="$emit(\'userClick\', 2)">user</button></div>',
 }
@@ -522,24 +528,15 @@ describe('admin UsageView request ID column visibility', () => {
     await wrapper.vm.$nextTick()
 
     const usageTable = wrapper.findComponent(UsageTableStub)
-    expect(usageTable.props('columns')).not.toEqual(
-      expect.arrayContaining([expect.objectContaining({ key: 'request_id' })]),
-    )
-    expect(usageTable.props('columns')).not.toEqual(
-      expect.arrayContaining([expect.objectContaining({ key: 'tps' })]),
-    )
-
-    await wrapper.get('button[title="admin.users.columnSettings"]').trigger('click')
-    const requestIdToggle = wrapper.findAll('button').find((button) => button.text() === 'Request ID')
-    expect(requestIdToggle).toBeDefined()
-    await requestIdToggle!.trigger('click')
-
-    expect(usageTable.props('columns')).toEqual(
-      expect.arrayContaining([expect.objectContaining({ key: 'request_id', label: 'Request ID' })]),
-    )
+    expect(usageTable.props('display')).not.toContain('id')
+    expect(usageTable.props('display')).toHaveLength(25)
+    await wrapper.get('[data-testid=usage-display-settings]').trigger('click')
+    await wrapper.get('input[value=id]').setValue(true)
+    expect(usageTable.props('display')).not.toContain('id')
+    await wrapper.get('[data-testid=apply-display]').trigger('click')
+    expect(usageTable.props('display')).toContain('id')
     expect(localStorage.setItem).toHaveBeenCalledWith(
-      'usage-hidden-columns-version',
-      'route-gateway-hidden-by-default',
+      'usage-display:v1:admin/usage:admin:27', expect.stringContaining('"id"'),
     )
   })
 
@@ -570,18 +567,11 @@ describe('admin UsageView request ID column visibility', () => {
     await wrapper.vm.$nextTick()
 
     const usageTable = wrapper.findComponent(UsageTableStub)
-    expect(usageTable.props('columns')).not.toEqual(
-      expect.arrayContaining([expect.objectContaining({ key: 'upstream_request_id' })]),
-    )
-
-    await wrapper.get('button[title="admin.users.columnSettings"]').trigger('click')
-    const upstreamToggle = wrapper.findAll('button').find((button) => button.text() === 'Upstream ID')
-    expect(upstreamToggle).toBeDefined()
-    await upstreamToggle!.trigger('click')
-
-    expect(usageTable.props('columns')).toEqual(
-      expect.arrayContaining([expect.objectContaining({ key: 'upstream_request_id', label: 'Upstream ID' })]),
-    )
+    expect(usageTable.props('display')).not.toContain('upstream')
+    await wrapper.get('[data-testid=usage-display-settings]').trigger('click')
+    await wrapper.get('input[value=upstream]').setValue(true)
+    await wrapper.get('[data-testid=apply-display]').trigger('click')
+    expect(usageTable.props('display')).toContain('upstream')
   })
 
   it('shows username column by default and allows hiding it from column settings', async () => {
@@ -611,17 +601,11 @@ describe('admin UsageView request ID column visibility', () => {
     await wrapper.vm.$nextTick()
 
     const usageTable = wrapper.findComponent(UsageTableStub)
-    expect(usageTable.props('columns')).toEqual(
-      expect.arrayContaining([expect.objectContaining({ key: 'username', label: 'Username' })]),
-    )
-
-    await wrapper.get('button[title="admin.users.columnSettings"]').trigger('click')
-    const usernameToggle = wrapper.get('[data-testid="usage-column-toggle-username"]')
-    await usernameToggle.trigger('click')
-
-    expect(usageTable.props('columns')).not.toEqual(
-      expect.arrayContaining([expect.objectContaining({ key: 'username' })]),
-    )
+    expect(usageTable.props('display')).toContain('username')
+    await wrapper.get('[data-testid=usage-display-settings]').trigger('click')
+    await wrapper.get('input[value=username]').setValue(false)
+    await wrapper.get('[data-testid=apply-display]').trigger('click')
+    expect(usageTable.props('display')).not.toContain('username')
   })
 })
 

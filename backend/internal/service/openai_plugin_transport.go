@@ -22,11 +22,11 @@ func (s *OpenAIGatewayService) doOpenAIUpstream(request *http.Request, proxyURL 
 		observer = observers[0]
 	}
 	return observeGatewayUpstream(observer, func() (*http.Response, error) {
-		return s.sendOpenAIUpstream(request, proxyURL, account)
+		return s.sendOpenAIUpstreamObserved(request, proxyURL, account, observer)
 	})
 }
 
-func (s *OpenAIGatewayService) sendOpenAIUpstream(request *http.Request, proxyURL string, account *Account) (*http.Response, error) {
+func (s *OpenAIGatewayService) sendOpenAIUpstreamObserved(request *http.Request, proxyURL string, account *Account, observer *gin.Context) (*http.Response, error) {
 	// ChatGPT cookie 回放（openai_codex_cookies.go）：出站前带上该账号罐里的 cookie，拿到响应
 	// 后收 Set-Cookie。插件路径与直连路径都经过这里，两条路一致。
 	rawURL := ""
@@ -35,7 +35,12 @@ func (s *OpenAIGatewayService) sendOpenAIUpstream(request *http.Request, proxyUR
 	}
 	s.codexCookies.Attach(account, rawURL, request.Header)
 	send := func(req *http.Request) (*http.Response, error) {
-		return s.doOpenAIUpstreamRoundTrip(req, proxyURL, account)
+		resp, err := s.doOpenAIUpstreamRoundTrip(req, proxyURL, account, observer)
+		if req != request && req.GetBody == nil {
+			// A wait-limit context owns a shallow copy. Never widen replay permissions.
+			request.GetBody = nil
+		}
+		return resp, err
 	}
 	var resp *http.Response
 	var err error
@@ -50,7 +55,10 @@ func (s *OpenAIGatewayService) sendOpenAIUpstream(request *http.Request, proxyUR
 	return resp, err
 }
 
-func (s *OpenAIGatewayService) doOpenAIUpstreamRoundTrip(request *http.Request, proxyURL string, account *Account) (*http.Response, error) {
+func (s *OpenAIGatewayService) doOpenAIUpstreamRoundTrip(request *http.Request, proxyURL string, account *Account, observer *gin.Context) (*http.Response, error) {
+	if observer != nil {
+		observer.Set(usageIdentityKey, UsageIdentityObservation{})
+	}
 	// Explicit account TLS profiles must reach the transport, including with cookies.
 	if s.pluginManager != nil && !account.IsTLSFingerprintEnabled() {
 		response, handled, err := s.pluginManager.RoundTripOpenAIOAuth(request.Context(), request, proxyURL, account)
@@ -60,12 +68,30 @@ func (s *OpenAIGatewayService) doOpenAIUpstreamRoundTrip(request *http.Request, 
 	}
 	// Compress only what goes over the wire, after every step that reads or
 	// rewrites the body (including plugins) has run.
-	if err := applyCodexRequestCompression(request, account); err != nil {
+	var raw int64
+	upload, _ := request.Body.(*openAIStreamUpload)
+	var originalSegments *segmentedOpenAIBody
+	if upload != nil {
+		originalSegments = upload.segments
+	}
+	if request.Header.Get("Content-Encoding") == "" {
+		raw = request.ContentLength
+	}
+	if err := applyObservedCodexCompression(request, account, observer); err != nil {
 		return nil, err
 	}
+	segmented := originalSegments != nil && !originalSegments.encodeFallback
+	observeWire(observer, request, raw, &segmented)
+	// Forward inspects this exact request for replay and stream commitment.
+	// Keep its identity when installing a per-attempt trace.
+	if traced := TraceUsageConnection(observer, request); traced != request {
+		*request = *traced
+	}
 	if profile := s.resolveTLSProfile(account); profile != nil {
+		observeUsageIdentity(observer, account, request, "account_tls", "")
 		return s.httpUpstream.DoWithTLS(request, proxyURL, account.ID, account.Concurrency, profile)
 	}
+	observeUsageIdentity(observer, account, request, "standard", "")
 	return s.httpUpstream.Do(request, proxyURL, account.ID, account.Concurrency)
 }
 

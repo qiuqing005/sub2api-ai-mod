@@ -729,50 +729,9 @@ func (r *usageLogRepository) GetGlobalStats(ctx context.Context, startTime, endT
 	return stats, nil
 }
 
-// GetStatsWithFilters gets usage statistics with optional filters
-func (r *usageLogRepository) GetStatsWithFilters(ctx context.Context, filters UsageLogFilters) (*UsageStats, error) {
-	conditions := make([]string, 0, 9)
-	args := make([]any, 0, 9)
-
-	if filters.UserID > 0 {
-		conditions = append(conditions, fmt.Sprintf("user_id = $%d", len(args)+1))
-		args = append(args, filters.UserID)
-	}
-	if filters.APIKeyID > 0 {
-		conditions = append(conditions, fmt.Sprintf("api_key_id = $%d", len(args)+1))
-		args = append(args, filters.APIKeyID)
-	}
-	if filters.AccountID > 0 {
-		conditions = append(conditions, fmt.Sprintf("account_id = $%d", len(args)+1))
-		args = append(args, filters.AccountID)
-	}
-	if filters.GroupID > 0 {
-		conditions = append(conditions, fmt.Sprintf("group_id = $%d", len(args)+1))
-		args = append(args, filters.GroupID)
-	}
-	conditions, args = appendUsageLogModelWhereCondition(conditions, args, filters.Model, filters.ModelFilterSource)
-	conditions, args = appendRequestTypeOrStreamWhereCondition(conditions, args, filters.RequestType, filters.Stream)
-	conditions, args = appendNativeCompactionV2WhereCondition(conditions, args, filters.NativeCompactionV2, "")
-	if filters.HasRetries != nil {
-		conditions = append(conditions, usageRetryCondition("retry_count", *filters.HasRetries))
-	}
-	if filters.BillingType != nil {
-		conditions = append(conditions, fmt.Sprintf("billing_type = $%d", len(args)+1))
-		args = append(args, int16(*filters.BillingType))
-	}
-	conditions, args = appendUsageLogBillingModeWhereCondition(conditions, args, filters.BillingMode)
-	if filters.UpstreamModelMismatch != nil {
-		conditions = append(conditions, upstreamModelMismatchCondition("upstream_model_mismatch", *filters.UpstreamModelMismatch))
-	}
-	if filters.StartTime != nil {
-		conditions = append(conditions, fmt.Sprintf("created_at >= $%d", len(args)+1))
-		args = append(args, *filters.StartTime)
-	}
-	if filters.EndTime != nil {
-		conditions = append(conditions, fmt.Sprintf("created_at < $%d", len(args)+1))
-		args = append(args, *filters.EndTime)
-	}
-
+func (r *usageLogRepository) usageStatsQuery(filters UsageLogFilters) (string, []any) {
+	conditions, args := usageLogConditions(filters)
+	where := buildWhere(conditions)
 	query := fmt.Sprintf(`
 		WITH scoped AS (
 			SELECT
@@ -810,7 +769,7 @@ func (r *usageLogRepository) GetStatsWithFilters(ctx context.Context, filters Us
 			(upstream_endpoint),
 			(inbound_endpoint, upstream_endpoint)
 		)
-	`, buildWhere(conditions))
+	`, where)
 
 	if filters.StartTime != nil && filters.EndTime != nil && filters.RequestID == "" &&
 		r.canReadGroupHours(*filters.StartTime, *filters.EndTime, filters.UserID, filters.APIKeyID, filters.AccountID, filters.GroupID,
@@ -823,7 +782,23 @@ func (r *usageLogRepository) GetStatsWithFilters(ctx context.Context, filters Us
 			COALESCE(SUM(duration_sum)::numeric / NULLIF(SUM(duration_count),0),0)
 			FROM scoped GROUP BY GROUPING SETS ((), (inbound_endpoint), (upstream_endpoint), (inbound_endpoint, upstream_endpoint))`
 		args = []any{*filters.StartTime, *filters.EndTime, filters.GroupID}
+		where = "WHERE created_at >= $1 AND created_at < $2 AND group_id = $3"
 	}
+	if filters.AdminDiagnostics {
+		// Hourly rollups have no retry or TTFT samples. Aggregate raw observations
+		// once in the same snapshot, outside the four endpoint grouping sets.
+		query = `SELECT breakdown.*, metrics.* FROM (` + query + `) breakdown CROSS JOIN (
+			SELECT COALESCE(SUM(retry_count), 0) AS total_retries,
+				percentile_cont(0.5) WITHIN GROUP (ORDER BY first_token_ms) AS first_token_p50_ms
+			FROM usage_logs ` + where + `
+		) metrics`
+	}
+	return query, args
+}
+
+// GetStatsWithFilters gets usage statistics with optional filters.
+func (r *usageLogRepository) GetStatsWithFilters(ctx context.Context, filters UsageLogFilters) (*UsageStats, error) {
+	query, args := r.usageStatsQuery(filters)
 	stats := &UsageStats{}
 	var totalAccountCost float64
 	rows, err := r.sql.QueryContext(ctx, query, args...)
@@ -839,7 +814,7 @@ func (r *usageLogRepository) GetStatsWithFilters(ctx context.Context, filters Us
 			requests, inputTokens, outputTokens, cacheCreationTokens, cacheReads int64
 			cost, actualCost, accountCost, averageDurationMs                     float64
 		)
-		if err := rows.Scan(
+		dest := []any{
 			&inboundGrouped,
 			&upstreamGrouped,
 			&inboundEndpoint,
@@ -853,7 +828,11 @@ func (r *usageLogRepository) GetStatsWithFilters(ctx context.Context, filters Us
 			&actualCost,
 			&accountCost,
 			&averageDurationMs,
-		); err != nil {
+		}
+		if filters.AdminDiagnostics {
+			dest = append(dest, &stats.AdminMetrics.TotalRetries, &stats.AdminMetrics.FirstTokenP50Ms)
+		}
+		if err := rows.Scan(dest...); err != nil {
 			return nil, err
 		}
 

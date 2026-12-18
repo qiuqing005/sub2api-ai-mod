@@ -2,10 +2,12 @@ package admin
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/adminaccess"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/usagestats"
 	"github.com/Wei-Shaw/sub2api/internal/service"
@@ -18,6 +20,7 @@ type adminUsageRepoCapture struct {
 	listParams   pagination.PaginationParams
 	listFilters  usagestats.UsageLogFilters
 	statsFilters usagestats.UsageLogFilters
+	stats        usagestats.UsageStats
 }
 
 func (s *adminUsageRepoCapture) ListWithFilters(ctx context.Context, params pagination.PaginationParams, filters usagestats.UsageLogFilters) ([]service.UsageLog, *pagination.PaginationResult, error) {
@@ -33,7 +36,8 @@ func (s *adminUsageRepoCapture) ListWithFilters(ctx context.Context, params pagi
 
 func (s *adminUsageRepoCapture) GetStatsWithFilters(ctx context.Context, filters usagestats.UsageLogFilters) (*usagestats.UsageStats, error) {
 	s.statsFilters = filters
-	return &usagestats.UsageStats{}, nil
+	stats := s.stats
+	return &stats, nil
 }
 
 func newAdminUsageRequestTypeTestRouter(repo *adminUsageRepoCapture) *gin.Engine {
@@ -143,6 +147,62 @@ func TestAdminUsageListRequestIDFilter(t *testing.T) {
 
 	require.Equal(t, http.StatusOK, rec.Code)
 	require.Equal(t, "req-0123", repo.listFilters.RequestID)
+}
+
+func TestAdminUsageListAndStatsShareDiagnosticFilters(t *testing.T) {
+	repo := &adminUsageRepoCapture{}
+	router := newAdminUsageRequestTypeTestRouter(repo)
+	for _, query := range []string{
+		"request_id=%20client:abc%20",
+		"start_date=2026-03-08&timezone=America%2FNew_York&model=shown&has_retries=false",
+		"end_date=2026-03-08&group_id=5&billing_mode=token&request_type=stream",
+	} {
+		for _, path := range []string{"/admin/usage", "/admin/usage/stats"} {
+			req := httptest.NewRequest(http.MethodGet, path+"?"+query+"&page=3&page_size=2&sort_by=body_read_ms&nocache=1", nil)
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, req)
+			require.Equal(t, http.StatusOK, rec.Code)
+		}
+		require.True(t, repo.listFilters.AdminDiagnostics)
+		require.Equal(t, "body_read_ms", repo.listParams.SortBy)
+		require.Equal(t, repo.listFilters, repo.statsFilters)
+	}
+}
+
+func TestAdminUsageStatsMetricsCacheAndAccess(t *testing.T) {
+	repo := &adminUsageRepoCapture{}
+	router := newAdminUsageRequestTypeTestRouter(repo)
+	get := func(extra string, restricted bool, cache string) map[string]any {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, "/admin/usage/stats?model=metrics-cache&start_date=2026-03-08&end_date=2026-03-08"+extra, nil)
+		if restricted {
+			req = req.WithContext(adminaccess.WithPrincipal(req.Context(), &adminaccess.Principal{}))
+		}
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		require.Equal(t, http.StatusOK, rec.Code)
+		require.Equal(t, cache, rec.Header().Get("X-Usage-Stats-Cache"))
+		var body struct{ Data map[string]any }
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &body))
+		return body.Data
+	}
+	repo.stats.AdminMetrics = usagestats.AdminUsageMetrics{TotalRetries: 7, FirstTokenP50Ms: new(10.5)}
+	all := get("", false, "miss")
+	require.Equal(t, 7.0, all["total_retries"])
+	require.Equal(t, 10.5, all["first_token_p50_ms"])
+	restricted := get("&admin_diagnostics=true", true, "bypass")
+	require.False(t, repo.statsFilters.AdminDiagnostics)
+	require.NotContains(t, restricted, "total_retries")
+	require.NotContains(t, restricted, "first_token_p50_ms")
+	repo.stats.AdminMetrics = usagestats.AdminUsageMetrics{}
+	missing := get("&request_id=%20client:one%20", false, "bypass")
+	require.Equal(t, "client:one", repo.statsFilters.RequestID)
+	require.Equal(t, 0.0, missing["total_retries"])
+	require.Contains(t, missing, "first_token_p50_ms")
+	require.Nil(t, missing["first_token_p50_ms"])
+	repo.stats.AdminMetrics.FirstTokenP50Ms = new(0.0)
+	require.Equal(t, 0.0, get("&request_id=client:two", false, "bypass")["first_token_p50_ms"])
+	require.Equal(t, all, get("", false, "hit"))
 }
 
 func TestAdminUsageListInvalidExactTotal(t *testing.T) {

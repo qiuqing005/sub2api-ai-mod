@@ -1,5 +1,6 @@
 import { defineComponent } from 'vue'
 import { flushPromises, mount } from '@vue/test-utils'
+import { setDialogDraftUserIdResolver } from '@/composables/useDialogDraft'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   BUILTIN_PLATFORM_CATALOG,
@@ -260,6 +261,37 @@ describe('CreateAccountModal OpenAI long-context billing', () => {
   })
 
   afterEach(() => vi.useRealTimers())
+
+  it('previews a template and keeps its model selection through create-form default watchers', async () => {
+    const key = 'sub2api:account-templates:v1:703'
+    setDialogDraftUserIdResolver(() => 703)
+    localStorage.setItem(key, JSON.stringify([{ models: [{ from: 'gpt-5.2', to: 'gpt-5.2' }], priority: 8, concurrency: 7 }]))
+    try {
+      const wrapper = mountModal()
+      await selectButtonByText(wrapper, 'OpenAI')
+      await selectButtonByText(wrapper, 'API Key')
+      await wrapper.get('[data-tour="account-form-name"]').setValue('new account')
+      await wrapper.get('form input[type="password"]').setValue('fixture')
+      await selectButtonByText(wrapper, 'admin.accounts.modelMapping')
+      const details = wrapper.get<HTMLDetailsElement>('[data-testid="account-config-panel"] details')
+      details.element.open = true
+      await details.trigger('toggle')
+      await wrapper.get('[data-testid="template-select"]').setValue('0')
+      expect(details.text()).toContain('gpt-5.2')
+      await details.get('[data-testid="template-models"]').setValue(true)
+      await details.get('[data-testid="template-priority"]').setValue(true)
+      await details.get('[data-testid="template-confirm"]').trigger('click')
+      await flushPromises()
+      expect(createAccountMock).not.toHaveBeenCalled()
+      await wrapper.get('form#create-account-form').trigger('submit.prevent')
+      await flushPromises()
+      expect(createAccountMock.mock.calls[0][0]).toMatchObject({ priority: 8, concurrency: 10 })
+      expect(createAccountMock.mock.calls[0][0].credentials.model_mapping).toEqual({ 'gpt-5.2': 'gpt-5.2' })
+    } finally {
+      localStorage.removeItem(key)
+      setDialogDraftUserIdResolver(null)
+    }
+  })
 
   it('saves opt-in TLS configuration for OpenAI API key accounts', async () => {
     const wrapper = mountModal()
@@ -607,6 +639,33 @@ describe('CreateAccountModal OpenAI long-context billing', () => {
     await flushPromises()
 
     expect(importCodexSessionMock.mock.calls[0]?.[0]?.extra?.codex_request_compression).toBe(true)
+  })
+
+  it('shows and submits Codex video_read bridge override only for OpenAI OAuth accounts', async () => {
+    const untouched = await openCodexImportStep()
+    await untouched.get('[data-testid="import-codex-session"]').trigger('click')
+    await flushPromises()
+    expect(importCodexSessionMock.mock.calls[0]?.[0]?.extra).not.toHaveProperty('codex_video_read_bridge')
+    untouched.unmount()
+
+    importCodexSessionMock.mockClear()
+    const wrapper = mountModal()
+    await selectButtonByText(wrapper, 'OpenAI')
+    expect(wrapper.find('[data-testid="create-codex-video-read-bridge-select"]').exists()).toBe(true)
+
+    await wrapper.findComponent('[data-testid="create-codex-video-read-bridge-select"]').vm.$emit('update:modelValue', 'enabled')
+    await wrapper.get('form#create-account-form input[type="text"]').setValue('Codex Video OAuth')
+    await wrapper.get('form#create-account-form').trigger('submit.prevent')
+    await wrapper.get('[data-testid="import-codex-session"]').trigger('click')
+    await flushPromises()
+    expect(importCodexSessionMock.mock.calls[0]?.[0]?.extra?.codex_video_read_bridge).toBe(true)
+    wrapper.unmount()
+
+    const apiKeyWrapper = mountModal()
+    await selectButtonByText(apiKeyWrapper, 'OpenAI')
+    await selectButtonByText(apiKeyWrapper, 'API Key')
+    expect(apiKeyWrapper.find('[data-testid="create-codex-video-read-bridge-select"]').exists()).toBe(false)
+    apiKeyWrapper.unmount()
   })
 
   it('enables upstream billing probes by default for new OpenAI API key accounts', async () => {

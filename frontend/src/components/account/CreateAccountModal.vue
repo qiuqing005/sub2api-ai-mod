@@ -45,6 +45,9 @@
       @submit.prevent="handleSubmit"
       class="space-y-5"
     >
+      <AccountConfigPanel v-if="show" ref="configPanel" :key="`${form.platform}-${form.type}`" :check="configCheck"
+        :current="configTemplate.values.value" :supported="configTemplate.supported.value"
+        :proxy-ids="proxies.map(p => p.id)" @apply="configTemplate.apply" />
       <div>
         <div class="mb-1 flex flex-wrap items-center justify-between gap-2">
           <label class="input-label mb-0">{{ t('admin.accounts.accountName') }}</label>
@@ -3051,6 +3054,11 @@
         </div>
       </div>
 
+      <AccountIdentityPanel :platform="form.platform" :type="form.type"
+        :browser="browserIdentity.options.value" :browser-enabled="extensions.browser_identity_enabled"
+        :tls="tlsFingerprintEnabled" :strategy-enabled="extensions.codex_strategy_enabled" :mode="codexFingerprintMode"
+        :experimental="codexFingerprintConvergence" :zstd-enabled="extensions.codex_zstd_enabled" :compression="codexCompressionOverride"
+        :session-enabled="extensions.antigravity_identity_enabled" :reuse="antigravityIdentity.antigravity_session_id_reuse" />
       <AntigravityIdentitySettings
         v-if="extensions.antigravity_identity_enabled && form.platform === 'antigravity' && form.type === 'oauth'"
         v-model="antigravityIdentity"
@@ -3425,7 +3433,7 @@
         </div>
       </div>
 
-      <div>
+      <div tabindex="-1" data-config-proxy>
         <div class="mb-1 flex items-center gap-2">
           <label class="input-label mb-0">{{ t('admin.accounts.proxy') }}</label>
           <ProxyAdBanner />
@@ -3748,6 +3756,7 @@
           </div>
           <button
             type="button"
+            data-config-cli
             @click="codexCLIOnlyEnabled = !codexCLIOnlyEnabled"
             :class="[
               'relative inline-flex h-6 w-11 flex-shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none focus:ring-2 focus:ring-primary-500 focus:ring-offset-2',
@@ -3822,6 +3831,28 @@
         </div>
       </div>
 
+      <!-- Codex 视频读取桥接（仅 OpenAI OAuth） -->
+      <div
+        v-if="form.platform === 'openai' && form.type === 'oauth'"
+        class="border-t border-gray-200 pt-4 dark:border-dark-600"
+      >
+        <div class="flex items-center justify-between gap-4">
+          <div class="min-w-0">
+            <label class="input-label mb-0">{{ t('admin.accounts.openai.codexVideoReadBridge') }}</label>
+            <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">
+              {{ t('admin.accounts.openai.codexVideoReadBridgeDesc') }}
+            </p>
+          </div>
+          <div class="w-52 flex-shrink-0">
+            <Select
+              v-model="codexVideoReadBridgeMode"
+              data-testid="create-codex-video-read-bridge-select"
+              :options="codexVideoReadBridgeModeOptions"
+            />
+          </div>
+        </div>
+      </div>
+
       <CodexStrategySettings
         v-if="extensions.codex_strategy_enabled && form.platform === 'openai' && accountCategory === 'oauth-based'"
         v-model:mode="codexFingerprintMode"
@@ -3842,7 +3873,7 @@
               {{ t('admin.accounts.openai.compactModeDesc') }}
             </p>
           </div>
-          <div class="w-44">
+          <div class="w-44" data-config-compact tabindex="-1">
             <Select v-model="openAICompactMode" :options="openAICompactModeOptions" />
           </div>
         </div>
@@ -4084,7 +4115,9 @@
     </div>
 
     <template #footer>
-      <div v-if="step === 1" class="flex justify-end gap-3">
+      <div v-if="step === 1" class="flex flex-wrap justify-end gap-3">
+        <button v-if="configPanel?.warning" type="button" class="mr-auto text-xs text-amber-700 underline dark:text-amber-300"
+          @click="configPanel.showPreview()">{{ configPanel.warning }}</button>
         <button @click="handleClose" type="button" class="btn btn-secondary">
           {{ t('common.cancel') }}
         </button>
@@ -4396,7 +4429,11 @@
 </template>
 
 <script setup lang="ts">
-import { ref, reactive, computed, watch } from 'vue'
+import { ref, reactive, computed, watch, toRef } from 'vue'
+import AccountConfigPanel from './AccountConfigPanel.vue'
+import AccountIdentityPanel from './AccountIdentityPanel.vue'
+import { useAccountTemplate } from './accountConfigTemplate'
+import type { AccountConfigCheck } from './accountConfigConflicts'
 import { useI18n } from 'vue-i18n'
 import { useAppStore } from '@/stores/app'
 import { useDialogDraft } from '@/composables/useDialogDraft'
@@ -5129,6 +5166,13 @@ const codexCLIOnlyAppServerEnabled = ref(false)
 const extensions = useAdminExtensions()
 const claudeCompression = ref<ClaudeCompression>('auto')
 const codexCompressionOverride = ref<boolean>()
+type CodexVideoReadBridgeMode = 'inherit' | 'enabled' | 'disabled'
+const codexVideoReadBridgeMode = ref<CodexVideoReadBridgeMode>('inherit')
+const codexVideoReadBridgeModeOptions = computed(() => [
+  { value: 'inherit' as CodexVideoReadBridgeMode, label: t('admin.accounts.openai.codexVideoReadBridgeInherit') },
+  { value: 'enabled' as CodexVideoReadBridgeMode, label: t('admin.accounts.openai.codexVideoReadBridgeEnabled') },
+  { value: 'disabled' as CodexVideoReadBridgeMode, label: t('admin.accounts.openai.codexVideoReadBridgeDisabled') },
+])
 const codexFingerprintMode = ref<CodexFingerprintMode>('off')
 const codexFingerprintConvergence = ref(false)
 const codexRequestCompressionEnabled = computed({
@@ -5457,6 +5501,36 @@ const form = reactive({
   expires_at: null as number | null
 })
 
+const configPanel = ref<InstanceType<typeof AccountConfigPanel>>()
+const configTemplate = useAccountTemplate({
+  scope: 'create', platform: () => form.platform, type: () => form.type,
+  modelDisabled: () => isOpenAIModelRestrictionDisabled.value, mode: modelRestrictionMode,
+  allowed: allowedModels, mappings: modelMappings, antigravity: antigravityModelMappings,
+  proxy_id: toRef(form, 'proxy_id'), concurrency: toRef(form, 'concurrency'),
+  priority: toRef(form, 'priority'), load_factor: toRef(form, 'load_factor'),
+  flatten: openaiFlattenNamespacesEnabled, video: codexVideoReadBridgeMode
+})
+const configCheck = computed<AccountConfigCheck>(() => ({
+  scope: 'create', openai: form.platform === 'openai',
+  models: configTemplate.rows.value.length > 0, mapping: configTemplate.rows.value.some(row => row.to && row.to !== row.from),
+  passthrough: openaiPassthroughEnabled.value, filter: openaiPassthroughModelFilterEnabled.value,
+  compactOff: openAICompactMode.value === 'force_off', compactMapping: openAICompactModelMappings.value.some(row => row.from && row.to),
+  textDisabled: form.type === 'apikey' && !openAITextGenerationCapabilityEnabled.value,
+  proxyMissing: !!form.proxy_id && !props.proxies.some(p => p.id === form.proxy_id),
+  codexMode: extensions.value.codex_strategy_enabled ? codexFingerprintMode.value : undefined,
+  experimental: codexFingerprintConvergence.value,
+  compression: extensions.value.codex_zstd_enabled ? codexCompressionOverride.value : undefined,
+  cliOff: !codexCLIOnlyEnabled.value, appServer: codexCLIOnlyAppServerEnabled.value
+}))
+
+async function fillAntigravityDefaults() {
+  const draft = antigravityModelMappings.value
+  const mappings = await fetchAntigravityDefaultMappings()
+  if (form.platform === 'antigravity' && draft === antigravityModelMappings.value && !draft.length) {
+    antigravityModelMappings.value = [...mappings]
+  }
+}
+
 const accountDraft = useDialogDraft({
   key: () => 'admin:create-account',
   state: form,
@@ -5538,9 +5612,7 @@ watch(
       // Antigravity: 默认使用映射模式并填充默认映射
       if (form.platform === 'antigravity') {
         antigravityModelRestrictionMode.value = 'mapping'
-        fetchAntigravityDefaultMappings().then(mappings => {
-          antigravityModelMappings.value = [...mappings]
-        })
+        void fillAntigravityDefaults()
         antigravityWhitelistModels.value = []
       } else {
         antigravityWhitelistModels.value = []
@@ -5622,9 +5694,7 @@ watch(
     // Antigravity: 默认使用映射模式并填充默认映射
     if (newPlatform === 'antigravity') {
       antigravityModelRestrictionMode.value = 'mapping'
-      fetchAntigravityDefaultMappings().then(mappings => {
-        antigravityModelMappings.value = [...mappings]
-      })
+      void fillAntigravityDefaults()
       antigravityWhitelistModels.value = []
       accountCategory.value = 'oauth-based'
       antigravityAccountType.value = 'oauth'
@@ -5684,6 +5754,7 @@ watch(
       codexCompressionOverride.value = undefined
       codexFingerprintMode.value = 'off'
       codexFingerprintConvergence.value = false
+      codexVideoReadBridgeMode.value = 'inherit'
     }
     if (newPlatform !== 'anthropic') {
       anthropicPassthroughEnabled.value = false
@@ -5718,6 +5789,7 @@ watch(
       codexCompressionOverride.value = undefined
       codexFingerprintMode.value = 'off'
       codexFingerprintConvergence.value = false
+      codexVideoReadBridgeMode.value = 'inherit'
     }
     if (platform !== 'openai' || category !== 'apikey') {
       openAIIgnoreDefaultServiceTierDowngradeEnabled.value = false
@@ -5758,7 +5830,7 @@ const handleSelectGeminiOAuthType = (oauthType: 'code_assist' | 'google_one' | '
 watch(
   [modelRestrictionMode, () => form.platform],
   ([newMode]) => {
-    if (newMode === 'whitelist') {
+    if (newMode === 'whitelist' && !configTemplate.applyingModels()) {
       allowedModels.value = [...getModelsByPlatform(form.platform)]
     }
   }
@@ -6131,9 +6203,7 @@ const resetForm = () => {
 
   antigravityModelRestrictionMode.value = 'mapping'
   antigravityWhitelistModels.value = []
-  fetchAntigravityDefaultMappings().then(mappings => {
-    antigravityModelMappings.value = [...mappings]
-  })
+  antigravityModelMappings.value = []
   poolModeEnabled.value = false
   poolModeRetryCount.value = DEFAULT_POOL_MODE_RETRY_COUNT
   poolModeRetryStatusCodesInput.value = ''
@@ -6165,6 +6235,7 @@ const resetForm = () => {
   codexCLIOnlyAppServerEnabled.value = false
   codexCompressionOverride.value = undefined
   claudeCompression.value = 'auto'
+  codexVideoReadBridgeMode.value = 'inherit'
   codexFingerprintMode.value = 'off'
   codexFingerprintConvergence.value = false
   anthropicPassthroughEnabled.value = false
@@ -6288,6 +6359,14 @@ const buildOpenAIExtra = (base?: Record<string, unknown>): Record<string, unknow
     extra.codex_request_compression = codexCompressionOverride.value
   } else {
     delete extra.codex_request_compression
+  }
+  delete extra.codex_video_read_bridge_enabled
+  if (form.type === 'oauth' && codexVideoReadBridgeMode.value === 'enabled') {
+    extra.codex_video_read_bridge = true
+  } else if (form.type === 'oauth' && codexVideoReadBridgeMode.value === 'disabled') {
+    extra.codex_video_read_bridge = false
+  } else {
+    delete extra.codex_video_read_bridge
   }
   // 收敛是显式 opt-in：off 即默认值，不落键；device/session/full 必须显式写入，
   // 否则管理员的选择会被当成默认而丢失（#5610）。

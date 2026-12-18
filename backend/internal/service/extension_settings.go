@@ -136,3 +136,5 @@ func (flags ExtensionFlags) writeUpdates(updates map[string]string) error {
 }
 
 func UsageInspectionEnabled() bool { return extensionEnabled(extInspection) }
+
+func UsageInflightEnabled() bool { return extensionEnabled(extLiveUsage) }

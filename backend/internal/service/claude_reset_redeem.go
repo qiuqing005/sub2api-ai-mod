@@ -212,6 +212,9 @@ func (s *ClaudeResetCreditService) redeemOnce(ctx context.Context, id int64, ope
 	if persistErr != nil {
 		return &ClaudeResetOutcome{Outcome: ClaudeResetOutcomeUnknown, Reason: "result_persistence_failed"}, nil
 	}
+	if outcome.Outcome == ClaudeResetOutcomeReset {
+		NoteQuotaReset(id, s.now())
+	}
 	if outcome.Outcome != ClaudeResetOutcomeUnknown {
 		if fresh, e := s.fetchBlock(ctx, token, proxy); e == nil {
 			outcome.Credits = projectClaudeResetCredits(fresh, s.now())

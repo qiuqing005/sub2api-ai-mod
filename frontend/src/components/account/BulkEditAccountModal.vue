@@ -17,6 +17,9 @@
         </span>
       </div>
 
+      <AccountConfigPanel v-if="show" ref="configPanel" :key="`${targetSelectedPlatforms}-${targetSelectedTypes}`" :check="configCheck"
+        :current="configTemplate.values.value" :supported="configTemplate.supported.value"
+        :proxy-ids="proxies.map(p => p.id)" @apply="configTemplate.apply" />
       <!-- Mixed platform warning -->
       <div v-if="isMixedPlatform" class="rounded-lg bg-amber-50 p-4 dark:bg-amber-900/20">
         <p class="text-sm text-amber-700 dark:text-amber-400">
@@ -1445,6 +1448,36 @@
         </AccountEditSection>
 
         <AccountEditSection section="tools" :changes="changes.tools">
+          <!-- Codex 视频读取桥接（仅 OpenAI OAuth） -->
+          <div v-if="allOpenAIOAuthOnly" class="border-t border-gray-200 pt-4 dark:border-dark-600">
+            <div class="mb-3 flex items-center justify-between">
+              <label
+                id="bulk-edit-codex-video-read-bridge-label"
+                class="input-label mb-0"
+                for="bulk-edit-codex-video-read-bridge-enabled"
+              >
+                {{ t('admin.accounts.openai.codexVideoReadBridge') }}
+              </label>
+              <input
+                id="bulk-edit-codex-video-read-bridge-enabled"
+                v-model="enableCodexVideoReadBridge"
+                type="checkbox"
+                class="rounded border-gray-300 text-primary-600 focus:ring-primary-500"
+              />
+            </div>
+            <div :class="!enableCodexVideoReadBridge && 'pointer-events-none opacity-50'">
+              <p class="mb-2 text-xs text-gray-500 dark:text-gray-400">
+                {{ t('admin.accounts.openai.codexVideoReadBridgeDesc') }}
+              </p>
+              <Select
+                v-model="codexVideoReadBridgeMode"
+                data-testid="bulk-codex-video-read-bridge-select"
+                :options="codexVideoReadBridgeModeOptions"
+                aria-labelledby="bulk-edit-codex-video-read-bridge-label"
+              />
+            </div>
+          </div>
+
           <!-- OpenAI Codex namespace 工具摊平（兼容开关，仅 OAuth） -->
           <div
             v-if="allOpenAIOAuthOnly"
@@ -1588,6 +1621,8 @@
     <template #footer>
       <div class="flex w-full flex-wrap items-center justify-end gap-2">
         <AccountSectionActions scope="bulk" @toggle="toggleSections" />
+        <button v-if="configPanel?.warning" type="button" class="text-xs text-amber-700 underline dark:text-amber-300"
+          @click="configPanel.showPreview()">{{ configPanel.warning }}</button>
         <button type="button" class="btn btn-secondary" @click="handleClose">
           {{ t('common.cancel') }}
         </button>
@@ -1663,6 +1698,9 @@ import GroupSelector from '@/components/common/GroupSelector.vue'
 import ModelWhitelistSelector from '@/components/account/ModelWhitelistSelector.vue'
 import Icon from '@/components/icons/Icon.vue'
 import AccountEditSection from './AccountEditSection.vue'
+import AccountConfigPanel from './AccountConfigPanel.vue'
+import { useAccountTemplate } from './accountConfigTemplate'
+import type { AccountConfigCheck } from './accountConfigConflicts'
 import AccountSectionActions from './AccountSectionActions.vue'
 import UpstreamBalanceAlert from './UpstreamBalanceAlert.vue'
 import { balanceAlertDraft } from './upstreamBalanceAlert'
@@ -1723,6 +1761,7 @@ const emit = defineEmits<{
 const { t } = useI18n()
 const appStore = useAppStore()
 const { editor, toggleSections, revealInvalid, revealSection } = useAccountSections()
+const configPanel = ref<InstanceType<typeof AccountConfigPanel>>()
 
 // Platform awareness
 const targetMode = computed(() => props.target?.mode ?? 'selected')
@@ -1928,6 +1967,14 @@ const bulkCompression = computed(() => {
   return null
 })
 watch(bulkCompression, () => { compression.value = undefined })
+type CodexVideoReadBridgeMode = 'inherit' | 'enabled' | 'disabled'
+const enableCodexVideoReadBridge = ref(false)
+const codexVideoReadBridgeMode = ref<CodexVideoReadBridgeMode>('inherit')
+const codexVideoReadBridgeModeOptions = computed(() => [
+  { value: 'inherit' as CodexVideoReadBridgeMode, label: t('admin.accounts.openai.codexVideoReadBridgeInherit') },
+  { value: 'enabled' as CodexVideoReadBridgeMode, label: t('admin.accounts.openai.codexVideoReadBridgeEnabled') },
+  { value: 'disabled' as CodexVideoReadBridgeMode, label: t('admin.accounts.openai.codexVideoReadBridgeDisabled') },
+])
 const enableCodexFingerprintMode = ref(false)
 const codexFingerprintMode = ref<CodexFingerprintMode>('off')
 const codexFingerprintConvergence = ref<boolean>()
@@ -1952,7 +1999,7 @@ const changes = computed(() => ({
     enableUpstreamBillingAutoProbe.value, enableBalanceAlert.value && allBillingProbeCapable.value,
     enableRpmLimit.value, userMsgQueueMode.value !== null),
   proxy: countSelected(enableProxy.value, enableHeaderOverride.value, !!bulkCompression.value && compression.value !== undefined),
-  tools: Number(enableOpenAIFlattenNamespaces.value),
+  tools: countSelected(enableOpenAIFlattenNamespaces.value, enableCodexVideoReadBridge.value && allOpenAIOAuthOnly.value),
   images: Number(enableOpenAIImageSizeTiers.value && allOpenAIPassthroughCapable.value),
   environment: Number(enableCodexFingerprintMode.value && extensions.value.codex_strategy_enabled && allOpenAIOAuth.value),
   groups: Number(enableGroups.value)
@@ -2033,6 +2080,32 @@ const openAITextGenerationCapabilityEnabled = computed(() =>
 const openAIResponsesModeApplicable = computed(
   () => !enableOpenAIEndpointCapabilities.value || openAITextGenerationCapabilityEnabled.value
 )
+const configTemplate = useAccountTemplate({
+  scope: 'bulk', platform: () => targetSelectedPlatforms.value.length === 1 ? targetSelectedPlatforms.value[0] : undefined,
+  type: () => targetSelectedTypes.value.length === 1 ? targetSelectedTypes.value[0] : undefined,
+  modelDisabled: () => isOpenAIModelRestrictionDisabled.value, mode: modelRestrictionMode,
+  allowed: allowedModels, mappings: modelMappings, proxy_id: proxyId, concurrency, load_factor: loadFactor,
+  priority, flatten: openaiFlattenNamespacesEnabled, video: codexVideoReadBridgeMode,
+  enabled: {
+    models: enableModelRestriction, proxy_id: enableProxy, concurrency: enableConcurrency,
+    load_factor: enableLoadFactor, priority: enablePriority, flatten: enableOpenAIFlattenNamespaces,
+    video: enableCodexVideoReadBridge
+  }
+})
+const configCheck = computed<AccountConfigCheck>(() => ({
+  scope: 'bulk', openai: allOpenAIExtraSettingsCapable.value, mixed: isMixedPlatform.value,
+  canPassthrough: allOpenAIPassthroughCapable.value,
+  models: enableModelRestriction.value, mapping: enableModelRestriction.value && configTemplate.rows.value.some(row => row.from !== row.to),
+  passthrough: enableOpenAIPassthrough.value ? openaiPassthroughEnabled.value : undefined,
+  filter: enableOpenAIPassthroughModelFilter.value ? openaiPassthroughModelFilterEnabled.value : undefined,
+  compactOff: enableOpenAICompactMode.value && openAICompactMode.value === 'force_off',
+  compactMapping: enableOpenAICompactModelMapping.value && openAICompactModelMappings.value.some(row => row.from && row.to),
+  textDisabled: allOpenAIAPIKey.value && !openAIResponsesModeApplicable.value,
+  proxyMissing: enableProxy.value && !!proxyId.value && !props.proxies.some(p => p.id === proxyId.value),
+  codexMode: changes.value.environment ? codexFingerprintMode.value : undefined,
+  experimental: codexFingerprintConvergence.value, compression: compression.value,
+  cliOff: !enableCodexCLIOnly.value || !codexCLIOnlyEnabled.value, appServer: enableCodexCLIOnlyAppServer.value
+}))
 
 const normalizeOpenAIEndpointCapabilities = (values: OpenAIEndpointCapability[]) => {
   const allowed: OpenAIEndpointCapability[] = ['chat_completions', 'embeddings', 'seedance']
@@ -2359,6 +2432,19 @@ const buildUpdatePayload = (): Record<string, unknown> | null => {
     extra.codex_cli_only_allow_app_server = codexCLIOnlyAppServerEnabled.value
   }
 
+  if (enableCodexVideoReadBridge.value && allOpenAIOAuthOnly.value) {
+    const extra = ensureExtra()
+    // 批量更新走 JSONB 合并：inherit 时显式写 null 清除账号级覆盖并回退到渠道/全局策略。
+    extra.codex_video_read_bridge_enabled = null
+    if (codexVideoReadBridgeMode.value === 'enabled') {
+      extra.codex_video_read_bridge = true
+    } else if (codexVideoReadBridgeMode.value === 'disabled') {
+      extra.codex_video_read_bridge = false
+    } else {
+      extra.codex_video_read_bridge = null
+    }
+  }
+
   if (bulkCompression.value && compression.value !== undefined) {
     ensureExtra()[bulkCompression.value] = compression.value
   }
@@ -2641,6 +2727,8 @@ watch(
       balanceAlert.value = balanceAlertDraft()
       enableCodexCLIOnly.value = false
       enableCodexCLIOnlyAppServer.value = false
+      enableCodexVideoReadBridge.value = false
+      codexVideoReadBridgeMode.value = 'inherit'
       enableCodexFingerprintMode.value = false
       codexFingerprintConvergence.value = undefined
       compression.value = undefined

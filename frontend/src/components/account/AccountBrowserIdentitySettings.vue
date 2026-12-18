@@ -5,7 +5,7 @@
     </div>
     <div class="grid gap-3 sm:grid-cols-2">
       <label data-testid="browser-account-mode" class="min-w-0 text-xs text-gray-600 dark:text-gray-300">{{ zh ? '账号模式' : 'Account mode' }}
-        <select class="input mt-1" :value="modelValue.mode" :disabled="busy || !status?.enabled" @change="update('mode', $event)">
+        <select class="input mt-1" :value="modelValue.mode" :disabled="busy || locked || !status?.enabled" @change="update('mode', $event)">
           <option value="off">{{ zh ? '关闭' : 'Off' }}</option>
           <option value="auto">{{ zh ? '自动绑定' : 'Automatic' }}</option>
           <option value="custom">{{ zh ? '指定模板' : 'Custom template' }}</option>
@@ -13,12 +13,12 @@
       </label>
       <slot name="tls" :inline="true" />
       <label v-if="modelValue.mode !== 'off'" class="min-w-0 text-xs text-gray-600 dark:text-gray-300">{{ zh ? '语言' : 'Language' }}
-        <select class="input mt-1" :disabled="busy || !status?.enabled" :value="modelValue.language" @change="update('language', $event)">
+        <select class="input mt-1" :disabled="busy || locked || !status?.enabled" :value="modelValue.language" @change="update('language', $event)">
           <option v-for="lang in ['en-US', 'en-GB', 'zh-CN', 'ja-JP']" :key="lang" :value="lang">{{ lang }}</option>
         </select>
       </label>
       <label v-if="modelValue.mode === 'custom'" class="min-w-0 text-xs text-gray-600 dark:text-gray-300">{{ zh ? '浏览器模板' : 'Browser template' }}
-        <select class="input mt-1" :disabled="busy || !status?.enabled" :value="modelValue.template" @change="update('template', $event)">
+        <select class="input mt-1" :disabled="busy || locked || !status?.enabled" :value="modelValue.template" @change="update('template', $event)">
           <option v-if="!templates.some(t => t.id === modelValue.template)" :value="modelValue.template">{{ modelValue.template }} ({{ zh ? '兼容回退' : 'fallback' }})</option>
           <option v-for="template in templates" :key="template.id" :value="template.id">{{ template.id }} @{{ template.revision }}</option>
         </select>
@@ -30,12 +30,12 @@
     <div v-else-if="canReset" class="flex flex-wrap items-center gap-x-3 gap-y-2 text-xs text-gray-600 dark:text-gray-300">
       <span v-if="extra?.browser_id_template" class="break-all">{{ extra.browser_id_template }}<template v-if="extra.browser_id_revision"> @{{ extra.browser_id_revision }}</template></span>
       <span>{{ zh ? '代数' : 'Generation' }} {{ extra?.browser_id_gen }}</span>
-      <span v-if="extra?.browser_id_subject_hash && extra.browser_id_subject_hash !== 'none'" class="break-all">{{ extra.browser_id_subject_hash }}</span>
-      <button type="button" class="btn btn-secondary btn-sm" :disabled="busy" :aria-busy="busy" @click="reset">
+      <button type="button" class="btn btn-secondary btn-sm" :disabled="busy || locked" :aria-busy="busy" @click="reset">
         {{ busy ? (zh ? '正在生成…' : 'Resetting…') : (zh ? '重新生成身份' : 'Reset identity') }}
       </button>
     </div>
     <div v-if="status" class="flex flex-wrap gap-x-4 gap-y-1 text-xs text-gray-500 dark:text-gray-400">
+      <span>{{ zh ? '实例总计' : 'Instance totals' }}</span>
       <span>{{ zh ? '连接' : 'Clients' }} {{ status.stats.active }}</span>
       <span>{{ zh ? '排空' : 'Draining' }} {{ status.stats.draining }}</span>
       <span>{{ zh ? '在途操作' : 'Operations' }} {{ status.stats.leases }}</span>
@@ -58,8 +58,8 @@ import { getBrowserIdentityStatus, resetBrowserIdentity, type BrowserIdentitySta
 import { readBrowserIdentity, type BrowserIdentityOptions } from '@/utils/accountBrowserIdentity'
 import { extractApiErrorMessage } from '@/utils/apiError'
 
-const props = defineProps<{ modelValue: BrowserIdentityOptions; accountId?: number; extra?: Record<string, unknown> | null }>()
-const emit = defineEmits<{ 'update:modelValue': [BrowserIdentityOptions]; reset: [Record<string, unknown>] }>()
+const props = defineProps<{ modelValue: BrowserIdentityOptions; accountId?: number; extra?: Record<string, unknown> | null; locked?: boolean }>()
+const emit = defineEmits<{ 'update:modelValue': [BrowserIdentityOptions]; reset: [Record<string, unknown>]; resetting: [boolean] }>()
 const { locale } = useI18n()
 const zh = computed(() => (locale?.value || 'zh').startsWith('zh'))
 const status = ref<BrowserIdentityStatus>()
@@ -115,8 +115,9 @@ async function loadStatus() {
 
 async function reset() {
   const id = props.accountId
-  if (!id || busy.value || !canReset.value) return
+  if (!id || props.locked || busy.value || !canReset.value) return
   busy.value = true
+  emit('resetting', true)
   error.value = success.value = ''
   failedLoad.value = false
   try {
@@ -126,9 +127,11 @@ async function reset() {
     success.value = zh.value ? '身份已重新生成。' : 'Identity reset.'
     await loadStatus()
   } catch (err) {
+    if (id !== props.accountId) return
     error.value = message(err, zh.value ? '重新生成身份失败，请稍后重试。' : 'Unable to reset identity. Try again later.')
   } finally {
     busy.value = false
+    emit('resetting', false)
   }
 }
 onMounted(loadStatus)

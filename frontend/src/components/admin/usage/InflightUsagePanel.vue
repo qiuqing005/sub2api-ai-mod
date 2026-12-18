@@ -30,6 +30,16 @@
           <Icon name="refresh" size="sm" :class="loading && 'motion-safe:animate-spin'" />
         </button>
       </div>
+      <div v-if="admin && drainStats" data-testid="drain-stats" class="flex flex-wrap gap-x-4 gap-y-1 border-t border-amber-100 px-3 py-2 text-gray-600 dark:border-amber-900 dark:text-gray-300">
+        <span class="font-medium">{{ zh ? '本实例续跑' : 'Continuation on this instance' }}</span>
+        <span>{{ zh ? '进行中' : 'Active' }} {{ drainStats.active }}</span>
+        <span :title="zh ? '进入计费流程，不保证扣费成功' : 'Entered billing; successful charging is not guaranteed'">{{ zh ? '进入计费' : 'Entered billing' }} {{ drainStats.completed }}</span>
+        <span>{{ zh ? '未计费' : 'Unbilled' }} {{ drainStats.unbilled }}</span>
+        <span>{{ zh ? '超时' : 'Timed out' }} {{ drainStats.timed_out }}</span>
+        <span>{{ zh ? '拒绝' : 'Rejected' }} {{ drainStats.rejected }}</span>
+        <span>{{ zh ? '超时' : 'Timeout' }} {{ drainStats.timeout_seconds }}s · {{ zh ? '上限' : 'Limit' }} {{ drainStats.max_concurrent || (zh ? '不限' : 'Unlimited') }}</span>
+        <span class="w-full text-gray-500 dark:text-gray-400">{{ zh ? '计数按实例累计；进入计费不保证已扣费成功。' : 'Counts are per instance; entering billing does not guarantee a successful charge.' }}</span>
+      </div>
       <div v-if="rows.length" class="max-h-[min(40vh,21rem)] overflow-auto overscroll-contain md:max-h-[min(25vh,16rem)]">
         <ul class="divide-y divide-gray-100 dark:divide-dark-700 md:hidden">
           <li v-for="row in rows" :key="rowKey(row)">
@@ -41,6 +51,8 @@
                   <span class="truncate">{{ row.api_key_name || row.group_name || unknown }}</span>
                   <span :class="waitingClass(row)">{{ first(row) }}</span>
                 </span>
+                <span v-if="admin && row.disconnected_at" class="mt-1 block text-amber-700 dark:text-amber-400">{{ zh ? '断连续跑' : 'Disconnected' }} · {{ disconnected(row) }}</span>
+                <span v-if="admin" class="mt-1 block tabular-nums" :class="{ 'text-amber-600': stale(row) }">{{ progress(row) }}</span>
               </summary>
               <dl class="mt-2 grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1.5">
                 <template v-if="admin">
@@ -62,6 +74,7 @@
             <th scope="col">{{ t('usage.apiKeyFilter') }}</th>
             <th v-if="admin" scope="col">{{ t('usage.inflight.account') }}</th>
             <th scope="col">{{ t('usage.model') }}</th>
+            <th v-if="admin" scope="col">{{ zh ? '当前阶段 · 停留' : 'Stage · elapsed' }}</th>
             <th scope="col">{{ t('usage.inflight.elapsed') }}</th><th scope="col">{{ t('usage.firstToken') }}</th>
             <th scope="col">{{ t('usage.inflight.tokens') }}</th><th scope="col">{{ t('usage.inflight.reserved') }}</th>
             <th scope="col">{{ t('usage.workbench.requestId') }}</th>
@@ -74,7 +87,8 @@
             <td class="max-w-36 truncate" :title="row.api_key_name">{{ row.api_key_name || unknown }}<small>{{ row.group_name }}</small></td>
             <td v-if="admin" class="max-w-36 truncate" :title="account(row)">{{ account(row) }}</td>
             <td class="max-w-48 truncate" :title="row.model">{{ row.model || unknown }}<small>{{ transport(row) }}</small></td>
-            <td>{{ elapsed(row) }}<small>{{ time(row) }}</small></td>
+            <td v-if="admin" :class="{ 'text-amber-600': stale(row) }">{{ progress(row) }}</td>
+            <td>{{ elapsed(row) }}<small>{{ time(row) }}</small><small v-if="admin && row.disconnected_at">{{ zh ? '断连续跑' : 'Disconnected' }} · {{ disconnected(row) }}</small></td>
             <td><span :class="waitingClass(row)">{{ row.first_token_ms == null ? t('usage.inflight.waiting') : seconds(row.first_token_ms) }}</span></td>
             <td>{{ tokens(row) }}</td><td>{{ reserved(row) }}</td>
             <td class="max-w-40 truncate font-mono" :title="row.request_id">
@@ -114,14 +128,20 @@ interface Row {
   request_id: string; model: string; user_id?: number; account_id?: number; started_at: string; first_token_ms: number | null
   input_tokens: number | null; output_tokens: number | null; reserved_amount?: number
   account_name?: string; api_key_name?: string; group_name?: string; request_type?: string
+  disconnected_at?: string
+  stage?: string; stage_started_at?: string; updated_at?: string; snapshot_at?: string
 }
+interface DrainStats { active: number; completed: number; unbilled: number; timed_out: number; rejected: number; timeout_seconds: number; max_concurrent: number }
 const props = withDefaults(defineProps<{ admin?: boolean; inspect?: boolean; filters?: UsageQueryParams }>(), { inspect: true })
 const emit = defineEmits<{ userClick: [id: number] }>()
-const { t } = useI18n()
+const { t, locale } = useI18n()
+const zh = computed(() => locale.value.startsWith('zh'))
 const regionId = `inflight-${useId()}`
 const open = ref(false), loading = ref(false), failed = ref(false), loaded = ref(false)
 const auto = ref(true), oldest = ref(false), now = ref(Date.now())
+const receivedAt = ref(0)
 const page = ref(1), pageSize = ref(10), pages = ref(1), total = ref(0), rows = ref<Row[]>([])
+const drainStats = ref<DrainStats>()
 const unknown = computed(() => t('usage.inflight.unknown'))
 const status = computed(() => failed.value ? t('usage.inflight.failed') : !loaded.value && loading.value
   ? t('common.loading') : t('usage.inflight.count', { count: total.value }))
@@ -140,8 +160,32 @@ const liveFilters = computed(() => {
 const filtered = computed(() => Object.keys(liveFilters.value).length > 0)
 const seconds = (ms: number) => `${(ms / 1000).toFixed(2)} s`
 const rowKey = (row: Row) => `${row.user_id ?? ''}:${row.request_id}`
-const elapsedMs = (row: Row) => Math.max(0, now.value - Date.parse(row.started_at))
+const stageLabels: Record<string, [string, string]> = {
+  receive: ['接收请求', 'Receiving'], parse: ['网关解析', 'Parsing'], schedule: ['调度中', 'Scheduling'],
+  queue: ['排队', 'Queued'], prepare: ['准备转发', 'Preparing'], compress: ['请求压缩', 'Compressing'],
+  connect: ['连接上游', 'Connecting'], send: ['发送中', 'Sending'], wait: ['等待首字', 'Waiting for output'],
+  output: ['输出中', 'Streaming'], drain: ['断连续跑', 'Continuing'], backoff: ['重试退避', 'Backoff']
+}
+const sampledAt = (row: Row) => row.snapshot_at ? Date.parse(row.snapshot_at) : receivedAt.value
+const serverNow = (row: Row) => sampledAt(row) + (now.value - receivedAt.value)
+const stale = (row: Row) => serverNow(row) - Date.parse(row.updated_at || row.snapshot_at || '') > 15000
+const asOf = (row: Row) => stale(row) ? Date.parse(row.updated_at || '') || sampledAt(row)
+  : auto.value ? serverNow(row) : sampledAt(row)
+const elapsedMs = (row: Row) => Math.max(0, asOf(row) - Date.parse(row.started_at))
+function progress(row: Row) {
+  const stage = row.disconnected_at ? 'drain' : row.stage
+  const name = (stage && stageLabels[stage]?.[zh.value ? 0 : 1]) || unknown.value
+  const since = Date.parse(row.disconnected_at || row.stage_started_at || '')
+  const elapsed = asOf(row) - since
+  const value = stage && elapsed >= 0 ? ` · ${seconds(elapsed)}` : ''
+  if (stale(row)) return name + value + (zh.value ? ' · 快照已过期' : ' · Stale snapshot')
+  return name + value + (!auto.value ? (zh.value ? ' · 已暂停' : ' · Paused') : '')
+}
 const elapsed = (row: Row) => `${Math.floor(elapsedMs(row) / 1000)} s`
+const disconnected = (row: Row) => {
+  const start = Date.parse(row.disconnected_at || '')
+  return Number.isFinite(start) ? `${Math.floor(Math.max(0, asOf(row) - start) / 1000)} s` : unknown.value
+}
 const time = (row: Row) => new Date(row.started_at).toLocaleTimeString()
 const waitingClass = (row: Row) => (row.first_token_ms ?? elapsedMs(row)) >= 10000 ? 'font-semibold text-amber-700 dark:text-amber-400' : ''
 const first = (row: Row) => row.first_token_ms == null ? t('usage.inflight.waiting') : `${t('usage.firstToken')} ${seconds(row.first_token_ms)}`
@@ -151,21 +195,35 @@ const account = (row: Row) => row.account_name || (row.account_id ? `#${row.acco
 const transport = (row: Row) => row.request_type === 'ws_v2' ? t('usage.ws') : row.request_type === 'stream' ? t('usage.stream') : row.request_type === 'sync' ? t('usage.sync') : ''
 
 let request: AbortController | undefined
+let statsRequest: AbortController | undefined
 let timer: ReturnType<typeof setTimeout> | undefined
 let clock: ReturnType<typeof setInterval> | undefined
+function startClock() {
+  clearInterval(clock)
+  if (open.value && !document.hidden && rows.value.length && (auto.value || props.admin)) {
+    clock = setInterval(() => { now.value = Date.now() }, 1000)
+  }
+}
 function stop() {
   clearTimeout(timer)
   clearInterval(clock)
   request?.abort()
+  statsRequest?.abort()
   request = undefined
+  statsRequest = undefined
   loading.value = false
 }
 async function load() {
   stop()
   if (!open.value || document.hidden) return
+  startClock()
   const call = new AbortController()
   request = call
   loading.value = true
+  if (props.admin) {
+    statsRequest = new AbortController()
+    void loadDrainStats(statsRequest)
+  }
   try {
     const params = { ...liveFilters.value, page: page.value, page_size: pageSize.value, sort_order: oldest.value ? 'asc' : 'desc' }
     const { data } = await apiClient.get<PaginatedResponse<Row>>(props.admin ? '/admin/usage/inflight' : '/usage/inflight',
@@ -175,7 +233,7 @@ async function load() {
     if (page.value > pages.value) { page.value = pages.value; void load(); return }
     rows.value = data.items
     total.value = data.total
-    now.value = Date.now()
+    receivedAt.value = now.value = Date.now()
     loaded.value = true
     failed.value = false
   } catch {
@@ -187,11 +245,21 @@ async function load() {
     if (request === call) {
       loading.value = false
       request = undefined
+      startClock()
       if (auto.value) {
-        if (rows.value.length) clock = setInterval(() => { now.value = Date.now() }, 1000)
         timer = setTimeout(load, failed.value ? 15000 : 5000)
       }
     }
+  }
+}
+async function loadDrainStats(call: AbortController) {
+  try {
+    const { data } = await apiClient.get<DrainStats>('/admin/usage/drain-stats', { signal: call.signal })
+    if (statsRequest === call && !call.signal.aborted && open.value && props.admin) drainStats.value = data
+  } catch {
+    if (statsRequest === call && !call.signal.aborted) drainStats.value = undefined
+  } finally {
+    if (statsRequest === call) statsRequest = undefined
   }
 }
 function clearRows() {
@@ -199,6 +267,7 @@ function clearRows() {
   page.value = pages.value = 1
   pageSize.value = 10
   rows.value = []
+  drainStats.value = undefined
 }
 function reset() {
   clearRows()
@@ -220,9 +289,14 @@ function move(by: number) { page.value += by; void load() }
 function visibility() {
   if (document.hidden) stop()
   else if (auto.value || !loaded.value) void load()
+  else { now.value = Date.now(); startClock() }
 }
 watch([() => JSON.stringify(liveFilters.value), oldest], reset)
-watch(auto, enabled => { if (enabled) void load(); else stop() })
+watch(() => props.admin, reset)
+watch(auto, enabled => {
+  if (enabled) void load()
+  else { stop(); startClock() }
+})
 onMounted(() => document.addEventListener('visibilitychange', visibility))
 onBeforeUnmount(() => { stop(); document.removeEventListener('visibilitychange', visibility) })
 </script>

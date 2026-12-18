@@ -13,6 +13,7 @@ import (
 	pkghttputil "github.com/Wei-Shaw/sub2api/internal/pkg/httputil"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/timezone"
+	"github.com/shopspring/decimal"
 )
 
 func (s *GatewayService) getUserGroupRateMultiplier(ctx context.Context, userID, groupID int64, groupDefaultMultiplier float64) float64 {
@@ -86,6 +87,7 @@ type usageLogBestEffortWriter interface {
 // postUsageBillingParams 统一扣费所需的参数
 type postUsageBillingParams struct {
 	FailedDelivery        bool
+	DrainSettlement       bool
 	Cost                  *CostBreakdown
 	User                  *User
 	APIKey                *APIKey
@@ -312,6 +314,7 @@ func buildUsageBillingCommand(requestID string, usageLog *UsageLog, p *postUsage
 
 	cmd := &UsageBillingCommand{
 		FailedDelivery:     p.FailedDelivery,
+		DrainSettlement:    p.DrainSettlement,
 		RequestID:          requestID,
 		APIKeyID:           p.APIKey.ID,
 		UserID:             p.User.ID,
@@ -382,7 +385,7 @@ func applyUsageBilling(ctx context.Context, requestID string, usageLog *UsageLog
 	if cmd != nil {
 		p.DeductionKey = balanceNotifyDeductionKey(cmd.APIKeyID, cmd.RequestID)
 	}
-	if cmd != nil && cmd.FailedDelivery {
+	if cmd != nil && (cmd.FailedDelivery || cmd.DrainSettlement) {
 		// Some transports bill against an upstream turn ID; the error log carries the gateway ID.
 		clientID, _ := ctx.Value(ctxkey.ClientRequestID).(string)
 		localID, _ := ctx.Value(ctxkey.RequestID).(string)
@@ -544,26 +547,34 @@ func notifyBalanceLow(ctx context.Context, p *postUsageBillingParams, deps *bill
 		return
 	}
 
-	oldBalance := resolveOldBalance(p, result)
+	oldBalance, newBalance := resolveBalanceTransition(p, result)
 	slog.Debug("notifyBalanceLow: calling CheckBalanceAfterDeduction",
 		"user_id", p.User.ID,
 		"old_balance", oldBalance,
+		"new_balance", newBalance,
 		"cost", p.Cost.ActualCost,
 		"notify_enabled", p.User.BalanceNotifyEnabled,
 		"threshold", p.User.BalanceNotifyThreshold,
 		"result_has_new_balance", result != nil && result.NewBalance != nil,
 	)
-	deps.balanceNotifyService.CheckBalanceAfterDeductionWithKey(ctx, p.User, oldBalance, p.Cost.ActualCost, p.DeductionKey)
+	deps.balanceNotifyService.checkBalanceTransitionWithKey(ctx, p.User, oldBalance, newBalance, p.DeductionKey)
 }
 
-// resolveOldBalance returns the pre-deduction balance.
-// Prefers the DB transaction result (newBalance + cost) over snapshot.
-func resolveOldBalance(p *postUsageBillingParams, result *UsageBillingApplyResult) float64 {
+// resolveBalanceTransition returns the balance before and after this deduction.
+// With the DB transaction result, the new balance is the committed value and the
+// old balance adds back the same 8-decimal quantized amount the transaction
+// deducted (UsageBillingCommand.Normalize), in decimal, so old - new equals the
+// real deduction. Re-deriving either side from the unquantized float cost can
+// put a balance that actually crossed the threshold on the wrong side of it.
+func resolveBalanceTransition(p *postUsageBillingParams, result *UsageBillingApplyResult) (oldBalance, newBalance float64) {
 	if result != nil && result.NewBalance != nil {
-		return *result.NewBalance + p.Cost.ActualCost
+		newBalance = *result.NewBalance
+		deducted := decimal.NewFromFloat(QuantizeUsageBillingAmount(p.Cost.ActualCost))
+		oldBalance, _ = decimal.NewFromFloat(newBalance).Add(deducted).Round(UsageBillingMonetaryScale).Float64()
+		return oldBalance, newBalance
 	}
 	// Legacy fallback: snapshot balance from request context
-	return p.User.Balance
+	return p.User.Balance, p.User.Balance - p.Cost.ActualCost
 }
 
 // notifyAccountQuota sends account quota threshold notification after increment.
@@ -614,15 +625,34 @@ func detachStreamUpstreamContext(ctx context.Context, stream bool) (context.Cont
 	if ctx == nil {
 		return context.Background(), func() {}
 	}
-	if !stream {
-		return ctx, func() {}
+	if drain, managed := nonStreamDrainPolicyFromContext(ctx); managed {
+		if drain == nil {
+			return ctx, func() {}
+		}
+		if !stream || drain.BufferedUpstream {
+			return drain.detach(ctx), func() {}
+		}
 	}
-	return pkghttputil.DetachUpstreamContext(ctx), func() {}
+	if stream {
+		return pkghttputil.DetachUpstreamContext(ctx), func() {}
+	}
+	return ctx, func() {}
+}
+
+func (d *NonStreamDisconnectDrain) detach(ctx context.Context) context.Context {
+	detached := pkghttputil.DetachUpstreamContext(ctx, d.Timeout)
+	return pkghttputil.WithUpstreamDrainHooks(detached, d, d.lifetime)
 }
 
 func detachUpstreamContext(ctx context.Context, drainTimeout ...time.Duration) (context.Context, context.CancelFunc) {
 	if ctx == nil {
 		return context.Background(), func() {}
+	}
+	if drain, managed := nonStreamDrainPolicyFromContext(ctx); managed {
+		if drain == nil {
+			return ctx, func() {}
+		}
+		return drain.detach(ctx), func() {}
 	}
 	return pkghttputil.DetachUpstreamContext(ctx, drainTimeout...), func() {}
 }
@@ -980,6 +1010,7 @@ func (s *GatewayService) recordUsageCore(ctx context.Context, input *recordUsage
 	}
 	_, billingErr := applyUsageBilling(ctx, requestID, usageLog, &postUsageBillingParams{
 		FailedDelivery:             result.HasFailedDeliveryReceipt(),
+		DrainSettlement:            input.UsageMetrics.DrainSettlement,
 		Cost:                       cost,
 		User:                       user,
 		APIKey:                     apiKey,
@@ -1541,7 +1572,7 @@ func (s *GatewayService) buildRecordUsageLog(
 	cacheTTLOverridden bool,
 	cost *CostBreakdown,
 ) *UsageLog {
-	durationMs := int(result.Duration.Milliseconds())
+	firstMs, durationMs := input.UsageMetrics.logTiming(result.FirstTokenMs, int(result.Duration.Milliseconds()))
 	requestID := resolveUsageBillingRequestID(ctx, result.RequestID)
 	sentModel := upstreamSentModel(result.Model, result.UpstreamModel)
 	if result.UpstreamResponseModelConflict {
@@ -1582,7 +1613,7 @@ func (s *GatewayService) buildRecordUsageLog(
 		BillingMode:              resolveBillingMode(result, cost),
 		Stream:                   result.Stream,
 		DurationMs:               &durationMs,
-		FirstTokenMs:             result.FirstTokenMs,
+		FirstTokenMs:             firstMs,
 		RetryCount:               input.UsageMetrics.RetryCount,
 		RetryDurationMs:          input.UsageMetrics.RetryDurationMs,
 		ImageCount:               result.ImageCount,

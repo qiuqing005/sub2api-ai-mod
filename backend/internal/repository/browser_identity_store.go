@@ -283,6 +283,16 @@ func (s *browserIdentityStore) MarkReady(ctx context.Context, id int64, preauth 
 	return nil
 }
 func (s *browserIdentityStore) ResetIdentity(ctx context.Context, id int64) (*service.Account, error) {
+	return s.updateBrowserVersion(ctx, id, service.ResetBrowserIdentityRecord)
+}
+
+func (s *browserIdentityStore) RestoreIdentity(ctx context.Context, id, generation, expected int64) (*service.Account, error) {
+	return s.updateBrowserVersion(ctx, id, func(ctx context.Context, a *service.Account) error {
+		return service.RestoreBrowserIdentityRecord(ctx, a, generation, expected)
+	})
+}
+
+func (s *browserIdentityStore) updateBrowserVersion(ctx context.Context, id int64, update func(context.Context, *service.Account) error) (*service.Account, error) {
 	tx, err := s.client.Tx(ctx)
 	if err != nil {
 		return nil, err
@@ -293,7 +303,7 @@ func (s *browserIdentityStore) ResetIdentity(ctx context.Context, id int64) (*se
 		return nil, err
 	}
 	a := accountEntityToService(current)
-	if err := service.ResetBrowserIdentityRecord(ctx, a); err != nil {
+	if err := update(ctx, a); err != nil {
 		return nil, err
 	}
 	if _, err := tx.Client().Account.UpdateOneID(id).SetExtra(a.Extra).Save(ctx); err != nil {

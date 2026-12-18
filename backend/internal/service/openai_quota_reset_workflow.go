@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"log/slog"
+	"time"
 
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 )
@@ -41,6 +42,7 @@ func RunOpenAIQuotaResetPostProcess(
 	recoverer openAIQuotaResetWorkflowRecoverer,
 	loadAccount func(context.Context, int64) (*Account, error),
 ) OpenAIQuotaResetPostProcessResult {
+	NoteQuotaReset(accountID, time.Now())
 	result := OpenAIQuotaResetPostProcessResult{}
 	if recoverer == nil {
 		result.WarningCode = OpenAIQuotaResetWarningAccountRecoveryFailed

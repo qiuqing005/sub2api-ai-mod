@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"regexp"
 	"strings"
 
@@ -101,6 +102,21 @@ func (h *SettingHandler) SetStepUpDeps(totpService *service.TotpService, userSer
 func (h *SettingHandler) GetMemoryStats(c *gin.Context) {
 	c.Header("Cache-Control", "no-store")
 	response.Success(c, h.settingService.MemoryStats())
+}
+
+func (h *SettingHandler) GetDrainStats(c *gin.Context) {
+	c.Header("Cache-Control", "no-store")
+	if !service.UsageInflightEnabled() {
+		response.Error(c, http.StatusNotFound, "Inflight usage disabled")
+		return
+	}
+	response.Success(c, struct {
+		service.NonStreamDrainSnapshot
+		service.NonStreamDrainSettings
+	}{
+		NonStreamDrainSnapshot: service.NonStreamDrainStats(),
+		NonStreamDrainSettings: h.settingService.CurrentNonStreamDrainSettings(0),
+	})
 }
 
 func (h *SettingHandler) GetExtensionFlags(c *gin.Context) {
@@ -337,6 +353,7 @@ func (h *SettingHandler) GetSettings(c *gin.Context) {
 		AdaptiveAccountSchedulingEnabled:                       settings.AdaptiveAccountSchedulingEnabled,
 		ExtensionFlags:                                         settings.ExtensionFlags,
 		MemorySettings:                                         settings.MemorySettings,
+		NonStreamDrainSettings:                                 settings.NonStreamDrainSettings,
 		OpenAIAdvancedSchedulerEnabled:                         settings.OpenAIAdvancedSchedulerEnabled,
 		OpenAIAdvancedSchedulerStickyWeightedEnabled:           settings.OpenAIAdvancedSchedulerStickyWeightedEnabled,
 		OpenAIAdvancedSchedulerSubscriptionPriorityEnabled:     settings.OpenAIAdvancedSchedulerSubscriptionPriorityEnabled,

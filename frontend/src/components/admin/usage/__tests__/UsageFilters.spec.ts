@@ -294,6 +294,50 @@ describe('UsageFilters — model options come from prop (no dup request)', () =>
   })
 })
 
+describe('UsageFilters cleanup compatibility', () => {
+  it.each([
+    ['native_compaction_v2', true],
+    ['billing_mode', 'token'],
+    ['upstream_model_mismatch', false],
+    ['has_retries', false],
+    ['request_id', 'req-1'],
+  ])('disables cleanup when the active %s filter cannot be carried over', (key, value) => {
+    const wrapper = mount(UsageFilters, {
+      props: {
+        modelValue: { ...defaultFilters(), [key]: value },
+        exporting: false,
+        startDate: '2026-05-01',
+        endDate: '2026-05-28',
+      },
+      global: { stubs: { Select: true, Teleport: true } },
+    })
+    expect(wrapper.get('button[aria-label="Cleanup"]').attributes('disabled')).toBeDefined()
+    wrapper.unmount()
+  })
+
+  it('shows supported cleanup filters with no actions and hides unsupported dimensions', () => {
+    const wrapper = mount(UsageFilters, {
+      props: {
+        modelValue: defaultFilters(),
+        mode: 'cleanup',
+        showActions: false,
+        exporting: false,
+        startDate: '2026-05-01',
+        endDate: '2026-05-28',
+      },
+      global: { stubs: { Select: true, Teleport: true } },
+    })
+    expect(wrapper.get('.disclosure-panel').attributes('data-expanded')).toBe('true')
+    expect(wrapper.text()).toContain('API Key')
+    expect(wrapper.text()).toContain('Billing Type')
+    expect(wrapper.text()).toContain('Type')
+    expect(wrapper.text()).not.toContain('Billing Mode')
+    expect(wrapper.find('[data-testid="retry-filter"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="compaction-filter"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+})
+
 describe('UsageFilters — native compaction filter', () => {
   it('offers only All/Compaction and emits the independent boolean filter', async () => {
     const SelectStub = {

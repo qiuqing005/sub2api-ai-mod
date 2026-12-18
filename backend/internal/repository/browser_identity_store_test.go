@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -32,10 +33,15 @@ func (browserRepoSettings) GetValue(context.Context, string) (string, error) { r
 func browserPostgresFixture(t *testing.T) (*dbent.Client, *sql.DB, *browserIdentityStore, *service.BrowserIdentityService, *redis.Client) {
 	t.Helper()
 	dsn := os.Getenv("BROWSER_ID_TEST_DSN")
-	if dsn == "" {
+	if socket := os.Getenv("SUB2API_FORK_QA_SOCKET"); socket != "" {
+		require.Equal(t, "/dev/shm", filepath.Dir(socket))
+		require.True(t, strings.HasPrefix(filepath.Base(socket), "sub2api-fork-qa."))
+		dsn = "host=" + socket + " user=release_qa dbname=fork_qa sslmode=disable"
+	} else if dsn == "" {
 		t.Skip("isolated BROWSER_ID_TEST_DSN required")
+	} else {
+		require.Contains(t, dsn, "host=127.0.0.1", "local disposable PostgreSQL only")
 	}
-	require.Contains(t, dsn, "host=127.0.0.1", "local disposable PostgreSQL only")
 	base, err := sql.Open("postgres", dsn)
 	require.NoError(t, err)
 	name := fmt.Sprintf("browser_identity_%d", time.Now().UnixNano())

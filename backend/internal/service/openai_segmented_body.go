@@ -36,7 +36,11 @@ func segmentedResponsesEnabled(account *Account, size int) bool {
 // The model also feeds the routing header. All other routing fields and
 // non-envelope edits must go through the normal materializer.
 func (v *openAIRequestView) segmentEditsAllowed() bool {
-	if v.patchesDisabled || v.complexEnvelope || !v.streamIsTrue || !v.Input.IsArray() ||
+	return v.canSegmentEdits(false)
+}
+
+func (v *openAIRequestView) canSegmentEdits(prefix bool) bool {
+	if v.patchesDisabled || v.complexEnvelope || (!prefix && v.PromptCacheKey != "") || !v.streamIsTrue || !v.Input.IsArray() ||
 		len(v.body)-len(v.Input.Raw) > segmentMaxEnvelope {
 		return false
 	}
@@ -67,7 +71,7 @@ func isHistoryString(v any) bool {
 func plainResponsesText(decoded map[string]any) bool {
 	for key := range decoded {
 		switch key {
-		case "model", "stream", "store", "instructions", "input":
+		case "model", "stream", "store", "instructions", "input", "prompt_cache_key":
 		default:
 			return false
 		}
@@ -117,7 +121,7 @@ func plainResponseMessage(message map[string]any) bool {
 func plainResponsesTools(decoded map[string]any) bool {
 	for key, value := range decoded {
 		switch key {
-		case "model", "stream", "store", "instructions", "input", "tools":
+		case "model", "stream", "store", "instructions", "input", "tools", "prompt_cache_key":
 		case "parallel_tool_calls":
 			if _, ok := value.(bool); !ok {
 				return false
@@ -214,11 +218,13 @@ func segmentFunctionName(name string) bool {
 // Keep only original immutable input/tools slices. WriteTo may send a
 // recycled scratch block for small fields, so all other bytes must be owned.
 type segmentedOpenAIBody struct {
-	source, input []byte
-	parts         [][]byte
-	borrow        [][]byte
-	owned         int
-	model         string
+	source, input  []byte
+	parts          [][]byte
+	borrow         [][]byte
+	owned          int
+	sparseEdits    int
+	encodeFallback bool
+	model          string
 }
 
 var errSegmentWireChanged = errors.New("final request body requires materialization")
@@ -308,14 +314,31 @@ func (b *segmentedOpenAIBody) size() int64 {
 	return size
 }
 
-// The segment allowlist excludes prompt_cache_key. Each edited scalar and
-// each borrowed value is emitted whole; only the final wire's markers count.
+// A normalized escape can complete a marker across several borrowed ranges.
+// Check the joins without copying the history or inspecting stale input.
 func (b *segmentedOpenAIBody) hasBridgeMarker() bool {
+	const edge = len(openAICompatClaudeCodeTodoGuardLegacyMarker) - 1
+	contains := func(p []byte) bool {
+		return bytes.Contains(p, []byte(openAICompatClaudeCodeTodoGuardMarker)) ||
+			bytes.Contains(p, []byte(openAICompatClaudeCodeTodoGuardLegacyMarker))
+	}
+	var join [2 * edge]byte
+	tail := join[:0]
 	for _, part := range b.parts {
-		if bytes.Contains(part, []byte(openAICompatClaudeCodeTodoGuardMarker)) ||
-			bytes.Contains(part, []byte(openAICompatClaudeCodeTodoGuardLegacyMarker)) {
+		if contains(part) {
 			return true
 		}
+		if b.sparseEdits == 0 {
+			continue
+		}
+		both := append(tail, part[:min(len(part), edge)]...)
+		if contains(both) {
+			return true
+		}
+		if len(part) >= edge {
+			both = part
+		}
+		tail = join[:copy(join[:], both[max(0, len(both)-edge):])]
 	}
 	return false
 }
@@ -348,55 +371,69 @@ func (b *segmentedOpenAIBody) bind(req *http.Request) bool {
 	return true
 }
 
-var segmentZstdEncoders sync.Pool
+var segmentZstdEncoders, segmentFastZstdEncoders sync.Pool
 
 // The encoder reuses its scratch space. Own each block once, without growing
 // a contiguous buffer or retaining the request through a pooled encoder.
-type zstdWireBlocks [][]byte
+type zstdWireBlocks struct {
+	parts     [][]byte
+	blockSize int
+}
 
 func (w *zstdWireBlocks) Write(p []byte) (int, error) {
 	n := len(p)
 	for len(p) > 0 {
-		i := len(*w) - 1
-		if i < 0 || len((*w)[i]) == cap((*w)[i]) {
-			size := 128 << 10
+		i := len(w.parts) - 1
+		if i < 0 || len(w.parts[i]) == cap(w.parts[i]) {
+			size := w.blockSize
+			if size == 0 {
+				size = 128 << 10
+			}
 			if i < 0 {
 				size = 16 << 10
 			}
-			*w = append(*w, make([]byte, 0, size))
+			w.parts = append(w.parts, make([]byte, 0, size))
 			i++
 		}
-		block := (*w)[i]
+		block := w.parts[i]
 		take := min(len(p), cap(block)-len(block))
-		(*w)[i] = append(block, p[:take]...)
+		w.parts[i] = append(block, p[:take]...)
 		p = p[take:]
 	}
 	return n, nil
 }
 
 func (b *segmentedOpenAIBody) encodeZstd(ctx context.Context) (*segmentedOpenAIBody, error) {
+	return b.encodeZstdPolicy(ctx, codexCompressionPolicy{})
+}
+
+func (b *segmentedOpenAIBody) encodeZstdPolicy(ctx context.Context, policy codexCompressionPolicy) (*segmentedOpenAIBody, error) {
 	if b.size() <= segmentZstdWindow {
 		return nil, errors.New("single-segment Zstd frame required")
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	encoder, _ := segmentZstdEncoders.Get().(*zstd.Encoder)
+	pool, level := &segmentZstdEncoders, zstd.SpeedDefault
+	if policy.fast {
+		pool, level = &segmentFastZstdEncoders, zstd.SpeedFastest
+	}
+	encoder, _ := pool.Get().(*zstd.Encoder)
 	if encoder == nil {
 		var err error
 		// Low-memory mode slides the entire history once per block for large
 		// inputs. Keep the normal window and reuse the encoder between uploads.
 		encoder, err = zstd.NewWriter(nil, zstd.WithEncoderConcurrency(1),
-			zstd.WithEncoderLevel(zstd.SpeedDefault), zstd.WithWindowSize(segmentZstdWindow))
+			zstd.WithWindowSize(segmentZstdWindow), zstd.WithEncoderLevel(level))
 		if err != nil {
 			return nil, err
 		}
 	}
-	var dst zstdWireBlocks
+	dst := zstdWireBlocks{blockSize: policy.capacity(128 << 10)}
 	encoder.ResetContentSize(&dst, b.size())
 	defer func() {
 		encoder.Reset(nil)
-		segmentZstdEncoders.Put(encoder)
+		pool.Put(encoder)
 	}()
 	for _, part := range b.parts {
 		for len(part) > 0 {
@@ -416,5 +453,5 @@ func (b *segmentedOpenAIBody) encodeZstd(ctx context.Context) (*segmentedOpenAIB
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	return &segmentedOpenAIBody{parts: dst}, nil
+	return &segmentedOpenAIBody{parts: dst.parts}, nil
 }

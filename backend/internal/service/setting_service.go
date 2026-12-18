@@ -118,6 +118,7 @@ type WebSearchManagerBuilder func(cfg *WebSearchEmulationConfig, proxyURLs map[i
 // SettingService 系统设置服务
 type SettingService struct {
 	memory                      memoryRuntime
+	drainSettings               atomic.Pointer[NonStreamDrainSettings]
 	adaptiveScheduler           atomic.Pointer[adaptiveAccountScheduler]
 	scopedAdminKeyRepo          ScopedAdminKeyRepository
 	settingRepo                 SettingRepository
@@ -390,6 +391,10 @@ func (s *SettingService) GetAllSettings(ctx context.Context) (*SystemSettings, e
 
 	parsed := s.parseSettings(settings)
 	s.memory.initialize(parsed.MemorySettings)
+	if s.drainSettings.Load() == nil {
+		policy := *parsed.NonStreamDrainSettings
+		s.drainSettings.CompareAndSwap(nil, &policy)
+	}
 	refreshExtensionSnapshot(prior, parsed.ExtensionFlags)
 	return parsed, nil
 }

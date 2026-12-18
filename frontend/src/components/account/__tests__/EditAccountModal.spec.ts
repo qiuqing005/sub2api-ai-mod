@@ -2,6 +2,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { defineComponent, ref } from 'vue'
 import { adminExtensionsKey, extensionValues } from '@/composables/useAdminExtensions'
 import { flushPromises, mount } from '@vue/test-utils'
+import { setDialogDraftUserIdResolver } from '@/composables/useDialogDraft'
+import { getAccountIdentityHealth, restoreBrowserIdentityVersion, type AccountIdentityHealth } from '@/api/admin/accountIdentityHealth'
 import {
   BUILTIN_PLATFORM_CATALOG,
   resetPlatformCatalog,
@@ -29,6 +31,11 @@ vi.mock('@/stores/auth', () => ({
       return authIsSimpleMode.value
     }
   })
+}))
+
+vi.mock('@/api/admin/accountIdentityHealth', () => ({
+  getAccountIdentityHealth: vi.fn(),
+  restoreBrowserIdentityVersion: vi.fn()
 }))
 
 vi.mock('@/api/admin/browserIdentity', () => ({
@@ -340,7 +347,134 @@ function mountModal(account = buildAccount(), renderGroupSelector = false, flags
   })
 }
 
+function healthFor(id: number): AccountIdentityHealth {
+  return {
+    account_id: id,
+    browser: { mode: 'auto', generation: 4, state: 'active', language: 'en-US', template: 'ff120-macos', revision: 1 },
+    tls: { state: 'wrong_owner', profile_id: 9 },
+    codex: { mode: 'full', experimental: true, compression: 'disabled' },
+    session: { enabled: true, attempts: 17, reused: 10, new_sessions: 4, missing_key: 1, missing_session: 2 },
+    history: [{ mode: 'custom', generation: 2, language: 'ja-JP', template: 'ff120-macos', revision: 1,
+      saved_at: '2026-12-17T00:00:00Z', restorable: true }],
+    issues: ['tls_wrong_owner', 'codex_scope_limited']
+  }
+}
+
+async function expand(wrapper: ReturnType<typeof mountModal>, selector: string) {
+  const details = wrapper.get<HTMLDetailsElement>(selector)
+  details.element.open = true
+  await details.trigger('toggle')
+  await flushPromises()
+  return details
+}
+
 describe('EditAccountModal', () => {
+  it('saves checked template fields only and locates model conflicts without altering the form', async () => {
+    const key = 'sub2api:account-templates:v1:705'
+    setDialogDraftUserIdResolver(() => 705)
+    try {
+      const account = buildAccount()
+      account.extra = { browser_id_gen: 7, codex_user_agent: 'private', tls_fingerprint_profile_id: 1 }
+      const wrapper = mountModal(account)
+      const panel = await expand(wrapper, '[data-testid="account-config-panel"] details')
+      await panel.get('[data-testid="template-models"]').setValue(true)
+      await panel.get('[data-testid="template-priority"]').setValue(true)
+      await panel.get('[data-testid="template-confirm"]').trigger('click')
+      expect(JSON.parse(localStorage.getItem(key)!)).toEqual([{ priority: 1, models: [{ from: 'gpt-5.2', to: 'gpt-5.2' }] }])
+      await wrapper.get('[data-testid="edit-openai-passthrough-toggle"]').trigger('click')
+      await wrapper.get('[data-testid="locate-filter"]').trigger('click')
+      expect(wrapper.get<HTMLDetailsElement>('[data-account-section="models"]').element.open).toBe(true)
+      expect(wrapper.get<HTMLInputElement>('[data-testid="edit-openai-passthrough-model-filter"]').element.checked).toBe(false)
+    } finally {
+      localStorage.removeItem(key)
+      setDialogDraftUserIdResolver(null)
+    }
+  })
+
+  it('restores with expected generation and preserves the new browser configuration on save', async () => {
+    const account = buildOpenAIOAuthParentAccount()
+    account.extra = { browser_id_mode: 'auto', browser_id_gen: 4, browser_id_lang: 'en-US', browser_id_seed: 'private', unrelated: 10 }
+    const data = healthFor(account.id)
+    vi.mocked(getAccountIdentityHealth).mockResolvedValueOnce(data)
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValue(true)
+    updateAccountMock.mockReset().mockResolvedValue(account)
+    checkMixedChannelRiskMock.mockReset().mockResolvedValue({ has_risk: false })
+    let finish!: (data: AccountIdentityHealth) => void
+    vi.mocked(restoreBrowserIdentityVersion).mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+    try {
+      const wrapper = mountModal(account)
+      const panel = await expand(wrapper, '[data-testid="identity-health"]')
+      expect(panel.text()).toContain('归属不匹配')
+      expect(panel.text()).toContain('不含 device')
+      await panel.get('[data-testid="restore-2"]').trigger('click')
+      await panel.get('[data-testid="restore-2"]').trigger('click')
+      expect(restoreBrowserIdentityVersion).toHaveBeenCalledWith(account.id, 2, 4)
+      expect(restoreBrowserIdentityVersion).toHaveBeenCalledTimes(1)
+      await wrapper.get('#edit-account-form').trigger('submit.prevent')
+      expect(updateAccountMock).not.toHaveBeenCalled()
+      finish({ ...data, browser: { ...data.browser, generation: 5, language: 'ja-JP', mode: 'custom' } })
+      await flushPromises()
+      expect(panel.text()).toContain('#5')
+      await wrapper.get('#edit-account-form').trigger('submit.prevent')
+      await flushPromises()
+      const extra = updateAccountMock.mock.calls[0][1].extra
+      expect(extra).toMatchObject({ browser_id_mode: 'custom', browser_id_lang: 'ja-JP', browser_id_template: 'ff120-macos', unrelated: 10 })
+      expect(extra).not.toHaveProperty('browser_id_seed')
+      expect(extra).not.toHaveProperty('browser_id_gen')
+    } finally {
+      confirm.mockRestore()
+    }
+  })
+
+  it('discards a late health response on account switch and shows instance-only session counters', async () => {
+    let finish!: (data: AccountIdentityHealth) => void
+    vi.mocked(getAccountIdentityHealth).mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+    const wrapper = mountModal(buildOpenAIOAuthParentAccount())
+    await expand(wrapper, '[data-testid="identity-health"]')
+    const signal = vi.mocked(getAccountIdentityHealth).mock.calls.at(-1)?.[1]
+    await wrapper.setProps({ account: { ...buildOpenAIOAuthParentAccount(), id: 12, platform: 'antigravity' } })
+    expect(signal?.aborted).toBe(true)
+    vi.mocked(getAccountIdentityHealth).mockResolvedValueOnce({ ...healthFor(12), history: [], issues: [] })
+    await expand(wrapper, '[data-testid="identity-health"]')
+    finish(healthFor(7))
+    await flushPromises()
+    expect(wrapper.find('[data-testid="restore-2"]').exists()).toBe(false)
+    const counters = wrapper.get('[data-testid="identity-session"]')
+    expect(counters.text()).toContain('仅本实例运行期')
+    expect(counters.findAll('dd').map(dd => dd.text())).toEqual(['17', '10', '4', '2', '1'])
+  })
+
+  it('discards rejected history, refreshes the generation and does not replay old browser fields', async () => {
+    const account = buildOpenAIOAuthParentAccount()
+    account.extra = { browser_id_mode: 'auto', browser_id_gen: 4, browser_id_lang: 'en-US', unrelated: 5 }
+    const data = healthFor(account.id)
+    vi.mocked(getAccountIdentityHealth).mockResolvedValueOnce(data).mockResolvedValueOnce({
+      ...data, browser: { ...data.browser, generation: 6 }, history: [{ ...data.history[0], restorable: false }]
+    })
+    vi.mocked(restoreBrowserIdentityVersion).mockRejectedValueOnce({ status: 409, message: 'sensitive details' })
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValue(true)
+    updateAccountMock.mockReset().mockResolvedValue(account)
+    checkMixedChannelRiskMock.mockReset().mockResolvedValue({ has_risk: false })
+    try {
+      const wrapper = mountModal(account)
+      const panel = await expand(wrapper, '[data-testid="identity-health"]')
+      await panel.get('[data-testid="restore-2"]').trigger('click')
+      await flushPromises()
+      expect(panel.get('[role="alert"]').text()).toContain('刷新')
+      expect(panel.text()).not.toContain('sensitive details')
+      expect(panel.find('[data-testid="restore-2"]').exists()).toBe(false)
+      await panel.get('button[aria-label="刷新状态"]').trigger('click')
+      await flushPromises()
+      expect(panel.text()).toContain('#6')
+      expect(panel.text()).toContain('不可恢复')
+      await wrapper.get('#edit-account-form').trigger('submit.prevent')
+      await flushPromises()
+      expect(updateAccountMock.mock.calls[0][1].extra).not.toHaveProperty('browser_id_mode')
+    } finally {
+      confirm.mockRestore()
+    }
+  })
+
   it('groups fields and preserves collapsed controls, including native form errors', async () => {
     const wrapper = mountModal(buildOpenAIOAuthParentAccount())
     const section = (key: string) => wrapper.get<HTMLDetailsElement>(`[data-account-section="${key}"]`)
@@ -2083,6 +2217,78 @@ describe('EditAccountModal', () => {
     expect(updateAccountMock).toHaveBeenCalledTimes(1)
     expect(updateAccountMock.mock.calls[0]?.[1]?.extra).not.toHaveProperty('codex_image_generation_explicit_tool_policy')
     expect(updateAccountMock.mock.calls[0]?.[1]?.extra).not.toHaveProperty('codex_image_generation_bridge')
+  })
+
+  it('hydrates and submits Codex video_read bridge modes for direct OpenAI OAuth accounts', async () => {
+    const account = buildAccount()
+    account.type = 'oauth'
+    account.extra = {
+      codex_video_read_bridge_enabled: true,
+      openai: { codex_video_read_bridge: false, keep_me: 'ok' }
+    }
+    updateAccountMock.mockReset()
+    checkMixedChannelRiskMock.mockReset()
+    checkMixedChannelRiskMock.mockResolvedValue({ has_risk: false })
+    updateAccountMock.mockResolvedValue(account)
+
+    const wrapper = mountModal(account)
+    expect(wrapper.text()).toContain('admin.accounts.openai.codexVideoReadBridge')
+    expect(wrapper.text()).toContain('admin.accounts.openai.codexVideoReadBridgeBadgeEnabled')
+
+    await wrapper.get('button[data-testid="codex-video-read-bridge-disabled"]').trigger('click')
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+
+    expect(updateAccountMock).toHaveBeenCalledTimes(1)
+    expect(updateAccountMock.mock.calls[0]?.[1]?.extra?.codex_video_read_bridge).toBe(false)
+    expect(updateAccountMock.mock.calls[0]?.[1]?.extra).not.toHaveProperty('codex_video_read_bridge_enabled')
+    expect(updateAccountMock.mock.calls[0]?.[1]?.extra?.openai).toEqual({ keep_me: 'ok' })
+
+    updateAccountMock.mockClear()
+    await wrapper.get('button[data-testid="codex-video-read-bridge-enabled"]').trigger('click')
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    expect(updateAccountMock.mock.calls[0]?.[1]?.extra?.codex_video_read_bridge).toBe(true)
+
+    updateAccountMock.mockClear()
+    await wrapper.get('button[data-testid="codex-video-read-bridge-inherit"]').trigger('click')
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    expect(updateAccountMock.mock.calls[0]?.[1]?.extra).not.toHaveProperty('codex_video_read_bridge')
+    expect(updateAccountMock.mock.calls[0]?.[1]?.extra).not.toHaveProperty('codex_video_read_bridge_enabled')
+  })
+
+  it('keeps the bulk inherit override when a legacy nested video setting exists', async () => {
+    const account = buildAccount()
+    account.type = 'oauth'
+    account.extra = {
+      codex_video_read_bridge: null,
+      codex_video_read_bridge_enabled: null,
+      openai: { codex_video_read_bridge: true, keep_me: 'ok' }
+    }
+    updateAccountMock.mockReset()
+    updateAccountMock.mockResolvedValue(account)
+    const wrapper = mountModal(account)
+    expect(wrapper.text()).toContain('admin.accounts.openai.codexVideoReadBridgeBadgeInherit')
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    expect(updateAccountMock.mock.calls[0]?.[1]?.extra).not.toHaveProperty('codex_video_read_bridge')
+    expect(updateAccountMock.mock.calls[0]?.[1]?.extra?.openai).toEqual({ keep_me: 'ok' })
+    wrapper.unmount()
+  })
+
+  it('hides Codex video_read bridge control for setup-token, apikey, and spark shadow accounts', () => {
+    const setupTokenWrapper = mountModal(buildOpenAISetupTokenAccount())
+    expect(setupTokenWrapper.find('[data-testid="codex-video-read-bridge-enabled"]').exists()).toBe(false)
+    setupTokenWrapper.unmount()
+
+    const apiKeyAccount = buildAccount()
+    apiKeyAccount.type = 'apikey'
+    const apiKeyWrapper = mountModal(apiKeyAccount)
+    expect(apiKeyWrapper.find('[data-testid="codex-video-read-bridge-enabled"]').exists()).toBe(false)
+    apiKeyWrapper.unmount()
+
+    const shadowAccount = buildAccount()
+    shadowAccount.parent_account_id = 99
+    const shadowWrapper = mountModal(shadowAccount)
+    expect(shadowWrapper.find('[data-testid="codex-video-read-bridge-enabled"]').exists()).toBe(false)
+    shadowWrapper.unmount()
   })
 
   it('setup-token account can select and submit OAuth WS mode', async () => {

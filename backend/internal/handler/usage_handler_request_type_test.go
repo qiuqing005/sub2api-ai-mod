@@ -294,6 +294,27 @@ func TestUserUsageStatsUsesScopedFilters(t *testing.T) {
 	require.NotContains(t, rec.Body.String(), "endpoint_paths")
 }
 
+func TestUserUsageCannotOptIntoAdminDiagnostics(t *testing.T) {
+	repo := &userUsageRepoCapture{stats: &usagestats.UsageStats{
+		AdminMetrics: usagestats.AdminUsageMetrics{TotalRetries: 9, FirstTokenP50Ms: new(123.5)},
+	}}
+	router := newUserUsageRequestTypeTestRouter(repo)
+	for _, path := range []string{"/usage", "/usage/stats"} {
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path+"?admin_diagnostics=true&sort_by=body_read_ms&user_id=99", nil))
+		require.Equal(t, http.StatusOK, rec.Code)
+		require.NotContains(t, rec.Body.String(), "total_retries")
+		require.NotContains(t, rec.Body.String(), "first_token_p50_ms")
+		rec = httptest.NewRecorder()
+		router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path+"?has_retries=true", nil))
+		require.Equal(t, http.StatusForbidden, rec.Code)
+	}
+	for _, filters := range []usagestats.UsageLogFilters{repo.listFilters, repo.statsFilters} {
+		require.EqualValues(t, 42, filters.UserID)
+		require.False(t, filters.AdminDiagnostics)
+	}
+}
+
 func TestUserUsageDashboardModelsOmitsAccountCost(t *testing.T) {
 	repo := &userUsageRepoCapture{
 		modelStats: []usagestats.ModelStat{{

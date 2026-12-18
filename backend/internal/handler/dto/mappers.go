@@ -434,7 +434,7 @@ func redactAccountManagedExtra(extra map[string]any) map[string]any {
 	redacted := make(map[string]any, len(extra))
 	for key, value := range extra {
 		switch key {
-		case "browser_id_seed", "browser_id_preauth_context":
+		case "browser_id_seed", "browser_id_preauth_context", "browser_id_history":
 			continue
 		case service.OllamaCloudUsageSessionExtraKey,
 			service.OllamaCloudUsageAutoRefreshExtraKey,

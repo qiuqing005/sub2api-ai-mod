@@ -28,7 +28,7 @@ export default {
         codex_zstd_enabled: 'Codex request compression · zstd',
         memory: 'Memory usage',
         smart_resources_enabled: 'Adaptive resource management',
-        smart_resources_enabled_hint: 'Adjust only enabled audit compression and encrypted staging. Reduce background work under CPU pressure, start earlier under memory pressure and pause new disk writes when storage is busy.',
+        smart_resources_enabled_hint: 'Adapt audit staging and enabled Codex compression to load. Prefer faster compression under CPU pressure, shrink segment buffers and disable retry frame reuse under memory pressure, and pause new staging writes when storage is busy. Concurrency and retry limits stay unchanged.',
         rust_core_enabled: 'Rust request acceleration (experimental)',
         rust_core_enabled_hint: 'Accelerate escape scans for large requests and decoding of large tool results when tool memory optimization is enabled. Unsupported inputs and builds automatically use Go.',
         responses_segmented_json_enabled: 'Segmented JSON forwarding (experimental)',

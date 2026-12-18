@@ -431,6 +431,7 @@ func (h *ConcurrencyHelper) waitForSlotWithPing(c *gin.Context, slotType string,
 // waitForSlotWithPingTimeout waits for a concurrency slot with a custom timeout.
 func (h *ConcurrencyHelper) waitForSlotWithPingTimeout(c *gin.Context, slotType string, id int64, maxConcurrency int, timeout time.Duration, isStream bool, streamStarted *bool, tryImmediate bool) (func(), error) {
 	waitStartedAt := time.Now()
+	defer service.BeginUsageStage(c, "queue")()
 	defer func() {
 		service.RecordOpsSlotWait(c, slotType, time.Since(waitStartedAt).Milliseconds())
 	}()

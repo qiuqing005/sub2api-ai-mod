@@ -518,6 +518,9 @@ func diffSettings(before *service.SystemSettings, after *service.SystemSettings,
 	if after.MemorySettings != nil && (before.MemorySettings == nil || *before.MemorySettings != *after.MemorySettings) {
 		changed = append(changed, "memory_settings")
 	}
+	if after.NonStreamDrainSettings != nil && (before.NonStreamDrainSettings == nil || *before.NonStreamDrainSettings != *after.NonStreamDrainSettings) {
+		changed = append(changed, "non_stream_drain_settings")
+	}
 	for key, value := range after.ExtensionFlags {
 		if before.ExtensionFlags[key] != value {
 			changed = append(changed, key)

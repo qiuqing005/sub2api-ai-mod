@@ -81,6 +81,11 @@ func TestSegmentedToolsDifferential(t *testing.T) {
 		hit            bool
 	}{
 		{"parallel", "", "", true},
+		{"cacheable developer prefix", `"model":"gpt-5.1"`, `"model":"gpt-6.3-astra"`, true},
+		{"cacheable developer prefix zstd", `"model":"gpt-5.1"`, `"model":"gpt-6.2-sol","store":false`, true},
+		{"cacheable developer prefix canonical zstd", `"model":"gpt-5.1"`, `"model":"gpt-6.3-astra","instructions":""`, true},
+		{"cacheable late account edit", `"model":"gpt-5.1"`, `"model":"gpt-6.2-sol"`, false},
+		{"cacheable explicit instructions", `"model":"gpt-5.1"`, `"model":"gpt-6.2-sol","instructions":"keep"`, true},
 		{"native escaped output", `\u4e2d\ud83c\udf10`, `abcdef012345678901`, true},
 		{"escaped chat", `"role":"user","content":"read"`, `"type":"message","role":"user","content":[{"type":"input_text","text":"` + strings.Repeat(`a\n\u4e2d`, 1024) + `"}]`, true},
 		{"late account edit", `"content":"ok"`, `"content":"` + strings.Repeat(`\n\"\\\u4e2d`, 1024) + `"`, false},
@@ -132,6 +137,8 @@ func TestSegmentedToolsDifferential(t *testing.T) {
 			switch tc.name {
 			case "declaration":
 				fixture = strings.Replace(string(segmentedTextFixture(segmentMinBytes)), `"input":`, segmentToolDecl+`"input":`, 1)
+			case "cacheable developer prefix zstd", "cacheable developer prefix canonical zstd":
+				fixture = strings.ReplaceAll(fixture, `\u4e2d\ud83c\udf10`, `null<>abcdefghijkl`)
 			case "legacy history only":
 				fixture = strings.ReplaceAll(strings.Replace(fixture, segmentToolDecl, "", 1), `"fc_a"`, `"call_a"`)
 			case "tools last":
@@ -166,11 +173,17 @@ func TestSegmentedToolsDifferential(t *testing.T) {
 			}
 			raw := []byte(fixture)
 			cli := strings.HasPrefix(tc.name, "cli ")
-			late := tc.name == "late account edit"
+			late := strings.HasSuffix(tc.name, "late account edit")
 			want := run(t, raw, false, zipped, false, cli, late)
 			got := run(t, raw, true, zipped, tc.hit, cli, late)
 			require.True(t, bytes.Equal(want, got), "wire differs, legacy=%d optimized=%d", len(want), len(got))
-			if tc.hit {
+			if strings.HasPrefix(tc.name, "cacheable developer prefix") {
+				require.Equal(t, "developer", gjson.GetBytes(got, "input.0.role").String())
+				require.Empty(t, gjson.GetBytes(got, "instructions").String())
+				require.Equal(t, gjson.GetBytes(raw, "input.#").Int()+1, gjson.GetBytes(got, "input.#").Int())
+				require.Equal(t, gjson.GetBytes(raw, "input.8.output").String(), gjson.GetBytes(got, "input.9.output").String())
+				require.Equal(t, "9007199254740993", gjson.GetBytes(got, "tools.0.parameters.properties.line.minimum").Raw)
+			} else if tc.hit {
 				for _, key := range []string{"input", "tools"} {
 					require.True(t, gjson.GetBytes(raw, key).Raw == gjson.GetBytes(got, key).Raw, "%s changed", key)
 				}

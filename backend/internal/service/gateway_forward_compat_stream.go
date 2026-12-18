@@ -224,6 +224,12 @@ func (st *anthropicCompatStream) failure() *anthropicCompatStreamFailure {
 	}
 }
 
+// Failed buffered requests with no metered usage must not generate a per-request
+// charge when the client leaves. Keep partial usage and normal upstream errors.
+func skipDisconnectedBufferedUsage(c *gin.Context, usage *ClaudeUsage) bool {
+	return !usage.hasObservedTokens() && c != nil && c.Request != nil && c.Request.Context().Err() != nil
+}
+
 // finishAnthropicCompatStreamFailure 按失败原因收尾，返回交给调用方的结果与错误。
 // 上游流内 error 事件与 /v1/messages 一致：不计费，返回 sseStreamErrorEventError
 // 由调用方转为 UpstreamFailoverError；尚未向客户端写出内容时不写终止错误，由

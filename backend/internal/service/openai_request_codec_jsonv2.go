@@ -50,7 +50,7 @@ func decodeOpenAISegmentCandidate(body []byte, tools bool) (map[string]any, bool
 	if plainResponsesText(decoded) || (tools && plainResponsesTools(decoded)) {
 		return decoded, true
 	}
-	if materializeHistoryText(decoded) != nil {
+	if materializeHistoryForRequest(decoded, len(body)) != nil {
 		return nil, false
 	}
 	return decoded, false
@@ -114,6 +114,10 @@ func canBorrowHistoryText(dec *jsontext.Decoder, path string, tools bool) bool {
 }
 
 func materializeHistoryText(decoded map[string]any) error {
+	return materializeHistoryForRequest(decoded, 0)
+}
+
+func materializeHistoryForRequest(decoded map[string]any, requestBytes int) error {
 	restore := func(item map[string]any, key string) error {
 		value, ok := item[key].(borrowedHistoryText)
 		if !ok {
@@ -122,7 +126,7 @@ func materializeHistoryText(decoded map[string]any) error {
 		text := value.quoted[1 : len(value.quoted)-1]
 		if bytes.IndexByte(text, '\\') >= 0 {
 			var err error
-			text, err = unquoteToolOutput(value.quoted)
+			text, err = unquoteCodexHistory(nil, value.quoted, max(requestBytes, len(value.quoted)))
 			if err != nil {
 				return err
 			}
@@ -151,18 +155,7 @@ func materializeHistoryText(decoded map[string]any) error {
 }
 
 func unquoteToolOutput(quoted []byte) ([]byte, error) {
-	if len(quoted) < nativeJSONMin || !nativeCoreEnabled() {
-		return jsontext.AppendUnquote(nil, quoted)
-	}
-	// AppendUnquote reserves len(quoted), including both quotes, on fallback.
-	out := make([]byte, len(quoted)-2, len(quoted))
-	if n, ok := nativeUnquote(quoted, out); ok && n >= 0 && n <= len(out) {
-		nativeDecodeHits.Add(1)
-		return out[:n], nil
-	}
-	nativeDecodeFallbacks.Add(1)
-	// Discard any partial result and reuse only its capacity.
-	return jsontext.AppendUnquote(out[:0], quoted)
+	return unquoteCodexHistory(nil, quoted, len(quoted))
 }
 
 func isOpenAIHistoryTextPath(path string) bool {

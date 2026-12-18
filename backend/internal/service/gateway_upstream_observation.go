@@ -25,13 +25,15 @@ func observeHTTPUpstream(c *gin.Context, upstream HTTPUpstream) HTTPUpstream {
 
 func (u *observedHTTPUpstream) Do(req *http.Request, proxy string, id int64, concurrency int) (*http.Response, error) {
 	return observeGatewayUpstream(u.c, func() (*http.Response, error) {
-		return u.HTTPUpstream.Do(req, proxy, id, concurrency)
+		observeWire(u.c, req, 0, nil)
+		return u.HTTPUpstream.Do(TraceUsageConnection(u.c, req), proxy, id, concurrency)
 	})
 }
 
 func (u *observedHTTPUpstream) DoWithTLS(req *http.Request, proxy string, id int64, concurrency int, profile *tlsfingerprint.Profile) (*http.Response, error) {
 	return observeGatewayUpstream(u.c, func() (*http.Response, error) {
-		return u.HTTPUpstream.DoWithTLS(req, proxy, id, concurrency, profile)
+		observeWire(u.c, req, 0, nil)
+		return u.HTTPUpstream.DoWithTLS(TraceUsageConnection(u.c, req), proxy, id, concurrency, profile)
 	})
 }
 
@@ -45,6 +47,7 @@ func observeGatewayUpstream(c *gin.Context, send func() (*http.Response, error))
 	if resp != nil {
 		status = resp.StatusCode
 		MarkOpsUpstreamHeadersReceived(c)
+		updateInflight(c, func(s *UsageInflightSnapshot) { s.enterStage("wait", time.Now()) })
 	}
 	RecordOpsUpstreamAttempt(c, time.Since(start).Milliseconds(), status, err != nil || resp == nil)
 	return resp, err

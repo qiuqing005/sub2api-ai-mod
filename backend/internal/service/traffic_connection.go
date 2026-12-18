@@ -3,8 +3,10 @@ package service
 import (
 	"context"
 	"errors"
+	"maps"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/httputil"
 	"github.com/gin-gonic/gin"
@@ -22,27 +24,36 @@ type UsageAttempt struct {
 	StreamFailureMs int64 `json:"stream_failure_ms,omitempty"`
 }
 
-// Only numeric, observed fields cross the worker boundary. Never persist
+// Only observed numbers and fixed enums cross the worker boundary. Never persist
 // upstream messages, URLs, header values, request bodies or response bodies.
 type TrafficConnectionMetrics struct {
-	BodyReadMs      *int64         `json:"body_read_ms,omitempty"`
-	FirstAttemptMs  *int64         `json:"first_attempt_ms,omitempty"`
-	HeadersMs       *int64         `json:"headers_ms,omitempty"`
-	FirstVisibleMs  *int64         `json:"first_visible_ms,omitempty"`
-	UserWaitMs      *int64         `json:"user_wait_ms,omitempty"`
-	AccountWaitMs   *int64         `json:"account_wait_ms,omitempty"`
-	RetryWaitMs     *int64         `json:"retry_wait_ms,omitempty"`
-	UpstreamTotalMs *int64         `json:"upstream_total_ms,omitempty"`
-	Attempts        *int64         `json:"attempts,omitempty"`
-	RetryAttempts   []UsageAttempt `json:"retry_attempts,omitempty"`
-	RetryDurationMs *int           `json:"retry_duration_ms,omitempty"`
-	TransportErrors *int64         `json:"transport_errors,omitempty"`
-	UpstreamStatus  *int64         `json:"upstream_status,omitempty"`
+	BodyReadMs      *int64                     `json:"body_read_ms,omitempty"`
+	FirstAttemptMs  *int64                     `json:"first_attempt_ms,omitempty"`
+	HeadersMs       *int64                     `json:"headers_ms,omitempty"`
+	FirstVisibleMs  *int64                     `json:"first_visible_ms,omitempty"`
+	UserWaitMs      *int64                     `json:"user_wait_ms,omitempty"`
+	AccountWaitMs   *int64                     `json:"account_wait_ms,omitempty"`
+	RetryWaitMs     *int64                     `json:"retry_wait_ms,omitempty"`
+	UpstreamTotalMs *int64                     `json:"upstream_total_ms,omitempty"`
+	Attempts        *int64                     `json:"attempts,omitempty"`
+	RetryAttempts   []UsageAttempt             `json:"retry_attempts,omitempty"`
+	SingleAttempt   *UsageAttempt              `json:"single_attempt,omitempty"`
+	AttemptAccounts map[int64]int64            `json:"attempt_accounts,omitempty"`
+	RetryDurationMs *int                       `json:"retry_duration_ms,omitempty"`
+	TransportErrors *int64                     `json:"transport_errors,omitempty"`
+	UpstreamStatus  *int64                     `json:"upstream_status,omitempty"`
+	LastAttemptMs   *int64                     `json:"last_attempt_ms,omitempty"`
+	LastFirstMs     *int64                     `json:"last_first_ms,omitempty"`
+	Drain           string                     `json:"drain,omitempty"`
+	Stages          []UsageStage               `json:"stages,omitempty"`
+	Transport       *UsageTransportObservation `json:"transport,omitempty"`
+	Identity        *UsageIdentityObservation  `json:"identity,omitempty"`
 }
 
 const opsLastAttemptStatusKey = "ops_last_attempt_http_status"
 const opsRetryAttemptsKey = "ops_retry_attempts"
 const opsFirstStreamFailureKey = "ops_first_stream_failure"
+const usageAttemptAccountsKey = "usage_inspection_attempt_accounts"
 const maxUsageAttemptDetails = 32
 
 func usageAttemptTime(c *gin.Context, key string) int64 {
@@ -63,10 +74,9 @@ func recordUsageStreamFailure(c *gin.Context, status int) {
 	}
 	attempt := UsageAttempt{Status: int(httpStatus), ElapsedMs: opsContextInt64(c, OpsUpstreamLatencyMsKey), StreamStatus: status}
 	attempt.StartedAtMs = usageAttemptTime(c, OpsUpstreamLastAttemptAtKey)
-	attempt.StreamFailureMs = attempt.ElapsedMs
 	if v, ok := c.Get(OpsUpstreamLastAttemptAtKey); ok {
 		if start, ok := v.(time.Time); ok && !start.IsZero() {
-			if elapsed := time.Since(start).Milliseconds(); elapsed > attempt.ElapsedMs {
+			if elapsed := time.Since(start).Milliseconds(); elapsed >= attempt.ElapsedMs {
 				attempt.StreamFailureMs = elapsed
 			}
 		}
@@ -84,10 +94,28 @@ func recordUsageStreamFailure(c *gin.Context, status int) {
 	}
 }
 
-// Only allocate a trace once a second dispatch actually returns. Keep the full
-// count even for exceptionally long chains; no request or account data is stored.
+// Keep account IDs separate from UsageAttempt, which also goes to non-admin
+// usage DTOs. Keys are one-based. Missing observations leave a gap.
 func recordUsageAttempt(c *gin.Context, status int, elapsedMs int64) {
+	if status >= 200 && status < 300 {
+		updateInflight(c, func(s *UsageInflightSnapshot) { s.enterStage("wait", time.Now()) })
+	}
 	n := opsContextInt64(c, OpsUpstreamAttemptCountKey)
+	if c.Request != nil && n >= 0 && n < maxUsageAttemptDetails && UsageInspectionEnabled() {
+		id, _ := c.Request.Context().Value(ctxkey.AccountID).(int64)
+		if n == 0 {
+			c.Set(usageAttemptAccountsKey, map[int64]int64(nil))
+		}
+		if id > 0 {
+			raw, _ := c.Get(usageAttemptAccountsKey)
+			ids, _ := raw.(map[int64]int64)
+			if ids == nil {
+				ids = make(map[int64]int64)
+				c.Set(usageAttemptAccountsKey, ids)
+			}
+			ids[n+1] = id
+		}
+	}
 	if n < 1 || n > maxUsageAttemptDetails {
 		return
 	}
@@ -146,10 +174,67 @@ func SnapshotTrafficConnection(c *gin.Context, started time.Time) *TrafficConnec
 		metrics := usageMetricsFromAttempts(c)
 		m.RetryDurationMs = &metrics.RetryDurationMs
 	}
+	if m.Attempts != nil && *m.Attempts > 0 && UsageInspectionEnabled() {
+		raw, _ := c.Get(usageAttemptAccountsKey)
+		if ids, ok := raw.(map[int64]int64); ok {
+			m.AttemptAccounts = maps.Clone(ids)
+		}
+		if *m.Attempts == 1 && opsContextValuePresent(c, OpsUpstreamLatencyMsKey) {
+			raw, _ := c.Get(opsFirstStreamFailureKey)
+			attempt, ok := raw.(UsageAttempt)
+			if !ok {
+				attempt = UsageAttempt{Status: int(opsContextInt64(c, opsLastAttemptStatusKey)),
+					ElapsedMs: opsContextInt64(c, OpsUpstreamLatencyMsKey), StartedAtMs: usageAttemptTime(c, OpsUpstreamLastAttemptAtKey)}
+			}
+			m.SingleAttempt = &attempt
+		}
+	}
 	// Logger starts before UserTraffic. Offset the event itself, not the
 	// logger's start or an already rounded request duration.
 	m.FirstVisibleMs = offset(opsFirstVisibleAtKey)
+	m.LastAttemptMs = offset(OpsUpstreamLastAttemptAtKey)
+	visible, _ := c.Get(opsFirstVisibleAtKey)
+	last, _ := c.Get(OpsUpstreamLastAttemptAtKey)
+	visibleAt, visibleOK := visible.(time.Time)
+	lastAt, lastOK := last.(time.Time)
+	if visibleOK && lastOK && !lastAt.IsZero() && !lastAt.Before(started) && !visibleAt.Before(lastAt) {
+		ms := visibleAt.Sub(lastAt).Milliseconds()
+		m.LastFirstMs = &ms
+	}
+	if c.Request != nil {
+		m.Drain = usageDrainOutcome(NonStreamDisconnectDrainFromContext(c.Request.Context()))
+	}
+	if start, end := httputil.RequestBodyInterval(c.Request); !start.IsZero() && !start.Before(started) && UsageInspectionEnabled() {
+		m.Stages = append(m.Stages, UsageStage{Kind: "receive", StartMs: start.Sub(started).Milliseconds(), EndMs: end.Sub(started).Milliseconds()})
+	}
+	snapshotUsageStages(c, started, m)
+	m.Identity = snapshotUsageIdentity(c)
 	return m
+}
+
+func usageDrainOutcome(d *NonStreamDisconnectDrain) string {
+	if d == nil {
+		return ""
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	switch d.state {
+	case drainCompleted:
+		return "submitted"
+	case drainUnbilled:
+		return "unbilled"
+	case drainTimedOut:
+		return "timed_out"
+	case drainRejected:
+		return "rejected"
+	case drainActive, drainReleased:
+		return "pending"
+	case drainStopped:
+		if d.disconnectedAt.IsZero() {
+			return "not_triggered"
+		}
+	}
+	return ""
 }
 
 func (s *UsageService) TrafficConnection(ctx context.Context, requestID, eventID string, errorID int64) (*TrafficEvent, error) {

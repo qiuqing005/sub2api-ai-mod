@@ -395,6 +395,8 @@ type UpdateSettingsRequest struct {
 	AllowUserViewUsageDiagnostics *bool                   `json:"allow_user_view_usage_diagnostics"`
 	ExtensionFlags                map[string]*bool        `json:"extension_flags"`
 	MemorySettings                *service.MemorySettings `json:"memory_settings"`
+
+	NonStreamDrainSettings *service.NonStreamDrainSettings `json:"non_stream_drain_settings"`
 }
 
 // UpdateSettings 更新系统设置
@@ -503,6 +505,10 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 	var req UpdateSettingsRequest
 	if err := c.ShouldBindBodyWith(&req, binding.JSON); err != nil {
 		response.BadRequest(c, "Invalid request: "+err.Error())
+		return
+	}
+	if _, sent := sentFields["non_stream_drain_settings"]; sent && req.NonStreamDrainSettings == nil {
+		response.BadRequest(c, "Drain settings cannot be null")
 		return
 	}
 	auditReq := settingsAuditRequest(req)
@@ -1534,8 +1540,9 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 	}
 
 	settings := &service.SystemSettings{
-		ExtensionFlags: flags,
-		MemorySettings: req.MemorySettings,
+		ExtensionFlags:         flags,
+		MemorySettings:         req.MemorySettings,
+		NonStreamDrainSettings: req.NonStreamDrainSettings,
 		// 系统全局 platform quota 默认值（整体替换语义）
 		DefaultPlatformQuotas:       req.DefaultPlatformQuotas,
 		AccountSchedulingThresholds: req.AccountSchedulingThresholds,
@@ -2487,6 +2494,7 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 		AllowUserViewUsageDiagnostics: updatedSettings.AllowUserViewUsageDiagnostics,
 		ExtensionFlags:                updatedSettings.ExtensionFlags,
 		MemorySettings:                updatedSettings.MemorySettings,
+		NonStreamDrainSettings:        updatedSettings.NonStreamDrainSettings,
 	}
 	if fastPolicy, err := h.settingService.GetOpenAIFastPolicySettings(c.Request.Context()); err != nil {
 		slog.Error("openai_fast_policy_settings_get_failed", "error", err)

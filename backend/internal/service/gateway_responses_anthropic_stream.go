@@ -68,6 +68,16 @@ func (s *GatewayService) consumeResponsesAnthropicStream(
 		}
 		disconnected = true
 		canceled, beat = nil, nil
+		if heartbeat == nil && c != nil && c.Request != nil {
+			if policy, managed := nonStreamDrainPolicyFromContext(c.Request.Context()); managed {
+				// The transport owns the entire budget, including header wait.
+				// When disabled, stop reading but process already queued usage.
+				if policy == nil {
+					_ = body.Close()
+				}
+				return
+			}
+		}
 		drainTimer = time.NewTimer(postUsageBillingTimeout)
 		drain = drainTimer.C
 		pump.enableInterval(anthropicCompatDisconnectDrainInterval)

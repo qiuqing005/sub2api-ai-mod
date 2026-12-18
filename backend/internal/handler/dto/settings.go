@@ -28,6 +28,8 @@ type CustomEndpoint struct {
 
 // SystemSettings represents the admin settings API response payload.
 type SystemSettings struct {
+	NonStreamDrainSettings *service.NonStreamDrainSettings `json:"non_stream_drain_settings"`
+
 	MemorySettings                      *service.MemorySettings  `json:"memory_settings"`
 	ExtensionFlags                      map[string]bool          `json:"extension_flags"`
 	RegistrationEnabled                 bool                     `json:"registration_enabled"`

@@ -1,9 +1,11 @@
 <template>
   <div class="flex h-full min-h-0 flex-col">
     <div class="flex min-h-0 flex-1 flex-col overflow-hidden" :class="flat ? '' : 'card'">
-      <IpGeoBatchToolbar :ips="rows.map((r) => r.client_ip)" @failed="emit('ipGeoBatchFailed')" />
+      <IpGeoBatchToolbar v-if="!display || display.includes('ip')" :ips="rows.map((r) => r.client_ip)" @failed="emit('ipGeoBatchFailed')" />
 
-      <DataTable
+      <component
+        :is="display ? UsageDisplayGrid : DataTable"
+        v-bind="display ? { display, errors: true, inspect: true, reportSettings: !!report } : {}"
         :columns="columns"
         :data="rows"
         :loading="loading"
@@ -12,8 +14,32 @@
         default-sort-key="created_at"
         default-sort-order="desc"
         @sort="onSort"
-        @rowClick="(row) => emit('openErrorDetail', row.id)"
+        @settings="emit('settings')"
+        @rowClick="(row: OpsErrorLog) => emit('openErrorDetail', row.id)"
       >
+        <template #diagnosis="{ row, close }">
+          <div class="flex flex-wrap items-center gap-2">
+            <b :class="getStatusClass(row.status_code)" class="rounded px-2 py-1">{{ row.status_code }}</b>
+            <span>{{ t('usage.errors.categories.' + mapErrorCategory(row.phase, row.type)) }}</span>
+            <button class="btn btn-secondary ml-auto" @click="close(); emit('openErrorDetail', row.id)">
+              {{ t('admin.ops.errorLog.details') }}
+            </button>
+          </div>
+          <p class="my-3 whitespace-pre-wrap">{{ formatSmartMessage(row.message) || '-' }}</p>
+          <template v-for="id in (report?.order ?? ['request', 'attempts'])" :key="id">
+            <dl v-if="id === 'request'" class="grid grid-cols-[auto_1fr] gap-x-4 gap-y-2 border-t border-gray-200 py-3 dark:border-dark-700">
+              <template v-for="(value, key) in errorInfo(row)" :key="key">
+                <template v-if="!report || report.fields.includes(key)">
+                  <dt class="text-gray-500">{{ label(key) }}</dt><dd>{{ value || '-' }}</dd>
+                </template>
+              </template>
+            </dl>
+            <div v-if="id === 'attempts' && (!report || report.fields.some(k => k === 'attempts' || k === 'retry'))" class="py-2">
+              <UsageRetryDetails v-if="!report || report.fields.includes('attempts')" :row="row" />
+              <span v-else>{{ label('retry') }} {{ row.retry_count ?? '-' }}</span>
+            </div>
+          </template>
+        </template>
         <template #cell-created_at="{ row }">
           <span
             class="text-sm text-gray-600 dark:text-gray-400"
@@ -23,7 +49,7 @@
 
         <template #cell-type="{ row }">
           <span class="inline-flex items-center rounded px-2 py-0.5 text-xs font-medium" :class="getTypeBadge(row).className">
-            {{ getTypeBadge(row).label }}
+            {{ display ? requestType(row) : getTypeBadge(row).label }}
           </span>
         </template>
 
@@ -116,14 +142,14 @@
               :class="['rounded px-1.5 py-0.5 text-[10px] font-medium', getSeverityClass(row.severity)]"
             >{{ row.severity }}</span>
             <span
-              v-if="row.request_type != null && row.request_type > 0"
+              v-if="!display && row.request_type != null && row.request_type > 0"
               class="inline-flex items-center rounded px-2 py-0.5 text-xs font-medium bg-gray-100 text-gray-800 dark:bg-dark-700 dark:text-gray-200"
             >{{ formatRequestType(row.request_type) }}</span>
           </div>
         </template>
 
         <template #cell-retry="{ row }">
-          <UsageRetryDetails :key="row.id" :row="row" />
+          <UsageRetryDetails :key="row.id" :row="display ? { ...row, retry_duration_ms: null } : row" />
         </template>
 
         <template #cell-message="{ row }">
@@ -166,7 +192,7 @@
         </template>
 
         <template #empty><EmptyState :message="t('admin.ops.errorLog.noErrors')" /></template>
-      </DataTable>
+      </component>
     </div>
 
     <div class="flex-shrink-0">
@@ -186,6 +212,9 @@
 import { computed } from 'vue'
 import { useI18n } from 'vue-i18n'
 import DataTable from '@/components/common/DataTable.vue'
+import UsageDisplayGrid from '@/components/admin/usage/UsageDisplayGrid.vue'
+import type { Display } from '@/components/admin/usage/usageDisplay'
+import { useDisplayLabels } from '@/components/admin/usage/usageDisplayLabels'
 import UsageRetryDetails from '@/components/admin/usage/UsageRetryDetails.vue'
 import EmptyState from '@/components/common/EmptyState.vue'
 import Pagination from '@/components/common/Pagination.vue'
@@ -198,6 +227,14 @@ import { mapErrorCategory } from '@/utils/errorCategory'
 import { mapErrorSortKey, statusCodeBadgeClass } from '@/utils/errorBadges'
 
 const { t } = useI18n()
+const label = useDisplayLabels()
+function errorInfo(row: OpsErrorLog) {
+  return {
+    at: formatDateTime(row.created_at), user: row.user_email, account: row.account_name, keyName: row.api_key_name,
+    group: row.group_name, endpoint: row.inbound_endpoint, type: requestType(row),
+    gateway: row.platform, ip: row.client_ip, agent: row.user_agent,
+  }
+}
 
 // 列序对齐管理端用量明细:身份(用户→Key→账号)→ 请求形态(平台→模型→端点→分组→类型)
 // → 结果(状态→消息)→ 时间→UA→IP→操作
@@ -254,6 +291,9 @@ function displayModel(log: OpsErrorLog): string {
   return String(log.model || '').trim()
 }
 
+function requestType(row: OpsErrorLog) {
+  return formatRequestType(row.request_type) || (row.stream == null ? '-' : formatRequestType(row.stream ? 2 : 1))
+}
 function formatRequestType(type: number | null | undefined): string {
   switch (type) {
     case 1: return t('admin.ops.errorLog.requestTypeSync')
@@ -301,6 +341,8 @@ interface Props {
   userClickable?: boolean
   /** 列设置:仅显示这些 key 的列;不传则全量 */
   visibleColumnKeys?: string[]
+  display?: string[]
+  report?: Display
   /** 运维弹窗优先展示时间和响应内容 */
   summaryFirst?: boolean
   /** 嵌入统一卡片内使用：去掉自身卡片外观 */
@@ -308,6 +350,7 @@ interface Props {
 }
 
 interface Emits {
+  (e: 'settings'): void
   (e: 'openErrorDetail', id: number): void
   (e: 'update:page', value: number): void
   (e: 'update:pageSize', value: number): void

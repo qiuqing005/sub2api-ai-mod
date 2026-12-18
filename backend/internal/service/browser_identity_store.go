@@ -17,4 +17,5 @@ type BrowserIdentityStore interface {
 	RebindPending(context.Context, *Account, int64) error
 	MarkReady(context.Context, int64, string, int64) error
 	ResetIdentity(context.Context, int64) (*Account, error)
+	RestoreIdentity(context.Context, int64, int64, int64) (*Account, error)
 }

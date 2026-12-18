@@ -219,6 +219,15 @@ func (s *OpenAIGatewayService) buildOpenAIWSHeaders(
 		"soft_routing_hint",
 	)
 
+	if c != nil && account != nil && UsageInspectionEnabled() {
+		obs := UsageIdentityObservation{Transport: "ws"}
+		if account.IsOpenAIOAuthLike() {
+			obs.CodexMode = string(account.GetCodexFingerprintMode())
+			enabled := codexFingerprintConvergenceEnabled(codexAccountIdentitySource(c, account))
+			obs.Experimental = &enabled
+		}
+		c.Set(usageIdentityKey, obs)
+	}
 	return headers, sessionResolution, nil
 }
 

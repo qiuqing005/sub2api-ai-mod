@@ -104,6 +104,25 @@ const (
 type UsageRequestMetrics struct {
 	RetryCount      int
 	RetryDurationMs int
+	DrainSettlement bool
+	ingress         time.Time
+	visibleMs       int
+	elapsedMs       int
+}
+
+const usageIngressKey = "usage_http_ingress"
+
+func MarkUsageIngress(c *gin.Context, started time.Time) {
+	c.Set(usageIngressKey, started)
+}
+
+// Keep historical and non-HTTP timing semantics when no client-visible event
+// was observed. Never include the time a billing task spent waiting in a queue.
+func (m UsageRequestMetrics) logTiming(first *int, elapsed int) (*int, int) {
+	if m.ingress.IsZero() || m.elapsedMs < m.visibleMs || m.elapsedMs < 0 {
+		return first, elapsed
+	}
+	return &m.visibleMs, m.elapsedMs
 }
 
 type usageRequestMetricsContextKey struct{}
@@ -142,7 +161,17 @@ func PropagateUsageRequestMetrics(parent, base context.Context) context.Context 
 	if parent == nil {
 		return base
 	}
-	return WithUsageRequestMetrics(base, UsageRequestMetricsFromContext(parent))
+	metrics := UsageRequestMetricsFromContext(parent)
+	if !metrics.ingress.IsZero() && metrics.elapsedMs < 0 {
+		metrics.elapsedMs = int(time.Since(metrics.ingress).Milliseconds())
+	}
+	// Capture the outcome before the handler releases its drain tracker.
+	// Workers carry only the flag, never the request or the observer.
+	if d := NonStreamDisconnectDrainFromContext(parent); d != nil {
+		_, disconnected := d.DisconnectedAt()
+		metrics.DrainSettlement = metrics.DrainSettlement || disconnected
+	}
+	return WithUsageRequestMetrics(base, metrics)
 }
 
 // SnapshotUsageRequestMetrics converts attempt counters into user-facing
@@ -153,6 +182,16 @@ func SnapshotUsageRequestMetrics(c *gin.Context) UsageRequestMetrics {
 		return UsageRequestMetrics{}
 	}
 	metrics := usageMetricsFromAttempts(c)
+	if at, ok := c.Get(opsFirstVisibleAtKey); ok && opsContextInt64(c, OpsStreamTurnKey) == 0 {
+		start, _ := c.Get(usageIngressKey)
+		ingress, _ := start.(time.Time)
+		visible, _ := at.(time.Time)
+		if !ingress.IsZero() && !visible.Before(ingress) {
+			metrics.ingress = ingress
+			metrics.visibleMs = int(visible.Sub(ingress).Milliseconds())
+			metrics.elapsedMs = -1
+		}
+	}
 	if c.Request != nil {
 		if state, ok := c.Request.Context().Value(usageRequestMetricsContextKey{}).(*usageRequestMetricsState); ok && state != nil {
 			state.mu.Lock()
@@ -393,6 +432,7 @@ func RecordOpsFirstVisibleOutput(c *gin.Context, attemptElapsedMs int64) {
 			if elapsed >= 0 {
 				c.Set(opsFirstVisibleAtKey, visibleAt)
 				SetOpsLatencyMs(c, OpsRequestToFirstVisibleMsKey, elapsed)
+				SnapshotUsageRequestMetrics(c)
 			}
 		}
 	}
@@ -648,6 +688,9 @@ func BeginOpsStreamTurn(c *gin.Context, turn int) {
 		return
 	}
 	ResetOpsGatewayLatencyObservation(c)
+	c.Set(usageTimelineKey, nil)
+	c.Set(usageIdentityKey, nil)
+	c.Set(usageAttemptAccountsKey, nil)
 	c.Set(OpsLatencyObservationStartKey, time.Now())
 	c.Set(OpsLatencyObservationReadyKey, true)
 	c.Set(OpsStreamTurnKey, turn)

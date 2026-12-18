@@ -2,9 +2,11 @@ package service
 
 import (
 	"context"
+	"net/http/httptest"
 	"testing"
 	"time"
 
+	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 )
 
@@ -13,6 +15,69 @@ type stalledInflightStore struct {
 	written chan UsageInflightSnapshot
 	release chan struct{}
 	deleted chan string
+}
+
+func TestUsageInflightDrainRemainsVisibleAndIsDeleted(t *testing.T) {
+	store := &stalledInflightStore{written: make(chan UsageInflightSnapshot, 8), release: make(chan struct{}), deleted: make(chan string, 1)}
+	close(store.release)
+	parent, cancel := context.WithCancel(context.Background())
+	o := startInflightObserver(parent, store, UsageInflightSnapshot{RequestID: "drain", UserID: 1}, time.Millisecond, time.Hour)
+	defer o.Stop()
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Set(UsageInflightRequestContextKey, o)
+	_, drain := WithNonStreamDisconnectDrain(parent, time.Second)
+	defer drain.Stop()
+	EnableUsageInflightDrain(c, drain)
+	select {
+	case row := <-store.written:
+		require.Nil(t, row.DisconnectedAt)
+	case <-time.After(time.Second):
+		t.Fatal("initial snapshot missing")
+	}
+	cancel()
+	require.True(t, drain.Begin())
+	select {
+	case row := <-store.written:
+		require.NotNil(t, row.DisconnectedAt)
+		at, ok := drain.DisconnectedAt()
+		require.True(t, ok)
+		require.Equal(t, at, *row.DisconnectedAt)
+	case <-time.After(time.Second):
+		t.Fatal("disconnect snapshot missing")
+	}
+	select {
+	case <-store.deleted:
+		t.Fatal("deleted while handler still draining")
+	default:
+	}
+	drain.End()
+	drain.Stop()
+	select {
+	case key := <-store.deleted:
+		require.Equal(t, "drain", key)
+	case <-time.After(time.Second):
+		t.Fatal("snapshot not cleaned up")
+	}
+}
+
+func TestUsageInflightWithoutDrainFollowsClient(t *testing.T) {
+	store := &stalledInflightStore{written: make(chan UsageInflightSnapshot, 1), release: make(chan struct{}), deleted: make(chan string, 1)}
+	client, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	o := startInflightObserver(client, store, UsageInflightSnapshot{RequestID: "online", UserID: 1}, 0, time.Hour)
+	defer o.Stop()
+	select {
+	case <-store.written:
+	case <-time.After(time.Second):
+		t.Fatal("initial save never started")
+	}
+	cancel()
+	select {
+	case key := <-store.deleted:
+		require.Equal(t, "online", key)
+	case <-time.After(time.Second):
+		t.Fatal("disconnect did not clean up the ordinary inflight entry")
+	}
 }
 
 func (s *stalledInflightStore) Save(ctx context.Context, snap UsageInflightSnapshot) error {

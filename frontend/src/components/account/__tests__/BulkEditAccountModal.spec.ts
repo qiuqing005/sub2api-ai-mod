@@ -4,6 +4,7 @@ import { nextTick } from 'vue'
 import BulkEditAccountModal from '../BulkEditAccountModal.vue'
 import ModelWhitelistSelector from '../ModelWhitelistSelector.vue'
 import { adminAPI } from '@/api/admin'
+import { setDialogDraftUserIdResolver } from '@/composables/useDialogDraft'
 
 const { showError, showSuccess, translate } = vi.hoisted(() => ({
   showError: vi.fn(),
@@ -96,6 +97,49 @@ describe('BulkEditAccountModal', () => {
     vi.mocked(adminAPI.accounts.checkMixedChannelRisk).mockResolvedValue({
       has_risk: false
     } as any)
+  })
+
+  it('previews passthrough conflicts and opens the matching section without changing the filter', async () => {
+    const wrapper = mountModal({ selectedPlatforms: ['openai'], selectedTypes: ['oauth'] })
+    await wrapper.get('#bulk-edit-model-restriction-enabled').setValue(true)
+    await wrapper.get('#bulk-edit-openai-passthrough-enabled').setValue(true)
+    await wrapper.get('#bulk-edit-openai-passthrough-toggle').trigger('click')
+    expect(wrapper.find('[data-testid="locate-conditional"]').exists()).toBe(true)
+    await wrapper.get('#bulk-edit-openai-passthrough-model-filter-enabled').setValue(true)
+    await wrapper.get('[data-testid="locate-filter"]').trigger('click')
+    expect(wrapper.get<HTMLDetailsElement>('[data-account-section="models"]').element.open).toBe(true)
+    expect(wrapper.get<HTMLInputElement>('[data-testid="bulk-openai-passthrough-model-filter"]').element.checked).toBe(false)
+    expect(adminAPI.accounts.bulkUpdate).not.toHaveBeenCalled()
+  })
+
+  it('applies only checked rows and submits no template credentials or unavailable proxy', async () => {
+    const key = 'sub2api:account-templates:v1:704'
+    setDialogDraftUserIdResolver(() => 704)
+    localStorage.setItem(key, JSON.stringify([{ concurrency: 8, priority: 3, flatten: true, proxy_id: 999,
+      credentials: { token: 'private' }, extra: { browser_id_mode: 'auto' }, models: [{ from: 'gpt-5.2', to: 'gpt-6' }] }]))
+    try {
+      const wrapper = mountModal({ selectedPlatforms: ['openai'], selectedTypes: ['oauth'] })
+      const details = wrapper.get<HTMLDetailsElement>('[data-testid="account-config-panel"] details')
+      details.element.open = true
+      await details.trigger('toggle')
+      await wrapper.get('[data-testid="template-select"]').setValue('0')
+      expect(details.text()).toContain('gpt-5.2 → gpt-6')
+      expect(details.text()).not.toContain('private')
+      expect(wrapper.get('[data-testid="template-proxy_id"]').attributes('disabled')).toBeDefined()
+      expect(wrapper.get('[data-testid="template-confirm"]').attributes('disabled')).toBeDefined()
+      await wrapper.get('[data-testid="template-concurrency"]').setValue(true)
+      await wrapper.get('[data-testid="template-flatten"]').setValue(true)
+      await wrapper.get('[data-testid="template-confirm"]').trigger('click')
+      expect(adminAPI.accounts.bulkUpdate).not.toHaveBeenCalled()
+      await wrapper.get('#bulk-edit-account-form').trigger('submit.prevent')
+      await flushPromises()
+      expect(adminAPI.accounts.bulkUpdate).toHaveBeenCalledWith([1, 2], {
+        concurrency: 8, extra: { openai_responses_flatten_namespaces: true }
+      })
+    } finally {
+      localStorage.removeItem(key)
+      setDialogDraftUserIdResolver(null)
+    }
   })
 
   it('批量修改倍率时提示自动同步账号需要先关闭同步', async () => {
@@ -1353,5 +1397,55 @@ describe('BulkEditAccountModal', () => {
       status: 'active'
     })
     filteredWrapper.unmount()
+  })
+
+  it('OpenAI OAuth 批量编辑应支持设置 codex_video_read_bridge 三态并仅对纯 OAuth 可见', async () => {
+    const setupTokenWrapper = mountModal({
+      selectedPlatforms: ['openai'],
+      selectedTypes: ['setup-token']
+    })
+    expect(setupTokenWrapper.find('#bulk-edit-codex-video-read-bridge-enabled').exists()).toBe(false)
+    setupTokenWrapper.unmount()
+
+    const wrapper = mountModal({
+      selectedPlatforms: ['openai'],
+      selectedTypes: ['oauth']
+    })
+    expect(wrapper.find('#bulk-edit-codex-video-read-bridge-enabled').exists()).toBe(true)
+
+    vi.mocked(adminAPI.accounts.bulkUpdate).mockClear()
+    await wrapper.get('#bulk-edit-codex-video-read-bridge-enabled').setValue(true)
+    await wrapper.get('[data-testid="bulk-codex-video-read-bridge-select"]').setValue('enabled')
+    await wrapper.get('#bulk-edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+    expect(adminAPI.accounts.bulkUpdate).toHaveBeenCalledWith([1, 2], {
+      extra: {
+        codex_video_read_bridge: true,
+        codex_video_read_bridge_enabled: null
+      }
+    })
+
+    vi.mocked(adminAPI.accounts.bulkUpdate).mockClear()
+    await wrapper.get('[data-testid="bulk-codex-video-read-bridge-select"]').setValue('disabled')
+    await wrapper.get('#bulk-edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+    expect(adminAPI.accounts.bulkUpdate).toHaveBeenCalledWith([1, 2], {
+      extra: {
+        codex_video_read_bridge: false,
+        codex_video_read_bridge_enabled: null
+      }
+    })
+
+    vi.mocked(adminAPI.accounts.bulkUpdate).mockClear()
+    await wrapper.get('[data-testid="bulk-codex-video-read-bridge-select"]').setValue('inherit')
+    await wrapper.get('#bulk-edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+    expect(adminAPI.accounts.bulkUpdate).toHaveBeenCalledWith([1, 2], {
+      extra: {
+        codex_video_read_bridge: null,
+        codex_video_read_bridge_enabled: null
+      }
+    })
+    wrapper.unmount()
   })
 })

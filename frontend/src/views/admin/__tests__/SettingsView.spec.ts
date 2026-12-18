@@ -1561,6 +1561,45 @@ describe("admin SettingsView payment visible method controls", () => {
     expect(updateSettings).toHaveBeenLastCalledWith(expect.objectContaining({ extension_flags: { codex_zstd_enabled: false } }));
   });
 
+  it("sends drain settings only after loading and changing them, with strict limits", async () => {
+    getSettings.mockResolvedValueOnce({ ...baseSettingsResponse, non_stream_drain_settings: { timeout_seconds: 30, max_concurrent: 12 } });
+    const wrapper = mountView();
+    await flushPromises();
+    await wrapper.get("#settings-tab-extensions").trigger("click");
+    const save = async () => { await wrapper.get("form").trigger("submit.prevent"); await flushPromises(); };
+    await save();
+    expect(updateSettings.mock.lastCall?.[0]).not.toHaveProperty("non_stream_drain_settings");
+    for (const invalid of [1, 29, 3601, -1, 30.5]) {
+      await wrapper.get('[data-testid="drain-timeout"]').setValue(invalid);
+      await save();
+      expect(updateSettings).toHaveBeenCalledTimes(1);
+    }
+    await wrapper.get('[data-testid="drain-timeout"]').setValue(3600);
+    await wrapper.get('[data-testid="drain-concurrency"]').setValue(100001);
+    await save();
+    expect(updateSettings).toHaveBeenCalledTimes(1);
+    await wrapper.get('[data-testid="drain-concurrency"]').setValue(100000);
+    await save();
+    expect(updateSettings.mock.lastCall?.[0].non_stream_drain_settings).toEqual({ timeout_seconds: 3600, max_concurrent: 100000 });
+    await wrapper.get('[data-testid="drain-timeout"]').setValue(0);
+    await wrapper.get('[data-testid="drain-concurrency"]').setValue(0);
+    await save();
+    expect(updateSettings.mock.lastCall?.[0].non_stream_drain_settings).toEqual({ timeout_seconds: 0, max_concurrent: 0 });
+    await save();
+    expect(updateSettings.mock.lastCall?.[0]).not.toHaveProperty("non_stream_drain_settings");
+    wrapper.unmount();
+  });
+
+  it("omits drain settings when the server did not supply them", async () => {
+    const wrapper = mountView();
+    await flushPromises();
+    await wrapper.get("form").trigger("submit.prevent");
+    await flushPromises();
+    expect(wrapper.find('[data-testid="drain-settings"]').exists()).toBe(false);
+    expect(updateSettings.mock.lastCall?.[0]).not.toHaveProperty("non_stream_drain_settings");
+    wrapper.unmount();
+  });
+
   it("saves the budget and storage pool only on change and rejects invalid sizes", async () => {
     const policy = {
       budget_mode: "auto", budget_mib: 2048, disk_mib: 4096, extra_mib: 8192,

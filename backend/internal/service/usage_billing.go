@@ -19,6 +19,7 @@ var ErrUsageBillingRequestConflict = errors.New("usage billing request fingerpri
 type UsageBillingCommand struct {
 	// Records the amounts applied by this transaction. It does not change the billing fingerprint.
 	FailedDelivery      bool   `json:",omitempty"`
+	DrainSettlement     bool   `json:",omitempty"`
 	FailedCorrelationID string `json:",omitempty"`
 	RequestID           string
 	APIKeyID            int64

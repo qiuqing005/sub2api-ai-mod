@@ -37,10 +37,17 @@ func TestAdminFullAccessRegisteredRoutesPreserveFullHandlers(t *testing.T) {
 	account := adminhandler.NewAccountHandler(svc, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
 	auth := middleware.NewAdminAuthMiddleware(nil, service.NewUserService(&scopedRouteUsers{}, nil, nil, nil), settings, nil)
 	r := gin.New()
-	RegisterAdminRoutes(r.Group("/api/v1"), &handler.Handlers{Admin: &handler.AdminHandlers{Account: account, Group: adminhandler.NewGroupHandler(svc, nil, nil), Proxy: adminhandler.NewProxyHandler(svc)}}, auth, middleware.AuditLogMiddleware(func(c *gin.Context) { c.Next() }), middleware.StepUpAuthMiddleware(func(c *gin.Context) { c.AbortWithStatus(403) }), nil, nil)
+	RegisterAdminRoutes(r.Group("/api/v1"), &handler.Handlers{Admin: &handler.AdminHandlers{
+		Account: account, Group: adminhandler.NewGroupHandler(svc, nil, nil), Proxy: adminhandler.NewProxyHandler(svc),
+		Setting: adminhandler.NewSettingHandler(settings, nil, nil, nil, nil, nil, nil),
+		Usage:   adminhandler.NewUsageHandler(service.NewUsageService(nil, nil, nil, nil), nil, nil, nil),
+	}}, auth, middleware.AuditLogMiddleware(func(c *gin.Context) { c.Next() }), middleware.StepUpAuthMiddleware(func(c *gin.Context) { c.AbortWithStatus(403) }), nil, nil)
 	for _, tc := range []struct{ path, contains string }{
 		{"/accounts/3", `"group_ids":[2]`},
 		{"/groups/9", `"rate_multiplier":12.5`},
+		{"/usage/drain-stats", `"timeout_seconds":`},
+		{"/usage/optimization-stats", `"rust_scan":`},
+		{"/usage/1/cache-diagnosis", `"status":"unavailable"`},
 		{"/proxies/9", `"password":"proxy-secret"`},
 	} {
 		req := httptest.NewRequest("GET", "/api/v1/admin"+tc.path, nil)

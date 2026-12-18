@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/openaivideo"
 	"github.com/klauspost/compress/zstd"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
@@ -22,6 +23,55 @@ import (
 var wantCodexZstdFrameHead = []byte{0x28, 0xb5, 0x2f, 0xfd, 0x00, 0x58}
 
 const codexTestResponsesURL = "https://chatgpt.com/backend-api/codex/responses"
+
+func TestCodexVideoReadBridgeWireCompressionBudget(t *testing.T) {
+	body := []byte(`{"model":"gpt-5.4","input":"` + strings.Repeat("frame", 32000) + `"}`)
+	for _, mode := range []string{"implicit", "enabled", "disabled"} {
+		t.Run(mode, func(t *testing.T) {
+			account := wireProfileTestAccount(true)
+			if mode != "implicit" {
+				account.Extra["codex_request_compression"] = mode == "enabled"
+			}
+			svc, up := wireProfileTestService()
+			store := openaivideo.NewStore()
+			defer store.Stop()
+			lease := store.NewWorkingLease()
+			defer lease.ReleaseAll()
+			ctx := openaivideo.WithWorkingLease(t.Context(), lease)
+			plainSize := int64(len(body))
+			require.NoError(t, lease.SetTransformBytes(plainSize))
+			build := func() (*http.Request, error) {
+				return svc.buildUpstreamRequest(ctx, newConvTestContext(t, body), account, body, "tok", false, "", true)
+			}
+			if mode != "disabled" {
+				// Leave room for the prepared turn only. Fail before any upload or inference.
+				require.NoError(t, lease.SetDocBytes(openaivideo.DefaultMaxWorkingBytes-plainSize))
+				req, err := build()
+				require.ErrorAs(t, err, new(openaivideo.MemoryLimitError))
+				require.Nil(t, req)
+				require.Nil(t, up.lastReq)
+				require.NoError(t, lease.SetDocBytes(0))
+			}
+			req, err := build()
+			require.NoError(t, err)
+			wantHeld := plainSize
+			if mode == "disabled" {
+				require.Empty(t, req.Header.Get("Content-Encoding"))
+			} else {
+				require.Equal(t, "zstd", req.Header.Get("Content-Encoding"))
+				wantHeld += req.ContentLength
+			}
+			require.GreaterOrEqual(t, store.WorkingUsed(), wantHeld)
+			resp, err := svc.doOpenAIVideoDirectHTTP(req, "", account, true)
+			require.NoError(t, err)
+			defer resp.Body.Close()
+			require.GreaterOrEqual(t, store.WorkingUsed(), wantHeld)
+			require.Equal(t, strings.Repeat("frame", 32000), gjson.GetBytes(up.lastBody, "input").String())
+			require.NoError(t, lease.SetTransformBytes(0))
+			require.Zero(t, store.WorkingUsed())
+		})
+	}
+}
 
 func TestCodexDeviceWireProfileResponsesRequestBodyZstd(t *testing.T) {
 	for _, passthrough := range []bool{false, true} {

@@ -1,8 +1,13 @@
 <template>
   <div class="space-y-4 border-t border-gray-200 pt-4 dark:border-dark-600" data-testid="antigravity-identity-settings">
     <div v-for="key in antigravityIdentityKeys" :key="key" class="flex items-center justify-between gap-4">
-      <label :for="key" class="input-label mb-0 min-w-0" :title="t(`admin.accounts.antigravityIdentity.${key}Hint`)">
+      <label :for="key" class="input-label mb-0 min-w-0">
         {{ t(`admin.accounts.antigravityIdentity.${key}`) }}
+        <span v-if="key === 'antigravity_session_id_reuse' || key === 'antigravity_experimental_fingerprint_convergence'"
+          class="mt-1 block text-xs font-normal text-gray-500 dark:text-gray-400">
+          {{ t(`admin.accounts.antigravityIdentity.${key}Hint`) }}
+        </span>
+        <span v-else class="sr-only">{{ t(`admin.accounts.antigravityIdentity.${key}Hint`) }}</span>
       </label>
       <Toggle
         :id="key"

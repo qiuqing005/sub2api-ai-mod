@@ -4,7 +4,7 @@
  */
 
 import { apiClient } from '../client'
-import type { AdminUsageLog, UsageQueryParams, PaginatedResponse, UsageRequestType } from '@/types'
+import type { AdminUsageLog, UsageQueryParams, PaginatedResponse, UsageRequestType, UsageRetryInfo } from '@/types'
 import type { EndpointStat } from '@/types'
 import type { TrafficConnection } from '../traffic'
 
@@ -20,14 +20,80 @@ export async function recentPeers(id: number, signal: AbortSignal): Promise<Usag
   return (await apiClient.get<UsagePeer[]>(`/admin/usage/${id}/peers`, { signal })).data
 }
 
-export async function usageConnection(id: number, signal: AbortSignal): Promise<TrafficConnection> {
-  return (await apiClient.get<TrafficConnection>(`/admin/usage/${id}/connection`, { signal })).data
+export interface UsageStage {
+  kind: 'receive' | 'parse' | 'queue' | 'backoff' | 'compress' | 'connect' | 'dns' | 'tcp' | 'tls' | 'wait'
+  attempt?: number
+  start_ms: number
+  end_ms: number
+  reused?: boolean
+}
+
+export type InspectionAttempt = NonNullable<UsageRetryInfo['retry_attempts']>[number] & {
+  account_id?: number
+  account_name?: string
+  failure_stage?: string
+  switch_reason?: string
+}
+
+export interface UsageInspectionConnection extends Partial<Omit<TrafficConnection, 'connection'>> {
+  connection?: TrafficConnection['connection'] & {
+    stages?: UsageStage[]
+    last_attempt_ms?: number
+    last_first_ms?: number
+    retry_duration_ms?: number
+    retry_attempts?: InspectionAttempt[]
+    single_attempt?: InspectionAttempt
+    attempt_accounts?: Record<number, number>
+    drain?: 'submitted' | 'unbilled' | 'timed_out' | 'rejected' | 'pending' | 'not_triggered'
+    identity?: {
+      transport?: 'http' | 'ws' | 'compact'
+      profile?: 'browser' | 'account_tls' | 'standard'
+      session?: 'reused' | 'new' | 'missing_key' | 'missing_session' | 'disabled'
+      codex_mode?: 'off' | 'device' | 'session' | 'full'
+      experimental?: boolean
+      compression?: 'zstd' | 'gzip' | 'none'
+    }
+    transport?: {
+      raw_bytes?: number
+      wire_bytes?: number
+      encoding?: string
+      segmented?: boolean
+      rust?: boolean
+    }
+  }
+  settlement?: {
+    balance_usd: string
+    subscription_usd: string
+    status: 'full' | 'partial' | 'pending' | 'unbilled'
+  }
+}
+
+export async function usageConnection(id: number, signal: AbortSignal): Promise<UsageInspectionConnection> {
+  return (await apiClient.get<UsageInspectionConnection>(`/admin/usage/${id}/connection`, { signal })).data
+}
+
+export interface CacheDiagnosis {
+  status: 'compared' | 'no_session' | 'no_history' | 'unavailable'
+  current_rate?: number
+  previous_rate?: number
+  previous_at?: string
+  drop_pp?: number
+  signals: string[]
+  trend?: { created_at: string; total: number; read: number; miss: number; rate: number }[]
+  change?: 'context_dilution' | 'read_decreased'
+  estimated_extra_cost?: number
+}
+
+export async function cacheDiagnosis(id: number, signal: AbortSignal): Promise<CacheDiagnosis> {
+  return (await apiClient.get<CacheDiagnosis>(`/admin/usage/${id}/cache-diagnosis`, { signal })).data
 }
 
 // ==================== Types ====================
 
 export interface AdminUsageStatsResponse {
   total_requests: number
+  total_retries?: number
+  first_token_p50_ms?: number | null
   total_input_tokens: number
   total_output_tokens: number
   total_cache_tokens: number

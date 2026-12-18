@@ -28,7 +28,7 @@ export default {
         codex_zstd_enabled: 'Codex 请求压缩 · zstd',
         memory: '内存优化',
         smart_resources_enabled: '智能资源调节',
-        smart_resources_enabled_hint: '仅调节已开启的流式原文压缩和加密暂存。CPU 繁忙时减少后台任务，内存紧张时提前处理，磁盘繁忙时暂停新增暂存。',
+        smart_resources_enabled_hint: '按负载调节原文暂存和已开启的 Codex 压缩。CPU 繁忙时优先快速压缩，内存紧张时缩小分段缓冲并停用重试帧复用，磁盘繁忙时暂停新增暂存。不改变并发和重试次数。',
         rust_core_enabled: 'Rust 请求加速（实验性）',
         rust_core_enabled_hint: '加速大包转义扫描。启用工具请求内存优化后，还可加速大型工具结果解码。模块不可用或输入不支持时自动使用 Go。',
         responses_segmented_json_enabled: '分段转发 JSON（实验性）',

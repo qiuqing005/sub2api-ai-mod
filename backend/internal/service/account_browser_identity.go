@@ -150,17 +150,11 @@ func NormalizeBrowserIdentityRecord(ctx context.Context, current, next *Account)
 			return infraerrors.BadRequest("BROWSER_ID_PLATFORM_INVALID", "browser identity is not available for this account")
 		}
 	}
-	if mode == "off" {
-		if current != nil && current.GetExtraString("browser_id_mode") != "off" && current.GetExtraString("browser_id_mode") != "" {
-			out["browser_id_gen"] = browserNumber(current.Extra, "browser_id_gen") + 1
-		}
-		if _, ok := out["browser_id_mode"]; ok {
-			out["browser_id_mode"] = "off"
-		}
+	gen := browserNumber(out, "browser_id_gen")
+	if mode == "off" && gen == 0 && out[identityHistoryKey] == nil && out["browser_id_seed"] == nil &&
+		(current == nil || current.GetExtraString("browser_id_mode") == "" || current.GetExtraString("browser_id_mode") == "off") {
 		return nil
 	}
-	seed, _ := out["browser_id_seed"].(string)
-	gen := browserNumber(out, "browser_id_gen")
 	oldSubject := "none"
 	if current != nil {
 		oldSubject = browserSubjectHash(current)
@@ -170,6 +164,24 @@ func NormalizeBrowserIdentityRecord(ctx context.Context, current, next *Account)
 	// An explicit credential replacement without a stable subject is still a
 	// rebind. Identical retries do not rotate it again.
 	unknownRebind := current != nil && editing && subject == "none" && (current.GetCredential("access_token") != next.GetCredential("access_token") || current.GetCredential("refresh_token") != next.GetCredential("refresh_token"))
+	if mode == "off" {
+		rebind := changedSubject || unknownRebind || write.Handover
+		if current != nil && (rebind || (current.GetExtraString("browser_id_mode") != "off" && current.GetExtraString("browser_id_mode") != "")) {
+			gen = browserNumber(current.Extra, "browser_id_gen") + 1
+			if gen <= 0 || gen > 1<<53 {
+				return fmt.Errorf("browser identity generation overflow")
+			}
+			out["browser_id_gen"] = gen
+		}
+		if rebind && !write.Handover {
+			delete(out, "browser_id_seed")
+			delete(out, "browser_id_subject_hash")
+		}
+		out["browser_id_mode"] = "off"
+		recordBrowserVersion(current, next, rebind)
+		return nil
+	}
+	seed, _ := out["browser_id_seed"].(string)
 	modeChanged := current != nil && mode != current.GetExtraString("browser_id_mode")
 	lang, _ := out["browser_id_lang"].(string)
 	if lang == "" {
@@ -210,6 +222,7 @@ func NormalizeBrowserIdentityRecord(ctx context.Context, current, next *Account)
 	out["browser_id_seed"], out["browser_id_gen"], out["browser_id_mode"] = seed, gen, mode
 	out["browser_id_template"], out["browser_id_revision"], out["browser_id_lang"] = template, revision, lang
 	out["browser_id_subject_hash"] = subject
+	recordBrowserVersion(current, next, write.Handover || unknownRebind || changedSubject)
 	return nil
 }
 

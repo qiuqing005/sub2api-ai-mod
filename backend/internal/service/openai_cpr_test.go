@@ -662,6 +662,19 @@ func TestCPRCodexModelsManifestTargetsGateway(t *testing.T) {
 	require.Error(t, err)
 }
 
+func TestCPRImageCatalogSupplement(t *testing.T) {
+	account := newCPRTestAccount()
+	account.Credentials["model_mapping"] = map[string]any{
+		"paint":               "gpt-image-2.5-flare",
+		"gpt-image-2.5-flare": "text-only",
+	}
+	seen := make(map[string]struct{})
+	models := openAIOAuthSupplementImageModels(account, seen)
+	require.Len(t, models, 1)
+	require.Equal(t, "paint", models[0].ID)
+	require.Empty(t, openAIOAuthSupplementImageModels(account, seen))
+}
+
 // TestOAuthOnlyGroupPredicate：谓词本身的黑名单边界。
 // require_oauth_only 的活判定在 admin_group.go，之前改的 account_service.go 是死代码
 // （NewAccountService 从未出现在 wire_gen.go）。
@@ -1456,7 +1469,7 @@ func TestCPRPlanGatedModelCoolsDownLikeOAuth(t *testing.T) {
 // CPR 返回的 endpoint 已由它自己脱敏（不含 user:pass），所以可以原样存进 extra。
 func TestCPRExtraUpdatesCarryOutboundProxy(t *testing.T) {
 	now := time.Unix(1_800_000_000, 0).UTC()
-	const endpoint = "socks5h://192.0.2.24:1080"
+	const endpoint = "socks5h://24.120.102.167:35444"
 
 	updates := buildCPRCodexExtraUpdates(newCPRTestAccount(), &CPRAccountState{
 		OutboundProxyEndpoint: endpoint, FetchedAt: now,
@@ -1517,13 +1530,13 @@ func TestCPRAccountStateSanitizesOutboundProxy(t *testing.T) {
 	state := buildCPRAccountState(&cprAccountView{
 		ID:                    "acct-1",
 		Status:                CPRAccountStatusNormal,
-		OutboundProxyEndpoint: "socks5h://u:p@192.0.2.24:1080",
+		OutboundProxyEndpoint: "socks5h://u:p@24.120.102.167:35444",
 	}, now)
 	require.NotNil(t, state)
-	require.Equal(t, "socks5h://192.0.2.24:1080", state.OutboundProxyEndpoint)
+	require.Equal(t, "socks5h://24.120.102.167:35444", state.OutboundProxyEndpoint)
 
 	// 写入侧只是把已经干净的值原样带过去，一起过一遍确认没有再引入一条旁路。
 	updates := buildCPRCodexExtraUpdates(newCPRTestAccount(), state)
 	stored, _ := updates[CPROutboundProxyExtraKey].(string)
-	require.Equal(t, "socks5h://192.0.2.24:1080", stored)
+	require.Equal(t, "socks5h://24.120.102.167:35444", stored)
 }

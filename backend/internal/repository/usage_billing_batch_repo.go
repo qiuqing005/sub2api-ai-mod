@@ -90,7 +90,7 @@ func (r *usageBillingRepository) ApplyBatch(ctx context.Context, cmds []*service
 		return nil, err
 	}
 	for i, cmd := range cmds {
-		if applied[i] && cmd.FailedDelivery {
+		if applied[i] && (cmd.FailedDelivery || cmd.DrainSettlement) {
 			if err := recordFailedSettlement(ctx, tx, cmd); err != nil {
 				return nil, err
 			}

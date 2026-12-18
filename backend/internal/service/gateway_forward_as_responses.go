@@ -138,12 +138,22 @@ func (s *GatewayService) ForwardAsResponses(
 		proxyURL = account.Proxy.URL()
 	}
 
-	// Cancel abandoned requests while waiting for headers. Once streaming starts,
-	// the reader owns cancellation and permits a bounded final-usage drain.
-	upstreamCtx, cancelUpstream := context.WithCancel(context.WithoutCancel(ctx))
-	defer cancelUpstream()
-	stopHeaderCancellation := context.AfterFunc(ctx, cancelUpstream)
-	defer stopHeaderCancellation()
+	// Buffered Responses still use SSE upstream. An opted-in non-streaming
+	// client has a single transport drain budget across headers and body.
+	var upstreamCtx context.Context
+	stopHeaderCancellation := func() bool { return false }
+	if drain, managed := nonStreamDrainPolicyFromContext(ctx); !clientStream && managed {
+		upstreamCtx = ctx
+		if drain != nil {
+			upstreamCtx = drain.detach(ctx)
+		}
+	} else {
+		var cancelUpstream context.CancelFunc
+		upstreamCtx, cancelUpstream = context.WithCancel(context.WithoutCancel(ctx))
+		defer cancelUpstream()
+		stopHeaderCancellation = context.AfterFunc(ctx, cancelUpstream)
+		defer stopHeaderCancellation()
+	}
 	// Retry once only when a concurrent refresh has already rotated the token.
 	var upstreamReq *http.Request
 	var forwardedBody []byte
@@ -164,7 +174,7 @@ func (s *GatewayService) ForwardAsResponses(
 				UpstreamURL: safeUpstreamURL(upstreamReq.URL.String()),
 			})
 		}
-		if resp.StatusCode == http.StatusUnauthorized && !retriedRotatedToken {
+		if resp.StatusCode == http.StatusUnauthorized && !retriedRotatedToken && (clientStream || ctx.Err() == nil) {
 			if rotatedToken := s.rotatedClaudeAccessToken(ctx, account, token); rotatedToken != "" {
 				_ = resp.Body.Close()
 				token = rotatedToken
@@ -576,6 +586,9 @@ func (s *GatewayService) handleResponsesBufferedStreamingResponse(
 			streamErr = context.Canceled
 		}
 		MarkOpsStreamError(c, "upstream_stream_error", "Upstream stream ended before completion", http.StatusBadGateway)
+		if skipDisconnectedBufferedUsage(c, &usage) {
+			return nil, streamErr
+		}
 		return &ForwardResult{UpstreamResponseModel: observer.Model(), UpstreamResponseModelConflict: observer.Conflict(), UpstreamResponseServiceTier: observer.ServiceTier(), RequestID: requestID, UpstreamHeaders: resp.Header, Usage: usage,
 			Model: originalModel, UpstreamModel: mappedModel, ReasoningEffort: reasoningEffort,
 			Duration: time.Since(startTime), ClientDisconnect: disconnected}, streamErr

@@ -17,7 +17,9 @@
       </button>
     </div>
     <div class="overflow-auto">
-      <DataTable
+      <component
+        :is="display ? UsageDisplayGrid : DataTable"
+        v-bind="display ? { display, inspect: inspectRequests, reportSettings: true } : {}"
         :columns="columns"
         :data="data"
         :loading="loading"
@@ -25,7 +27,11 @@
         :default-sort-key="defaultSortKey"
         :default-sort-order="defaultSortOrder"
         @sort="(key, order) => $emit('sort', key, order)"
+        @settings="emit('settings')"
       >
+        <template #diagnosis="{ row, close }">
+          <UsageInspectionDialog :key="row.id" :row="row" initial-tab="timing" embedded :display="report" @close="close" />
+        </template>
         <template #cell-user="{ row }">
           <div class="text-sm">
             <button
@@ -176,6 +182,12 @@
             <span class="text-gray-400">({{ formatImageBillingSize(row, t) }})</span>
           </div>
           <!-- Token 请求 -->
+          <div v-else-if="display" class="flex items-center gap-1">
+            <strong>{{ cellValue(row, 'tokens') }}</strong>
+            <span class="cursor-help" @mouseenter="showTokenTooltip($event, row)" @mouseleave="hideTokenTooltip">
+              <Icon name="infoCircle" size="xs" class="text-gray-400" />
+            </span>
+          </div>
           <div v-else class="flex items-center gap-1.5">
             <div class="space-y-1 text-sm">
               <div class="flex items-center gap-2">
@@ -230,7 +242,7 @@
         <template #cell-cost="{ row }">
           <div class="text-sm">
             <div class="flex items-center gap-1.5">
-              <span class="font-medium text-green-600 dark:text-green-400">${{ row.actual_cost?.toFixed(6) || '0.000000' }}</span>
+              <span class="font-medium text-green-600 dark:text-green-400">{{ display ? cellValue(row, 'cost') : `$${row.actual_cost?.toFixed(6) || '0.000000'}` }}</span>
               <span
                 v-if="row.long_context_billing_applied"
                 data-testid="long-context-billing-marker"
@@ -248,7 +260,7 @@
                 </div>
               </div>
             </div>
-            <div v-if="showAccountBilling && row.account_rate_multiplier != null" class="mt-0.5 text-[11px] text-orange-500 dark:text-orange-400">
+            <div v-if="!display && showAccountBilling && row.account_rate_multiplier != null" class="mt-0.5 text-[11px] text-orange-500 dark:text-orange-400">
               A ${{ accountBilled(row).toFixed(6) }}
             </div>
           </div>
@@ -283,8 +295,8 @@
 
         <template #cell-retry="{ row }">
           <div class="flex flex-col items-start gap-0.5 text-xs">
-            <UsageRetryDetails :key="row.id" :row="row" />
-            <button v-if="inspectRequests" type="button" class="text-primary-600 hover:underline" @click="inspection = { row, tab: 'peers' }">
+            <UsageRetryDetails :key="row.id" :row="display ? { ...row, retry_duration_ms: null } : row" />
+            <button v-if="inspectRequests && !display" type="button" class="text-primary-600 hover:underline" @click="inspection = { row, tab: 'peers' }">
               {{ t('usage.inspectionPeers') }}
             </button>
           </div>
@@ -362,7 +374,7 @@
         </template>
 
         <template #empty><EmptyState :message="t('usage.noRecords')" /></template>
-      </DataTable>
+      </component>
     </div>
   </div>
 
@@ -650,6 +662,9 @@ function accountBilled(row: { total_cost?: number | null; account_stats_cost?: n
 
 
 import DataTable from '@/components/common/DataTable.vue'
+import UsageDisplayGrid from './UsageDisplayGrid.vue'
+import type { Display } from './usageDisplay'
+import { cellValue } from './usageDisplayRows'
 import UsageInspectionDialog from './UsageInspectionDialog.vue'
 import UsageRetryDetails from './UsageRetryDetails.vue'
 import EmptyState from '@/components/common/EmptyState.vue'
@@ -662,7 +677,9 @@ import type { Column } from '@/components/common/types'
 interface Props {
   data: AdminUsageLog[]
   loading?: boolean
-  columns: Column[]
+  columns?: Column[]
+  display?: string[]
+  report?: Display
   serverSideSort?: boolean
   defaultSortKey?: string
   defaultSortOrder?: 'asc' | 'desc'
@@ -675,6 +692,7 @@ interface Props {
 
 const props = withDefaults(defineProps<Props>(), {
   loading: false,
+  columns: () => [],
   serverSideSort: false,
   defaultSortKey: '',
   defaultSortOrder: 'asc',
@@ -686,6 +704,7 @@ const emit = defineEmits<{
   userClick: [userID: number, email?: string]
   sort: [key: string, order: 'asc' | 'desc']
   ipGeoBatchFailed: []
+  settings: []
 }>()
 const { t, locale } = useI18n()
 const inspection = ref<{ row: AdminUsageLog; tab: 'timing' | 'peers' } | null>(null)
@@ -704,7 +723,7 @@ const showAccountBilling = props.showAccountBilling
 const showUpstreamEndpoint = props.showUpstreamEndpoint
 const ipGeoBatchLoading = ref(false)
 
-const showIpGeoToolbar = computed(() => props.columns.some((col) => col.key === 'ip_address'))
+const showIpGeoToolbar = computed(() => props.display?.includes('ip') ?? props.columns.some((col) => col.key === 'ip_address'))
 
 const hasReasoningEffortMapping = (row: AdminUsageLog): boolean => {
   const requested = row.reasoning_effort?.trim() || ''
@@ -721,10 +740,26 @@ const normalizeModelVariant = (model: string): string => model
   .replace(/-\d{4}-\d{2}-\d{2}$/, '')
   .replace(/-\d{8}$/, '')
 
+const GEMINI_THINKING_TIER_SUFFIX = /-(minimal|low|medium|high|xhigh|max|tiered)$/
+
+const normalizeAuditModelName = (model: string): string => model.trim().toLowerCase().replace(/^models\//, '')
+
+// Antigravity reports the base Gemini model (gemini-4-neon) for tier IDs such as
+// gemini-4-neon-high. The backend no longer flags this pair; this keeps rows recorded
+// before that fix classified as a variant rather than a different model.
+const isGeminiThinkingTierBaseResponse = (sent: string, response: string): boolean => {
+  const sentName = normalizeAuditModelName(sent)
+  if (!sentName.startsWith('gemini-') || !GEMINI_THINKING_TIER_SUFFIX.test(sentName)) return false
+  const base = sentName.replace(GEMINI_THINKING_TIER_SUFFIX, '')
+  return base !== 'gemini' && base === normalizeAuditModelName(response)
+}
+
 const isLikelyModelVariant = (row: AdminUsageLog): boolean => {
   const sent = sentUpstreamModel(row)
   const response = row.upstream_response_model?.trim() || ''
-  return sent !== '' && response !== '' && normalizeModelVariant(sent) === normalizeModelVariant(response)
+  if (sent === '' || response === '') return false
+  return normalizeModelVariant(sent) === normalizeModelVariant(response) ||
+    isGeminiThinkingTierBaseResponse(sent, response)
 }
 
 const modelAuditTitle = (row: AdminUsageLog): string => [

@@ -53,7 +53,7 @@ func testUsageInspection(t *testing.T, ctx context.Context, db *sql.DB, account 
 	_, err = repo.Apply(ctx, &different)
 	require.NoError(t, err)
 	partial := &service.UsageBillingCommand{UserID: user, APIKeyID: key, AccountID: account, RequestID: "bill:part", FailedDelivery: true, FailedCorrelationID: "client:partial", BalanceCost: .125}
-	plan := &service.UsageBillingCommand{UserID: user, APIKeyID: key, AccountID: account, RequestID: "bill:plan", FailedDelivery: true, FailedCorrelationID: "client:plan", SubscriptionID: &sub, SubscriptionCost: .25}
+	plan := &service.UsageBillingCommand{UserID: user, APIKeyID: key, AccountID: account, RequestID: "bill:plan", DrainSettlement: true, FailedCorrelationID: "client:plan", SubscriptionID: &sub, SubscriptionCost: .25}
 	for _, applied := range []bool{true, false} {
 		res, err := repo.ApplyBatch(ctx, []*service.UsageBillingCommand{partial, plan})
 		require.NoError(t, err)
@@ -123,4 +123,32 @@ func testUsageInspection(t *testing.T, ctx context.Context, db *sql.DB, account 
 	require.NoError(t, err)
 	require.Equal(t, user, observed.UserID)
 	require.Equal(t, &ms, observed.Connection.BodyReadMs)
+	for _, tc := range []struct {
+		request, status string
+		cost            float64
+	}{
+		{"bill:plan", "full", .25},
+		{"bill:part", "partial", .125},
+		{"upstream-turn", "unbilled", 0},
+	} {
+		logID := insert(now, nil, "ledger", 2, tc.request)
+		_, err = db.ExecContext(ctx, `UPDATE usage_logs SET actual_cost=$1 WHERE id=$2`, tc.cost, logID)
+		require.NoError(t, err)
+		for range 2 {
+			receipt, err := logs.UsageInspectionSettlement(ctx, logID)
+			require.NoError(t, err)
+			require.NotNil(t, receipt)
+			require.Equal(t, tc.status, receipt.Status)
+		}
+		if tc.request == "bill:part" {
+			_, err = db.ExecContext(ctx, `UPDATE usage_logs SET actual_cost=.30 WHERE id=$1`, logID)
+			require.NoError(t, err)
+			receipt, err := logs.UsageInspectionSettlement(ctx, logID)
+			require.NoError(t, err)
+			require.Equal(t, "pending", receipt.Status)
+		}
+	}
+	missing, err := logs.UsageInspectionSettlement(ctx, anchor)
+	require.NoError(t, err)
+	require.Nil(t, missing)
 }

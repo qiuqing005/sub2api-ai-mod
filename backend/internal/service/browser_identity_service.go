@@ -78,6 +78,21 @@ func (s *BrowserIdentityService) SetEnabled(ctx context.Context, enabled bool) e
 }
 func (s *BrowserIdentityService) Stats() browserid.Stats { return s.pool.Stats() }
 
+// Read the switch and the identity generation together when the settings
+// store shares the account database. No per-process TTL can fence a reset.
+func (s *BrowserIdentityService) operationAccount(ctx context.Context, id int64) (*Account, error) {
+	if repo, ok := s.settings.(interface {
+		BrowserOperationAccount(context.Context, int64) (*Account, error)
+	}); ok {
+		return repo.BrowserOperationAccount(ctx, id)
+	}
+	enabled, err := s.Enabled(ctx)
+	if err != nil || !enabled {
+		return nil, err
+	}
+	return s.accounts.GetByID(ctx, id)
+}
+
 func (s *BrowserIdentityService) Metrics() string {
 	stats := s.Stats()
 	var out strings.Builder
@@ -112,17 +127,15 @@ func (s *BrowserIdentityService) AcquireAccount(ctx context.Context, a *Account)
 	if s == nil || a == nil || !BrowserIdentityEligible(a) {
 		return ctx, noop, nil
 	}
-	enabled, err := s.Enabled(ctx)
+	current, err := s.operationAccount(ctx, a.ID)
 	if err != nil {
 		return ctx, noop, err
 	}
-	if !enabled {
+	if current == nil {
 		return ctx, noop, nil
 	}
-	// A fresh row fences stale scheduler snapshots across processes after reset.
-	current, err := s.accounts.GetByID(ctx, a.ID)
-	if err != nil {
-		return ctx, noop, err
+	if !BrowserIdentityEligible(current) || current.Platform != a.Platform || current.Type != a.Type || current.ID != a.ID {
+		return ctx, noop, browserid.ErrRetiredIdentity
 	}
 	if current.GetExtraString("browser_id_mode") == "" || current.GetExtraString("browser_id_mode") == "off" {
 		s.pool.RetireAccount(current.ID, browserNumber(current.Extra, "browser_id_gen"))

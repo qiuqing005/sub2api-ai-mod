@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/antigravity"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/browserid"
@@ -125,13 +126,52 @@ func antigravityScopedSession(accountID, apiKeyID int64, identity antigravityReq
 }
 
 func normalizeAntigravityIdentityBody(body []byte, options antigravityIdentityOptions, session string) ([]byte, error) {
+	return normalizeAntigravityEnvelope(body, options, session, len(body) >= 64<<10)
+}
+
+// Only the two outer objects are edited. Borrow large immutable values for
+// this call and keep the original decoder for ambiguous keys and offsets.
+func borrowedEnvelopeFields(body []byte) (map[string]json.RawMessage, bool) {
+	obj := gjson.Parse(openAIWSPayloadStringView(body))
+	if !obj.IsObject() {
+		return nil, false
+	}
+	out := make(map[string]json.RawMessage)
+	ok := true
+	obj.ForEach(func(key, value gjson.Result) bool {
+		start, end := value.Index, value.Index+len(value.Raw)
+		if start <= 0 || end > len(body) || len(value.Raw) == 0 || body[start] != value.Raw[0] || strings.Contains(key.Raw, `\`) {
+			ok = false
+			return false
+		}
+		if _, duplicate := out[key.Str]; duplicate {
+			ok = false
+			return false
+		}
+		out[key.Str] = body[start:end:end]
+		return true
+	})
+	return out, ok
+}
+
+func normalizeAntigravityEnvelope(body []byte, options antigravityIdentityOptions, session string, borrow bool) ([]byte, error) {
 	if !options.enabled() {
 		return body, nil
 	}
 	var envelope, request map[string]json.RawMessage
-	if json.Unmarshal(body, &envelope) != nil ||
-		json.Unmarshal(envelope["request"], &request) != nil || request == nil {
-		return nil, fmt.Errorf("invalid Antigravity request envelope")
+	borrow = borrow && json.Valid(body) && utf8.Valid(body)
+	if borrow {
+		envelope, borrow = borrowedEnvelopeFields(body)
+		if borrow {
+			request, borrow = borrowedEnvelopeFields(envelope["request"])
+		}
+	}
+	if !borrow {
+		envelope, request = nil, nil
+		if json.Unmarshal(body, &envelope) != nil ||
+			json.Unmarshal(envelope["request"], &request) != nil || request == nil {
+			return nil, fmt.Errorf("invalid Antigravity request envelope")
+		}
 	}
 	if options.reuse || options.converge || options.experimental {
 		request["sessionId"], _ = json.Marshal(session)
@@ -174,6 +214,16 @@ func normalizeAntigravityIdentityBody(body []byte, options antigravityIdentityOp
 			request["metadata"], _ = json.Marshal(metadata)
 		}
 	}
+	if borrow {
+		// Marshal the nested object once, retaining encoding/json escaping,
+		// number precision and deterministic key order.
+		outer := make(map[string]any, len(envelope))
+		for k, v := range envelope {
+			outer[k] = v
+		}
+		outer["request"] = request
+		return json.Marshal(outer)
+	}
 	var err error
 	envelope["request"], err = json.Marshal(request)
 	if err != nil {
@@ -186,11 +236,17 @@ func (s *AntigravityGatewayService) newAntigravityAPIRequest(ctx context.Context
 	options := account.antigravityIdentityOptions()
 	if options.enabled() {
 		identity := antigravityIdentityForRequest(ctx, c, account, body)
-		session := antigravityScopedSession(account.ID, getAPIKeyIDFromContext(c), identity, options.reuse)
+		keyID := getAPIKeyIDFromContext(c)
+		session := antigravityScopedSession(account.ID, keyID, identity, options.reuse)
 		var err error
 		body, err = normalizeAntigravityIdentityBody(body, options, session)
 		if err != nil {
 			return nil, err
+		}
+		if options.reuse {
+			ctx = context.WithValue(ctx, sessionObservationKey{}, sessionObservation{
+				accountID: account.ID, keyID: keyID, scoped: session, hasSession: identity.session != "",
+			})
 		}
 	}
 	// Construct an allowlisted header set; client credentials, forwarding IPs,
@@ -211,8 +267,10 @@ func (s *AntigravityGatewayService) newAntigravityAPIRequest(ctx context.Context
 
 func (s *AntigravityGatewayService) doAntigravityRequest(upstream HTTPUpstream, req *http.Request, proxyURL string, account *Account, observers ...*gin.Context) (*http.Response, error) {
 	if len(observers) > 0 && observers[0] != nil {
+		observeAntigravityUsage(observers[0], account, req)
 		return observeGatewayUpstream(observers[0], func() (*http.Response, error) {
-			return s.doAntigravityRequest(upstream, req, proxyURL, account)
+			observeWire(observers[0], req, 0, nil)
+			return s.doAntigravityRequest(upstream, TraceUsageConnection(observers[0], req), proxyURL, account)
 		})
 	}
 	if browserid.Operation(req.Context()) != nil {

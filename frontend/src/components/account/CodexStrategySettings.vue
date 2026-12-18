@@ -24,11 +24,15 @@
         <Toggle v-else :id="`${scope}-klno`" :model-value="experimental === true" :aria-label="label('codexFingerprintConvergence')"
           :data-testid="`${scope}-codex-fingerprint-convergence`" @update:model-value="experimental = $event" />
       </div>
-      <p class="text-xs text-gray-500 dark:text-gray-400">{{ label('strategyNotice') }}</p>
+      <div class="space-y-1 text-xs leading-5 text-gray-600 dark:text-gray-300">
+        <p>{{ zh ? '基础策略四选一，klno 是独立实验项。一键全开仅选择 full + klno，不含 device 专属选项。' : 'Choose one base mode. klno is independent. Enable all selects full + klno only, excluding device-only options.' }}</p>
+        <p>{{ zh ? '自动 Zstd 需要 device + klno 和全局压缩开启。账号显式开关优先，仅适用于支持的 HTTP /responses，不适用于 WebSocket 或 /compact。' : 'Automatic Zstd requires device + klno and global compression. Account overrides take precedence for supported HTTP /responses only, excluding WebSocket and /compact.' }}</p>
+        <p>{{ label('strategyNotice') }}</p>
+      </div>
       <div class="flex flex-wrap justify-end gap-2">
         <button type="button" class="btn btn-secondary btn-sm" @click="setAll(false)">{{ label('strategyClear') }}</button>
         <button type="button" class="btn btn-primary btn-sm" :data-testid="`${scope}-strategy-all`" @click="setAll(true)">
-          {{ label('strategyAll') }}
+          {{ label('strategyAll') }} · full + klno
         </button>
       </div>
     </div>
@@ -45,7 +49,8 @@ import type { CodexFingerprintMode } from '@/utils/accountExtensions'
 defineProps<{ scope: 'create' | 'edit' | 'bulk' }>()
 const mode = defineModel<CodexFingerprintMode>('mode', { required: true })
 const experimental = defineModel<boolean | undefined>('experimental')
-const { t } = useI18n()
+const { t, locale } = useI18n()
+const zh = computed(() => (locale?.value || 'zh').startsWith('zh'))
 const label = (key: string) => t(`admin.accounts.openai.${key}`)
 const modes = computed(() => [
   { value: 'off', label: label('codexFingerprintOff') },

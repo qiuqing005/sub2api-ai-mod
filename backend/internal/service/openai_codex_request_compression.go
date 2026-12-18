@@ -2,12 +2,15 @@ package service
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"net/url"
 	"strings"
 	"sync"
+	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/openaivideo"
 	"github.com/gin-gonic/gin"
 	"github.com/klauspost/compress/zstd"
 )
@@ -64,40 +67,89 @@ func codexRequestBodyCompressionEnabled(c *gin.Context, account *Account, target
 }
 
 // Share the final HTTP body pipeline. Keep plaintext for diagnostics and routing.
-func finalizeCodexWireBody(c *gin.Context, account *Account, targetURL string, body []byte) ([]byte, []byte, string, error) {
+func finalizeCodexWireBody(ctx context.Context, c *gin.Context, account *Account, targetURL string, body []byte) ([]byte, []byte, string, error) {
+	prepared := body
 	body = applyCodexGuardianCreditsRequested(c, account, targetURL, body)
 	body = alignCodexTurnMetadataExecutionBody(c, account, targetURL, body)
 	body = applyCodexBodyFieldOrder(c, account, targetURL, body)
 	body = rewriteCodexEnvironmentTimezone(c, account, body)
 	body = rewriteCodexWebSearchUserLocation(c, account, body)
-	wire, enc, err := compressCodexRequestBody(c, account, targetURL, body)
+	wire, enc, err := compressPreparedCodexBody(ctx, c, account, targetURL, prepared, body)
 	return body, wire, enc, err
 }
 
 // compressCodexRequestBody 返回上线的请求体字节与 Content-Encoding。不压缩时原样返回、编码为空。
-// 调用方继续持有明文 body 供路由提示与诊断日志读取；每次构造（含重试与 failover）独立压缩。
+// 调用方继续持有明文 body 供路由提示与诊断日志读取。
 func compressCodexRequestBody(c *gin.Context, account *Account, targetURL string, body []byte) ([]byte, string, error) {
+	return compressPreparedCodexBody(context.Background(), c, account, targetURL, body, body)
+}
+
+func compressPreparedCodexBody(ctx context.Context, c *gin.Context, account *Account, targetURL string, prepared, body []byte) ([]byte, string, error) {
 	if len(body) == 0 || !codexRequestBodyCompressionEnabled(c, account, targetURL) {
 		return body, "", nil // 空体不压：编码器对空输入返回零字节，真 /responses 也不存在空体
 	}
-	wire, err := encodeCodexZstdRequestBody(body)
+	defer BeginUsageStage(c, "compress")()
+	start := time.Now()
+	size := int64(len(body))
+	b := codexBucket(size)
+	lease := openaivideo.WorkingLeaseFromContext(ctx)
+	var policy codexCompressionPolicy
+	if lease == nil {
+		policy = codexPolicyFor(size, true)
+	}
+	retry := codexFrameFor(ctx, policy)
+	options := codexFrameOptions{device: true, compact: policy.compact}
+	if f, ok := retry.take(ctx, account.ID, size, options, body, nil); ok {
+		b.record(&b.Compression, codexReused, "", time.Since(start), size, size-f.size())
+		n := f.size()
+		RecordUsageTransport(c, UsageTransportObservation{RawBytes: &size, WireBytes: &n, Encoding: "zstd"})
+		return f.wire, codexRequestZstdContentEncoding, nil
+	}
+	wire, err := encodeCodexZstdWithLease(body, prepared, lease, policy)
 	if err != nil {
+		b.record(&b.Compression, codexFailure, "encode", time.Since(start), 0, 0)
 		return nil, "", err
 	}
+	retry.remember(account.ID, size, options, codexCompressedFrame{wire: wire})
+	b.record(&b.Compression, codexHit, "", time.Since(start), size, size-int64(len(wire)))
+	n := int64(len(wire))
+	RecordUsageTransport(c, UsageTransportObservation{RawBytes: &size, WireBytes: &n, Encoding: "zstd"})
 	return wire, codexRequestZstdContentEncoding, nil
 }
 
 // encodeCodexZstdRequestBody 按真客户端的 zstd 帧形态压缩请求体。
 func encodeCodexZstdRequestBody(body []byte) ([]byte, error) {
+	return encodeCodexZstdWithLease(body, body, nil, codexCompressionPolicy{})
+}
+
+func encodeCodexZstdWithLease(body, prepared []byte, lease *openaivideo.WorkingLease, policy codexCompressionPolicy) ([]byte, error) {
 	enc, ok := codexRequestZstdEncoders.Get().(*zstd.Encoder)
 	if !ok {
 		return nil, errors.New("codex request zstd encoder pool returned unexpected type")
 	}
 	defer codexRequestZstdEncoders.Put(enc)
-	frame := enc.EncodeAll(body, make([]byte, 0, len(body)/3+64))
+	capacity := len(body)/3 + 64
+	if lease != nil {
+		// Video retains the prepared turn while the wire rewrite and frame coexist.
+		// Size the frame once so a growing slice cannot exceed the reservation.
+		capacity = enc.MaxEncodedSize(len(body))
+		peak := int64(len(prepared)) + int64(capacity)
+		if len(prepared) == 0 || len(body) == 0 || &prepared[0] != &body[0] {
+			peak += int64(len(body))
+		}
+		if err := lease.SetTransformBytes(peak); err != nil {
+			return nil, err
+		}
+	}
+	frame := enc.EncodeAll(body, make([]byte, 0, capacity))
 	wire, err := normalizeCodexZstdFrameHeader(frame)
 	if err != nil {
 		return nil, fmt.Errorf("zstd compress codex request body: %w", err)
+	}
+	if lease != nil {
+		if err := lease.SetTransformBytes(int64(len(prepared)) + int64(cap(frame))); err != nil {
+			return nil, err
+		}
 	}
 	return wire, nil
 }

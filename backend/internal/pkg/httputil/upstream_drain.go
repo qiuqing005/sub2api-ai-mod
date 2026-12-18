@@ -10,8 +10,29 @@ const DefaultUpstreamDrainTimeout = 180 * time.Second
 
 type upstreamDrainKey struct{}
 type upstreamDrainPolicy struct {
-	client  context.Context
-	timeout time.Duration
+	client   context.Context
+	timeout  time.Duration
+	hooks    UpstreamDrainHooks
+	lifetime context.Context
+}
+
+// UpstreamDrainHooks applies only to explicitly opted-in attempts.
+type UpstreamDrainHooks interface {
+	Begin() bool
+	End()
+	TimedOut()
+}
+
+// WithUpstreamDrainHooks binds the detached attempt to its handler's lifetime.
+// Finishing the handler aborts the attempt even if the response was never closed.
+func WithUpstreamDrainHooks(ctx context.Context, hooks UpstreamDrainHooks, lifetime context.Context) context.Context {
+	policy, ok := ctx.Value(upstreamDrainKey{}).(upstreamDrainPolicy)
+	if !ok {
+		return ctx
+	}
+	policy.hooks = hooks
+	policy.lifetime = lifetime
+	return context.WithValue(ctx, upstreamDrainKey{}, policy)
 }
 
 // DetachUpstreamContext keeps billing reads alive after the client leaves. It
@@ -39,7 +60,13 @@ func DetachUpstreamContext(ctx context.Context, timeout ...time.Duration) contex
 func NewUpstreamAttemptContext(parent context.Context, defaultTimeout time.Duration) (context.Context, context.CancelFunc) {
 	ctx, cancel := context.WithCancel(parent)
 	policy, ok := parent.Value(upstreamDrainKey{}).(upstreamDrainPolicy)
-	if !ok || policy.client.Done() == nil {
+	if !ok || (policy.client.Done() == nil && policy.lifetime == nil) {
+		return ctx, cancel
+	}
+	// A new attempt after disconnect must never start a retry.
+	if ctx.Err() != nil || (policy.hooks != nil && policy.client.Err() != nil) ||
+		(policy.lifetime != nil && policy.lifetime.Err() != nil) {
+		cancel()
 		return ctx, cancel
 	}
 	timeout := policy.timeout
@@ -51,23 +78,66 @@ func NewUpstreamAttemptContext(parent context.Context, defaultTimeout time.Durat
 	}
 	var mu sync.Mutex
 	var timer *time.Timer
-	closed := false
-	startDrain := func() {
-		mu.Lock()
-		defer mu.Unlock()
-		if !closed {
-			timer = time.AfterFunc(timeout, cancel)
+	var stopClient, stopLifetime, stopParent func() bool
+	var active, closed bool
+	finishLocked := func(expired bool) {
+		if closed {
+			return
 		}
-	}
-	stop := context.AfterFunc(policy.client, startDrain)
-	return ctx, func() {
-		stop()
-		mu.Lock()
 		closed = true
+		stopClient()
+		if stopLifetime != nil {
+			stopLifetime()
+		}
+		if stopParent != nil {
+			stopParent()
+		}
 		if timer != nil {
 			timer.Stop()
 		}
-		mu.Unlock()
+		if active {
+			if expired && ctx.Err() == nil {
+				policy.hooks.TimedOut()
+			}
+			policy.hooks.End()
+		}
 		cancel()
 	}
+	release := func() {
+		mu.Lock()
+		defer mu.Unlock()
+		finishLocked(false)
+	}
+
+	// An already-cancelled context can schedule its callback immediately.
+	// Publish all stop functions before any callback can finish the attempt.
+	mu.Lock()
+	stopClient = context.AfterFunc(policy.client, func() {
+		deadline := time.Now().Add(timeout)
+		mu.Lock()
+		defer mu.Unlock()
+		if closed || ctx.Err() != nil {
+			return
+		}
+		if policy.hooks != nil {
+			if !policy.hooks.Begin() {
+				finishLocked(false)
+				return
+			}
+			active = true
+		}
+		timer = time.AfterFunc(time.Until(deadline), func() {
+			mu.Lock()
+			defer mu.Unlock()
+			finishLocked(true)
+		})
+	})
+	if policy.lifetime != nil {
+		stopLifetime = context.AfterFunc(policy.lifetime, release)
+	}
+	if parent.Done() != nil {
+		stopParent = context.AfterFunc(parent, release)
+	}
+	mu.Unlock()
+	return ctx, release
 }

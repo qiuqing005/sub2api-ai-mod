@@ -53,6 +53,23 @@ func TestForkSettlementPostgres(t *testing.T) {
 	a := seed(`INSERT INTO accounts(name,platform,type) VALUES ('qa','gemini','apikey') RETURNING id`)
 	k := seed(`INSERT INTO api_keys(user_id,group_id,key,name) VALUES ($1,$2,'local-only','fixture') RETURNING id`, u, g)
 	t.Run("subject-scoped balance alerts", func(t *testing.T) { testNewAPIBalanceAlerts(t, ctx, db) })
+	t.Run("session cache diagnosis against migrated schema", func(t *testing.T) {
+		tx, err := db.BeginTx(ctx, nil)
+		require.NoError(t, err)
+		defer tx.Rollback()
+		var lastID int64
+		require.NoError(t, tx.QueryRowContext(ctx, `WITH added AS (
+			INSERT INTO usage_logs(user_id,api_key_id,account_id,group_id,model,created_at,session_id,input_tokens,cache_read_tokens)
+			VALUES ($1,$2,$3,$4,'local-test',now()-interval '30 seconds','qa-session',15,85),
+			       ($1,$2,$3,$4,'local-test',now(),'qa-session',65,35)
+			RETURNING id,created_at
+		) SELECT id FROM added ORDER BY created_at DESC LIMIT 1`, u, k, a, g).Scan(&lastID))
+		rows, err := (&usageLogRepository{sql: tx}).CacheDiagnosisRows(ctx, lastID)
+		require.NoError(t, err)
+		got := service.DiagnoseUsageCache(*rows)
+		require.Equal(t, "compared", got.Status)
+		require.InDelta(t, 50, *got.DropPP, 0.0001)
+	})
 	t.Run("Fable quota sample ordering and spend cutoff", func(t *testing.T) { testFableQuotaSamplePostgres(t, ctx, db) })
 	t.Run("wide token totals across reporting queries", func(t *testing.T) {
 		tx, err := db.BeginTx(ctx, nil)

@@ -37,15 +37,17 @@ func TestExtensionsPostgres(t *testing.T) {
 	CREATE TABLE usage_logs(id bigint PRIMARY KEY,user_id bigint DEFAULT 9,api_key_id bigint DEFAULT 1,
 	account_id bigint,created_at timestamptz DEFAULT now(),request_id text,model text DEFAULT 'm',
 	requested_model text DEFAULT '',stream bool DEFAULT true,first_token_ms int,duration_ms int DEFAULT 2000,
+	upstream_model text,upstream_response_model text,image_count int,image_output_tokens int,billing_mode text,request_type int,
 	output_tokens int DEFAULT 11,input_tokens int DEFAULT 3,cache_read_tokens int DEFAULT 1,cache_creation_tokens int DEFAULT 0,
 	retry_count int DEFAULT 1,retry_duration_ms int DEFAULT 42);
 	INSERT INTO usage_logs(id,account_id,request_id,first_token_ms) VALUES (1,2,'client:aa',500),(2,2,'client:bb',1000),(3,2,'client:cc',3000);
 	CREATE TABLE user_traffic_retention(singleton bool,retained_from timestamptz);
 	INSERT INTO user_traffic_retention VALUES(true,now()-interval '2 hours');
-	CREATE TABLE user_traffic_events(request_id text,user_id bigint,api_key_id bigint,started_at timestamptz,connection_metrics jsonb);
-	INSERT INTO user_traffic_events VALUES ('bb',9,1,now(),'{"body_read_ms":5,"user_wait_ms":10,"account_wait_ms":30,"headers_ms":55}'),
+	CREATE TABLE user_traffic_events(request_id text,user_id bigint,api_key_id bigint,started_at timestamptz,connection_metrics jsonb,outcome text DEFAULT 'completed');
+	INSERT INTO user_traffic_events(request_id,user_id,api_key_id,started_at,connection_metrics) VALUES ('bb',9,1,now(),'{"body_read_ms":5,"user_wait_ms":10,"account_wait_ms":30,"headers_ms":55}'),
 	('bb',8,3,now(),'{"body_read_ms":99}'),('aa',9,1,now(),'{"body_read_ms":77}'),('aa',9,1,now(),'{"body_read_ms":66}');
 	CREATE TABLE ops_error_logs(created_at timestamptz DEFAULT now(),account_id bigint DEFAULT 3,model text DEFAULT 'm',
+	requested_model text,user_id bigint,api_key_id bigint,client_request_id text,stream bool,
 	is_count_tokens bool DEFAULT false,is_business_limited bool DEFAULT false,error_owner text,status_code int,upstream_status_code int);
 	INSERT INTO ops_error_logs(error_owner,status_code,upstream_status_code) VALUES('provider',502,503),('platform',502,NULL),('client',400,NULL);
 	INSERT INTO ops_error_logs(error_owner,status_code,is_business_limited) VALUES('platform',503,true);`)

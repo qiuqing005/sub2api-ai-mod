@@ -66,6 +66,7 @@ func newBrowserTestService(t *testing.T) (*BrowserIdentityService, *browserStore
 }
 func cloneBrowserTestAccount(a *Account) *Account {
 	b := *a
+	b.Extra = nil
 	raw, _ := json.Marshal(a.Extra)
 	_ = json.Unmarshal(raw, &b.Extra)
 	b.Credentials = maps.Clone(a.Credentials)

@@ -786,6 +786,12 @@ export interface SystemSettings {
   allow_user_view_usage_diagnostics: boolean;
   extension_flags?: Partial<import('@/composables/useAdminExtensions').ExtensionFlags>;
   memory_settings?: MemorySettings;
+  non_stream_drain_settings?: NonStreamDrainSettings;
+}
+
+export interface NonStreamDrainSettings {
+  timeout_seconds: number;
+  max_concurrent: number;
 }
 
 export interface MemorySettings {
@@ -1138,6 +1144,7 @@ export interface UpdateSettingsRequest {
   allow_user_view_usage_diagnostics?: boolean;
   extension_flags?: Partial<import('@/composables/useAdminExtensions').ExtensionFlags>;
   memory_settings?: MemorySettings;
+  non_stream_drain_settings?: NonStreamDrainSettings;
 }
 
 /**

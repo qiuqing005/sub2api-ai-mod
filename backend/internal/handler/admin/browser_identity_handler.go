@@ -18,6 +18,46 @@ func (h *AccountHandler) SetBrowserIdentityService(s *service.BrowserIdentitySer
 	h.browserIdentity = s
 }
 
+func (h *AccountHandler) AccountIdentityHealth(c *gin.Context) {
+	h.accountIdentityOperation(c, false)
+}
+
+func (h *AccountHandler) RestoreBrowserIdentity(c *gin.Context) {
+	h.accountIdentityOperation(c, true)
+}
+
+func (h *AccountHandler) accountIdentityOperation(c *gin.Context, restore bool) {
+	id, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	if err != nil || id < 1 {
+		response.BadRequest(c, "Invalid account ID")
+		return
+	}
+	if h.browserIdentity == nil {
+		response.Error(c, http.StatusServiceUnavailable, "Browser identity unavailable")
+		return
+	}
+	var result *service.AccountIdentityHealth
+	if restore {
+		var input struct {
+			Generation         int64 `json:"generation" binding:"gt=0"`
+			ExpectedGeneration int64 `json:"expected_generation" binding:"gt=0"`
+		}
+		if c.ShouldBindJSON(&input) != nil || input.Generation >= input.ExpectedGeneration {
+			response.BadRequest(c, "Invalid identity version")
+			return
+		}
+		result, err = h.browserIdentity.RestoreVersion(c.Request.Context(), id, input.Generation, input.ExpectedGeneration)
+	} else {
+		result, err = h.browserIdentity.IdentityHealth(c.Request.Context(), id)
+	}
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	c.Header("Cache-Control", "no-store")
+	response.Success(c, result)
+}
+
 func (h *AccountHandler) BrowserIdentityMetrics(c *gin.Context) {
 	if h == nil || h.browserIdentity == nil {
 		response.Error(c, 503, "Browser identity unavailable")

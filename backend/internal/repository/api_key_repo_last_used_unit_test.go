@@ -32,6 +32,14 @@ func newAPIKeyRepoSQLite(t *testing.T) (*apiKeyRepository, *dbent.Client) {
 	client := enttest.NewClient(t, enttest.WithOptions(dbent.Driver(drv)))
 	t.Cleanup(func() { _ = client.Close() })
 
+	// Migration 267 lives outside Ent. SQLite stores the array in pq's text format.
+	_, err = db.Exec(`CREATE TABLE q_api_key_policy (
+		api_key_id INTEGER PRIMARY KEY REFERENCES api_keys(id) ON DELETE CASCADE,
+		account_ids TEXT NOT NULL DEFAULT '{}',
+		max_input_tokens INTEGER NOT NULL DEFAULT 0 CHECK (max_input_tokens BETWEEN 0 AND 10000000)
+	)`)
+	require.NoError(t, err)
+
 	return &apiKeyRepository{client: client, sql: db}, client
 }
 
