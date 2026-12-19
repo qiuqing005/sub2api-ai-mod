@@ -5,6 +5,13 @@ import (
 	"time"
 )
 
+// SessionLimitOwnershipCache grants rollback rights only to the request that
+// created a session. Any later registration or refresh revokes those rights.
+type SessionLimitOwnershipCache interface {
+	RegisterSessionWithOwner(ctx context.Context, accountID int64, sessionUUID string, maxSessions int, idleTimeout time.Duration, owner string) (allowed, created bool, err error)
+	UnregisterSessionIfOwner(ctx context.Context, accountID int64, sessionUUID, owner string) error
+}
+
 // SessionLimitCache 管理账号级别的活跃会话跟踪
 // 用于 Anthropic OAuth/SetupToken 账号的会话数量限制
 //
@@ -33,10 +40,7 @@ type SessionLimitCache interface {
 	// 用于活跃会话保持活动状态
 	RefreshSession(ctx context.Context, accountID int64, sessionUUID string, idleTimeout time.Duration) error
 
-	// UnregisterSession 立即移除会话注册（不等待空闲超时）
-	// 用于请求最终失败的场景：上游从未真正服务该会话，不应继续占用会话槽，
-	// 否则 max_sessions 受限的账号会被失败请求的 session hash 卡满整个空闲窗口，
-	// 导致后续新会话在超时窗口内全部被拒
+	// UnregisterSession 无条件移除会话。单个请求失败只能使用 UnregisterSessionIfOwner。
 	UnregisterSession(ctx context.Context, accountID int64, sessionUUID string) error
 
 	// GetActiveSessionCount 获取当前活跃会话数

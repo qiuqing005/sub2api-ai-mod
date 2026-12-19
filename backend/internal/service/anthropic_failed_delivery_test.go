@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -41,7 +42,7 @@ func TestAnthropicFailedDeliveryStreams(t *testing.T) {
 	hidden := frame(`{"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"hidden"}}`)
 	snapshot := frame(`{"type":"message_delta","usage":{"output_tokens":4}}`)
 	fail := frame(`{"type":"error","error":{"type":"api_error"},"usage":{"output_tokens":40}}`)
-	for _, mode := range []string{"native", "passthrough"} {
+	for _, mode := range []string{"native", "passthrough", "openai-native"} {
 		for _, tc := range []struct {
 			name, wire string
 			proven     int
@@ -77,6 +78,32 @@ func TestAnthropicFailedDeliveryStreams(t *testing.T) {
 				var err error
 				if mode == "native" {
 					r, err = svc.handleStreamingResponse(context.Background(), resp, c, &Account{ID: 1}, time.Now(), "claude", "claude", false)
+				} else if mode == "openai-native" {
+					g := &OpenAIGatewayService{cfg: rawChatCompletionsTestConfig()}
+					result, err := g.handleNativeAnthropicStreamingResponse(context.Background(), resp, c, nativeAnthropicTestAccount(), "gpt-5.1", "gpt-5.1", "kimi", nil, time.Now())
+					require.Error(t, err)
+					require.True(t, result.HasFailedDeliveryReceipt())
+					require.NotEmpty(t, result.RequestID)
+					require.Equal(t, tc.proven, result.failedDelivery.outputTokens)
+					require.Equal(t, tc.shortWrite, result.ClientDisconnect)
+					require.Equal(t, 60, result.Usage.InputTokens)
+					require.Equal(t, 40, result.Usage.OutputTokens)
+					if !tc.shortWrite {
+						require.ErrorIs(t, err, ErrUpstreamStreamErrorDelivered)
+						require.Equal(t, 1, strings.Count(rec.Body.String(), `"api_error"`))
+					}
+					logs := &openAIRecordUsageLogRepoStub{inserted: true}
+					bills := &openAIRecordUsageBillingRepoStub{}
+					b := newOpenAIRecordUsageServiceWithBillingRepoForTest(logs, bills, &openAIRecordUsageUserRepoStub{}, &openAIRecordUsageSubRepoStub{}, nil)
+					group := &Group{ID: 14, RateMultiplier: 2, Platform: PlatformOpenAI}
+					require.NoError(t, b.RecordUsage(context.Background(), &OpenAIRecordUsageInput{
+						APIKey: &APIKey{ID: 16, GroupID: &group.ID, Group: group}, User: &User{ID: 17}, Account: nativeAnthropicTestAccount(), Result: result,
+					}))
+					require.NotNil(t, bills.lastCmd)
+					require.True(t, bills.lastCmd.FailedDelivery)
+					require.Positive(t, logs.lastLog.TotalCost)
+					require.InDelta(t, logs.lastLog.OutputCost*2*float64(tc.proven)/40, bills.lastCmd.BalanceCost, 1e-8)
+					return
 				} else {
 					r, err = svc.handleStreamingResponseAnthropicAPIKeyPassthrough(context.Background(), resp, c, &Account{ID: 1}, time.Now(), "claude")
 					if !tc.shortWrite {
@@ -99,6 +126,28 @@ func TestAnthropicFailedDeliveryStreams(t *testing.T) {
 	require.True(t, anthropicProviderFailed(`{"error":{"type":"rate_limit_error"}}`))
 	for _, kind := range []string{"permission_error", "invalid_request_error", "content_filter", "cancelled"} {
 		require.False(t, anthropicProviderFailed(`{"error":{"type":"`+kind+`"}}`))
+	}
+}
+
+func TestAnthropicFailedFrameBeforeDelimiter(t *testing.T) {
+	const wire = `data: {"type":"message_start","message":{"usage":{"input_tokens":60,"output_tokens":1}}}` + "\n\n" +
+		`data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"visible"}}` + "\n\n" +
+		`data: {"type":"message_delta","usage":{"output_tokens":4}}` + "\n\n" +
+		`data: {"type":"error","error":{"type":"api_error"},"usage":{"output_tokens":40}}` + "\n"
+	for _, cause := range []error{io.ErrUnexpectedEOF, context.DeadlineExceeded} {
+		t.Run(cause.Error(), func(t *testing.T) {
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+			resp := &http.Response{StatusCode: 200, Header: make(http.Header),
+				Body: io.NopCloser(io.MultiReader(strings.NewReader(wire), iotest.ErrReader(cause)))}
+			g := &OpenAIGatewayService{cfg: rawChatCompletionsTestConfig()}
+			result, err := g.handleNativeAnthropicStreamingResponse(context.Background(), resp, c, nativeAnthropicTestAccount(),
+				"alias", "alias", "claude", nil, time.Now())
+			require.ErrorIs(t, err, cause)
+			require.True(t, result.HasFailedDeliveryReceipt())
+			require.Equal(t, 40, result.Usage.OutputTokens)
+			require.Equal(t, 3, result.failedDelivery.outputTokens)
+		})
 	}
 }
 

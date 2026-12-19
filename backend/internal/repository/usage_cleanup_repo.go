@@ -12,6 +12,7 @@ import (
 	dbent "github.com/Wei-Shaw/sub2api/ent"
 	dbusagecleanuptask "github.com/Wei-Shaw/sub2api/ent/usagecleanuptask"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/usagestats"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 )
 
@@ -259,9 +260,9 @@ func (r *usageCleanupRepository) MarkTaskSucceeded(ctx context.Context, taskID i
 			deleted_rows = $2,
 			finished_at = NOW(),
 			updated_at = NOW()
-		WHERE id = $3
+		WHERE id = $3 AND status = $4
 	`
-	_, err := r.sql.ExecContext(ctx, query, service.UsageCleanupStatusSucceeded, deletedRows, taskID)
+	_, err := r.sql.ExecContext(ctx, query, service.UsageCleanupStatusSucceeded, deletedRows, taskID, service.UsageCleanupStatusRunning)
 	return err
 }
 
@@ -276,9 +277,9 @@ func (r *usageCleanupRepository) MarkTaskFailed(ctx context.Context, taskID int6
 			error_message = $3,
 			finished_at = NOW(),
 			updated_at = NOW()
-		WHERE id = $4
+		WHERE id = $4 AND status = $5
 	`
-	_, err := r.sql.ExecContext(ctx, query, service.UsageCleanupStatusFailed, deletedRows, errorMsg, taskID)
+	_, err := r.sql.ExecContext(ctx, query, service.UsageCleanupStatusFailed, deletedRows, errorMsg, taskID, service.UsageCleanupStatusRunning)
 	return err
 }
 
@@ -331,7 +332,7 @@ func buildUsageCleanupWhere(filters service.UsageCleanupFilters) (string, []any)
 		idx++
 	}
 	if !filters.EndTime.IsZero() {
-		conditions = append(conditions, fmt.Sprintf("created_at <= $%d", idx))
+		conditions = append(conditions, fmt.Sprintf("created_at < $%d", idx))
 		args = append(args, filters.EndTime)
 		idx++
 	}
@@ -356,12 +357,8 @@ func buildUsageCleanupWhere(filters service.UsageCleanupFilters) (string, []any)
 		idx++
 	}
 	if filters.Model != nil {
-		model := strings.TrimSpace(*filters.Model)
-		if model != "" {
-			conditions = append(conditions, fmt.Sprintf("model = $%d", idx))
-			args = append(args, model)
-			idx++
-		}
+		conditions, args = appendUsageLogModelWhereCondition(conditions, args, strings.TrimSpace(*filters.Model), usagestats.ModelSourceRequested)
+		idx = len(args) + 1
 	}
 	if filters.RequestType != nil {
 		condition, conditionArgs := buildRequestTypeFilterCondition(idx, *filters.RequestType)
@@ -501,7 +498,7 @@ func (r *usageCleanupRepository) markTaskSucceededWithEnt(ctx context.Context, t
 	client := clientFromContext(ctx, r.client)
 	now := time.Now()
 	_, err := client.UsageCleanupTask.Update().
-		Where(dbusagecleanuptask.IDEQ(taskID)).
+		Where(dbusagecleanuptask.IDEQ(taskID), dbusagecleanuptask.StatusEQ(service.UsageCleanupStatusRunning)).
 		SetStatus(service.UsageCleanupStatusSucceeded).
 		SetDeletedRows(deletedRows).
 		SetFinishedAt(now).
@@ -514,7 +511,7 @@ func (r *usageCleanupRepository) markTaskFailedWithEnt(ctx context.Context, task
 	client := clientFromContext(ctx, r.client)
 	now := time.Now()
 	_, err := client.UsageCleanupTask.Update().
-		Where(dbusagecleanuptask.IDEQ(taskID)).
+		Where(dbusagecleanuptask.IDEQ(taskID), dbusagecleanuptask.StatusEQ(service.UsageCleanupStatusRunning)).
 		SetStatus(service.UsageCleanupStatusFailed).
 		SetDeletedRows(deletedRows).
 		SetErrorMessage(errorMsg).

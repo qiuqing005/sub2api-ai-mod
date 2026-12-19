@@ -280,16 +280,20 @@ func (p *OpenAITokenProvider) disableAccountMissingRefreshToken(account *Account
 	if p == nil || p.accountRepo == nil || account == nil {
 		return
 	}
-	if p.runtimeBlocker != nil {
-		p.runtimeBlocker.BlockAccountScheduling(account, time.Time{}, "missing_refresh_token")
-	}
-	bgCtx := context.Background()
-	if err := p.accountRepo.SetError(bgCtx, account.ID, reason); err != nil {
+	bgCtx, cancel := context.WithTimeout(context.Background(), defaultTokenRefreshCleanupTimeout)
+	defer cancel()
+	if err := persistOAuthRefreshFailure(bgCtx, p.accountRepo, account, nil, reason); err != nil {
+		if errors.Is(err, errRefreshSkipped) {
+			return
+		}
 		slog.Warn("openai_token_provider.set_error_failed",
 			"account_id", account.ID,
 			"error", err,
 		)
 		return
+	}
+	if p.runtimeBlocker != nil {
+		p.runtimeBlocker.BlockAccountScheduling(account, time.Time{}, "missing_refresh_token")
 	}
 	if p.tokenCache != nil {
 		cacheKey := OpenAITokenCacheKey(account)

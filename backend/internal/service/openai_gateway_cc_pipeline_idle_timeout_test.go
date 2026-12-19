@@ -69,7 +69,10 @@ func TestScanCCStream_IdleTimeoutEndsHungStream(t *testing.T) {
 	emitted := 0
 	elapsed := requireReturnsWithin(t, 10*time.Second, func() {
 		st = svc.scanCCStream(c, resp, rawChatCompletionsTestAccount(), "deepseek-v4-pro", "test cc stream", "rid_idle", time.Now(),
-			func(*apicompat.ChatCompletionsChunk) { emitted++ })
+			func(*apicompat.ChatCompletionsChunk) error {
+				emitted++
+				return nil
+			})
 	})
 
 	require.GreaterOrEqual(t, elapsed, 900*time.Millisecond, "do not shorten the configured idle interval")
@@ -105,7 +108,10 @@ func TestScanCCStream_IdleTimeoutResetsOnEachLine(t *testing.T) {
 	emitted := 0
 	requireReturnsWithin(t, 10*time.Second, func() {
 		st = svc.scanCCStream(c, resp, rawChatCompletionsTestAccount(), "gpt-5.4", "test cc stream", "rid_alive", time.Now(),
-			func(*apicompat.ChatCompletionsChunk) { emitted++ })
+			func(*apicompat.ChatCompletionsChunk) error {
+				emitted++
+				return nil
+			})
 	})
 
 	require.NoError(t, st.Err)

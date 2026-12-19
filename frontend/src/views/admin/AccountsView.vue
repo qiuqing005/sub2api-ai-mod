@@ -491,13 +491,13 @@
     <ImportDataModal :show="showImportData" @close="showImportData = false" @imported="handleDataImported" />
     <BulkEditAccountModal
       :show="showBulkEdit"
-      :account-ids="selIds"
-      :selected-platforms="selPlatforms"
-      :selected-types="selTypes"
+      :account-ids="bulkEditTarget?.mode === 'selected' ? bulkEditTarget.accountIds : []"
+      :selected-platforms="bulkEditTarget?.selectedPlatforms ?? []"
+      :selected-types="bulkEditTarget?.selectedTypes ?? []"
       :target="bulkEditTarget ?? undefined"
       :proxies="proxies"
       :groups="groups"
-      @close="showBulkEdit = false"
+      @close="closeBulkEdit"
       @updated="handleBulkUpdated"
     />
     <TempUnschedStatusModal :show="showTempUnsched" :account="tempUnschedAcc" @close="showTempUnsched = false" @reset="handleTempUnschedReset" />
@@ -572,7 +572,7 @@ import type { Account, AccountListItem, AccountPlatform, AccountSchedulerGroupSc
 
 const { t } = useI18n()
 const appStore = useAppStore()
-const extensions = provideAdminExtensions(() => appStore.showError(t('admin.settings.extensions.loadFailed')))
+provideAdminExtensions(() => appStore.showError(t('admin.settings.extensions.loadFailed')))
 const authStore = useAuthStore()
 
 const proxies = ref<AccountProxy[]>([])
@@ -585,19 +585,19 @@ const accountGroupsForRow = (account: Pick<AccountListItem, 'group_ids'>): Admin
 }
 const accountTableRef = ref<HTMLElement | null>(null)
 const dataTableRef = ref<InstanceType<typeof DataTable> | null>(null)
-type AccountBulkEditTarget =
+type AccountBulkEditTarget = {
+  metadataComplete: boolean
+  environmentEligible: boolean
+  codexStrategyEligible: boolean
+  selectedPlatforms: AccountPlatform[]
+  selectedTypes: AccountType[]
+} & (
   | {
       mode: 'selected'
       accountIds: number[]
-      environmentEligible: boolean
-      codexStrategyEligible: boolean
-      selectedPlatforms: AccountPlatform[]
-      selectedTypes: AccountType[]
     }
   | {
       mode: 'filtered'
-      environmentEligible: boolean
-      codexStrategyEligible: boolean
       filters: {
         platform?: string
         type?: string
@@ -609,25 +609,8 @@ type AccountBulkEditTarget =
         sort_order?: AccountSortOrder
       }
       previewCount: number
-      selectedPlatforms: AccountPlatform[]
-      selectedTypes: AccountType[]
     }
-const selPlatforms = computed<AccountPlatform[]>(() => {
-  const platforms = new Set(
-    accounts.value
-      .filter(a => isSelected(a.id))
-      .map(a => a.platform)
-  )
-  return [...platforms]
-})
-const selTypes = computed<AccountType[]>(() => {
-  const types = new Set(
-    accounts.value
-      .filter(a => isSelected(a.id))
-      .map(a => a.type)
-  )
-  return [...types]
-})
+)
 const showCreate = ref(false)
 const showEdit = ref(false)
 const showSync = ref(false)
@@ -636,6 +619,7 @@ const showExportDataDialog = ref(false)
 const includeProxyOnExport = ref(true)
 const showBulkEdit = ref(false)
 const bulkEditTarget = ref<AccountBulkEditTarget | null>(null)
+let bulkPreviewVersion = 0
 const showTempUnsched = ref(false)
 const showDeleteDialog = ref(false)
 const showCreateShadowDialog = ref(false)
@@ -1214,17 +1198,18 @@ const selectingAllResults = ref(false)
 const selectedAllResultIDs = ref<Set<number> | null>(null)
 const canEditEnvironment = (row: AccountListItem) =>
   supportsBrowserIdentity(row.platform, row.type, row.parent_account_id) && row.extra?.browser_id_handover_status !== 'pending'
-const canEditCodexStrategy = (row: AccountListItem) => row.platform === 'openai' && canEditEnvironment(row)
-// Selection survives page changes. Retain eligibility, never credentials.
-let selectedOwners = new Map<number, AccountPlatform>()
-watch([selIds, accounts], ([ids, rows]) => {
-  if (!ids.length) {
-    selectedOwners.clear()
-    return
+// Selection survives page changes. Retain only the fields needed for bulk eligibility.
+const bulkRowMetadata = (row: AccountListItem) => ({
+  platform: row.platform, type: row.type, environmentEligible: canEditEnvironment(row)
+})
+type BulkRowMetadata = ReturnType<typeof bulkRowMetadata>
+let selectedMetadata = new Map<number, BulkRowMetadata>()
+watch([selIds, accounts], ([ids, rows], [previousIds]) => {
+  if (ids !== previousIds) {
+    for (const id of selectedMetadata.keys()) if (!isSelected(id)) selectedMetadata.delete(id)
   }
   for (const row of rows) {
-    if (isSelected(row.id) && canEditEnvironment(row)) selectedOwners.set(row.id, row.platform)
-    else selectedOwners.delete(row.id)
+    if (isSelected(row.id)) selectedMetadata.set(row.id, bulkRowMetadata(row))
   }
 })
 const selectionRequestVersion = ref(0)
@@ -1235,6 +1220,7 @@ const allResultsSelected = computed(() => {
 })
 
 const clearSelection = () => {
+  bulkPreviewVersion++
   selectionRequestVersion.value++
   selectingAllResults.value = false
   selectedAllResultIDs.value = null
@@ -2217,18 +2203,18 @@ const handleSelectAllResults = async () => {
   const filters = buildBulkEditFilterSnapshot()
   selectingAllResults.value = true
   try {
-    const owners = new Map<number, AccountPlatform>()
+    const metadata = new Map<number, BulkRowMetadata>()
     const ids = await fetchAllAccountIds(
       async (page, pageSize, requestFilters) => {
         const result = await adminAPI.accounts.list(page, pageSize, requestFilters)
-        for (const row of result.items) if (canEditEnvironment(row)) owners.set(row.id, row.platform)
+        for (const row of result.items) metadata.set(row.id, bulkRowMetadata(row))
         return result
       },
       filters
     )
     if (requestVersion !== selectionRequestVersion.value) return
 
-    selectedOwners = owners
+    selectedMetadata = metadata
     setSelectedIds(ids)
     selectedAllResultIDs.value = new Set(ids)
   } catch (error) {
@@ -2242,63 +2228,93 @@ const handleSelectAllResults = async () => {
   }
 }
 
-const collectSelectionMetadata = (rows: Account[]) => {
-  const selectedPlatforms = Array.from(new Set(rows.map(account => account.platform)))
-  const selectedTypes = Array.from(new Set(rows.map(account => account.type)))
-  return { selectedPlatforms, selectedTypes }
+const collectSelectionMetadata = (rows: Iterable<BulkRowMetadata | undefined>, total: number) => {
+  const platforms = new Set<AccountPlatform>()
+  const types = new Set<AccountType>()
+  let known = 0
+  let eligible = 0
+  for (const row of rows) {
+    if (!row?.platform || !row.type) continue
+    known++
+    platforms.add(row.platform)
+    types.add(row.type)
+    if (row.environmentEligible) eligible++
+  }
+  const metadataComplete = total > 0 && known === total
+  return {
+    metadataComplete,
+    selectedPlatforms: metadataComplete ? [...platforms] : [],
+    selectedTypes: metadataComplete ? [...types] : [],
+    environmentEligible: eligible > 0,
+    codexStrategyEligible: metadataComplete && eligible === total && platforms.size === 1 && platforms.has('openai')
+  }
 }
 
 const openBulkEditSelected = () => {
+  bulkPreviewVersion++
+  const accountIds = [...selIds.value]
   bulkEditTarget.value = {
     mode: 'selected',
-    accountIds: [...selIds.value],
-    environmentEligible: selIds.value.some(id => selectedOwners.has(id)),
-    codexStrategyEligible: selIds.value.length > 0 && selIds.value.every(id => selectedOwners.get(id) === 'openai'),
-    selectedPlatforms: [...selPlatforms.value],
-    selectedTypes: [...selTypes.value]
+    accountIds,
+    ...collectSelectionMetadata(accountIds.map(id => selectedMetadata.get(id)), accountIds.length)
   }
   showBulkEdit.value = true
 }
 
 const openBulkEditFiltered = async () => {
+  const version = ++bulkPreviewVersion
   const filters = buildBulkEditFilterSnapshot()
-  const preview = await adminAPI.accounts.list(1, 100, filters)
-  const { selectedPlatforms, selectedTypes } = collectSelectionMetadata(preview.items)
-  const eligiblePreview = preview.items.length > 0 && preview.items.every(canEditCodexStrategy)
+  let preview
+  try {
+    preview = await adminAPI.accounts.list(1, 100, filters)
+  } catch (error) {
+    if (version === bulkPreviewVersion) appStore.showError(extractApiErrorMessage(error, t('admin.accounts.bulkEdit.failed')))
+    return
+  }
+  if (version !== bulkPreviewVersion) return
+  const metadata = new Map<number, BulkRowMetadata>()
   bulkEditTarget.value = {
     mode: 'filtered',
     filters,
     previewCount: preview.total,
-    environmentEligible: preview.items.some(canEditEnvironment) || (preview.total > preview.items.length &&
-      (!filters.type || supportsBrowserIdentity(filters.platform || 'any', filters.type))),
-    codexStrategyEligible: eligiblePreview && preview.items.length === preview.total,
-    selectedPlatforms,
-    selectedTypes
+    ...collectSelectionMetadata(metadata.values(), preview.total)
   }
   showBulkEdit.value = true
 
-  // Don't infer eligibility for a whole filter from its first page. Other edits stay available.
+  // Keep ordinary edits available, but publish platform and type sets only for a complete snapshot.
   const target = bulkEditTarget.value
-  if (!eligiblePreview || target.codexStrategyEligible || !extensions.value.codex_strategy_enabled) return
-  const seen = new Set(preview.items.map(row => row.id))
+  const pageSize = preview.page_size ?? 100
+  const pages = preview.pages ?? Math.ceil(preview.total / pageSize)
+  if (!Number.isSafeInteger(preview.total) || preview.total < 1 || !Number.isSafeInteger(pageSize) ||
+      pageSize < 1 || pages !== Math.ceil(preview.total / pageSize)) return
   const lite = { ...filters, lite: '1', include_scheduler_score: '0' }
   try {
-    for (let page = 2; page <= preview.pages; page++) {
-      const result = await adminAPI.accounts.list(page, preview.page_size, lite)
-      if (!showBulkEdit.value || bulkEditTarget.value !== target || result.total !== preview.total ||
-          !result.items.every(canEditCodexStrategy)) return
-      for (const row of result.items) seen.add(row.id)
+    for (let page = 1; page <= pages; page++) {
+      const result = page === 1 ? preview : await adminAPI.accounts.list(page, pageSize, lite)
+      const expected = Math.min(pageSize, preview.total - (page - 1) * pageSize)
+      if (version !== bulkPreviewVersion || !showBulkEdit.value || bulkEditTarget.value !== target ||
+          result.total !== preview.total || (result.page != null && result.page !== page) ||
+          (result.pages != null && result.pages !== pages) || (result.page_size != null && result.page_size !== pageSize) ||
+          result.items.length !== expected) return
+      for (const row of result.items) {
+        if (!Number.isSafeInteger(row.id) || row.id < 1 || metadata.has(row.id)) return
+        metadata.set(row.id, bulkRowMetadata(row))
+      }
     }
-    target.codexStrategyEligible = seen.size === preview.total
+    Object.assign(target, collectSelectionMetadata(metadata.values(), preview.total))
   } catch {
-    // An incomplete snapshot cannot authorize a bulk strategy change.
+    // Leave platform-specific fields disabled when a later page fails.
     return
   }
 }
 
-const handleBulkUpdated = () => {
+const closeBulkEdit = () => {
+  bulkPreviewVersion++
   showBulkEdit.value = false
   bulkEditTarget.value = null
+}
+const handleBulkUpdated = () => {
+  closeBulkEdit()
   clearSelection()
   reload()
 }
@@ -2767,6 +2783,7 @@ onMounted(async () => {
 })
 
 onUnmounted(() => {
+  bulkPreviewVersion++
   upstreamBillingRateAbortController?.abort()
   if (usageBatchFlushTimer !== null) {
     clearTimeout(usageBatchFlushTimer)

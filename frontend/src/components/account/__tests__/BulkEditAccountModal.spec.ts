@@ -99,6 +99,103 @@ describe('BulkEditAccountModal', () => {
     } as any)
   })
 
+  it('discards the pending risk check when the selection is cancelled and replaced', async () => {
+    let finish!: (result: { has_risk: boolean }) => void
+    vi.mocked(adminAPI.accounts.checkMixedChannelRisk).mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+    const wrapper = mountModal({
+      target: { mode: 'selected', accountIds: [1, 2], selectedPlatforms: ['antigravity'], selectedTypes: ['apikey'] }
+    })
+    await wrapper.get('#bulk-edit-groups-enabled').setValue(true)
+    wrapper.getComponent({ name: 'GroupSelector' }).vm.$emit('update:modelValue', [17])
+    await nextTick()
+    await wrapper.get('form').trigger('submit')
+    expect(adminAPI.accounts.checkMixedChannelRisk).toHaveBeenCalledTimes(1)
+    await wrapper.get('button.btn-secondary').trigger('click')
+    expect(wrapper.emitted('close')).toBeTruthy()
+    await wrapper.setProps({ show: false })
+    await wrapper.setProps({ accountIds: [3, 4] })
+    finish({ has_risk: false })
+    await flushPromises()
+    expect(adminAPI.accounts.bulkUpdate).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('binds risk confirmation to the checked groups and original account IDs exactly once', async () => {
+    const ids = [1, 2]
+    const groups = [17]
+    const wrapper = mountModal({ accountIds: [3, 4], target: { mode: 'selected', accountIds: ids } })
+    let finish!: (result: { has_risk: boolean }) => void
+    vi.mocked(adminAPI.accounts.checkMixedChannelRisk).mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+    await wrapper.get('#bulk-edit-groups-enabled').setValue(true)
+    wrapper.getComponent({ name: 'GroupSelector' }).vm.$emit('update:modelValue', groups)
+    await wrapper.get('form').trigger('submit')
+    await wrapper.get('form').trigger('submit')
+    expect(adminAPI.accounts.checkMixedChannelRisk).toHaveBeenCalledTimes(1)
+    groups.push(18)
+    ids.push(5)
+    finish({ has_risk: true })
+    await flushPromises()
+    expect(adminAPI.accounts.checkMixedChannelRisk).toHaveBeenCalledWith({ platform: 'antigravity', group_ids: [17] })
+    const dialog = wrapper.getComponent({ name: 'ConfirmDialog' })
+    expect(dialog.props('show')).toBe(true)
+    expect(adminAPI.accounts.bulkUpdate).not.toHaveBeenCalled()
+    dialog.vm.$emit('confirm')
+    dialog.vm.$emit('confirm')
+    await flushPromises()
+    expect(vi.mocked(adminAPI.accounts.bulkUpdate).mock.calls).toEqual([
+      [[1, 2], { group_ids: [17], confirm_mixed_channel_risk: true }]
+    ])
+    wrapper.unmount()
+  })
+
+  it('retries a 409 against the submitted filter only and does not carry consent to the next submit', async () => {
+    const filters = { group: '2', status: 'active' }
+    const wrapper = mountModal({ target: { mode: 'filtered', filters } })
+    vi.mocked(adminAPI.accounts.bulkUpdate)
+      .mockRejectedValueOnce({ status: 409, error: 'mixed_channel_warning', message: 'risk' })
+      .mockResolvedValueOnce({ success: 0, failed: 1, results: [] })
+    await wrapper.get('#bulk-edit-status-enabled').setValue(true)
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    filters.group = '3'
+    const dialog = wrapper.getComponent({ name: 'ConfirmDialog' })
+    expect(dialog.props('message')).toBe('risk')
+    dialog.vm.$emit('confirm')
+    await flushPromises()
+    expect(adminAPI.accounts.bulkUpdate).toHaveBeenLastCalledWith({
+      filters: { group: '2', status: 'active' }, status: 'active', confirm_mixed_channel_risk: true
+    })
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    expect(adminAPI.accounts.bulkUpdate).toHaveBeenLastCalledWith({ filters, status: 'active' })
+    wrapper.unmount()
+  })
+
+  it.each(['success', '409'])('ignores a late %s when a new bulk dialog opens', async result => {
+    let finish!: () => void
+    vi.mocked(adminAPI.accounts.bulkUpdate).mockReturnValueOnce(new Promise((resolve, reject) => {
+      finish = () => result === 'success' ? resolve({ success: 2, failed: 0, results: [] }) :
+        reject({ status: 409, error: 'mixed_channel_warning', message: 'obsolete' })
+    }))
+    const wrapper = mountModal()
+    await wrapper.get('#bulk-edit-status-enabled').setValue(true)
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    expect(adminAPI.accounts.bulkUpdate).toHaveBeenCalledTimes(1)
+    await wrapper.setProps({ show: false })
+    await wrapper.setProps({ show: true, accountIds: [3, 4] })
+    finish()
+    await flushPromises()
+    const dialog = wrapper.getComponent({ name: 'ConfirmDialog' })
+    expect(dialog.props('show')).toBe(false)
+    dialog.vm.$emit('confirm')
+    expect(adminAPI.accounts.bulkUpdate).toHaveBeenCalledTimes(1)
+    expect(wrapper.emitted('updated')).toBeUndefined()
+    expect(wrapper.emitted('close')).toBeUndefined()
+    expect(showSuccess).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
   it('previews passthrough conflicts and opens the matching section without changing the filter', async () => {
     const wrapper = mountModal({ selectedPlatforms: ['openai'], selectedTypes: ['oauth'] })
     await wrapper.get('#bulk-edit-model-restriction-enabled').setValue(true)
@@ -216,6 +313,34 @@ describe('BulkEditAccountModal', () => {
         model_mapping: {}
       }
     })
+  })
+
+  it.each([
+    ['filtered', undefined, ['ollama_cloud'], false],
+    ['selected', false, ['ollama_cloud'], false],
+    ['filtered', true, ['ollama_cloud', 'openai'], false],
+    ['filtered', true, ['ollama_cloud'], true],
+    ['selected', true, ['ollama_cloud'], true]
+  ] as const)('only expands the base URL for verified Ollama targets (%s, complete: %s, %j)', async (mode, metadataComplete, selectedPlatforms, expand) => {
+    const filters = { status: 'active' }
+    const target = mode === 'filtered' ? { mode, filters, previewCount: 101 } : { mode, accountIds: [1, 2] }
+    const wrapper = mountModal({
+      target: { ...target, metadataComplete, selectedPlatforms, selectedTypes: ['apikey'] }
+    })
+    const url = 'https://relay.example.com/v1'
+    await wrapper.get('#bulk-edit-base-url-enabled').setValue(true)
+    await wrapper.get('#bulk-edit-base-url').setValue(url)
+    await wrapper.get('#bulk-edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+    const credentials = expand ? {
+      base_url: url,
+      api_base_urls: { chat_completions: url, responses: url, anthropic: 'https://relay.example.com' }
+    } : { base_url: url }
+    const update = expand ? { credentials, expected_platform: 'ollama_cloud' } : { credentials }
+    expect(adminAPI.accounts.bulkUpdate).toHaveBeenCalledWith(
+      ...mode === 'filtered' ? [{ filters, ...update }] : [[1, 2], update]
+    )
+    wrapper.unmount()
   })
 
   it('全部目标为 Grok OAuth 时，官方主机 base_url 作为手动端点切换正常提交', async () => {

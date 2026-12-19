@@ -32,17 +32,31 @@ func calculateCreditedBalance(paymentAmount, multiplier float64) float64 {
 		InexactFloat64()
 }
 
+// payment_orders.refund_amount is decimal(20,2) even when the gateway
+// accepts a different number of fractional digits.
+func validRefundAmount(amount float64) bool {
+	if amount <= 0 || math.IsNaN(amount) || math.IsInf(amount, 0) {
+		return false
+	}
+	d := decimal.NewFromFloat(amount)
+	return d.Equal(d.Truncate(2))
+}
+
 func calculateGatewayRefundAmount(orderAmount, payAmount, refundAmount float64, currency string) float64 {
-	if orderAmount <= 0 || payAmount <= 0 || refundAmount <= 0 {
+	if orderAmount <= 0 || payAmount <= 0 || !validRefundAmount(refundAmount) {
 		return 0
 	}
 	fractionDigits := int32(payment.CurrencyMaxFractionDigits(currency))
-	if math.Abs(refundAmount-orderAmount) <= paymentAmountToleranceForCurrency(currency) {
-		return decimal.NewFromFloat(payAmount).Round(fractionDigits).InexactFloat64()
+	order, refund := decimal.NewFromFloat(orderAmount), decimal.NewFromFloat(refundAmount)
+	paid := decimal.NewFromFloat(payAmount)
+	full := paid.Round(fractionDigits)
+	if refund.Equal(order) {
+		return full.InexactFloat64()
 	}
-	return decimal.NewFromFloat(payAmount).
-		Mul(decimal.NewFromFloat(refundAmount)).
-		Div(decimal.NewFromFloat(orderAmount)).
-		Round(fractionDigits).
-		InexactFloat64()
+	partial := paid.Mul(refund).DivRound(order, fractionDigits)
+	if partial.GreaterThanOrEqual(full) {
+		// This currency cannot represent the requested partial refund.
+		return 0
+	}
+	return partial.InexactFloat64()
 }

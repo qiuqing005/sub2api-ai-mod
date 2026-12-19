@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { flushPromises, mount } from '@vue/test-utils'
+import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils'
 import { defineComponent } from 'vue'
 
 import UserUsageView from '@/views/user/UsageView.vue'
@@ -117,6 +117,13 @@ vi.mock('@/api/admin/usage', () => ({
 
 vi.mock('@/api/admin/ops', () => ({
   listErrorLogs,
+  getUsageResources: vi.fn().mockResolvedValue(null),
+}))
+
+vi.mock('@/stores/auth', () => ({ useAuthStore: () => ({ user: { id: 27, role: 'admin' }, isAdmin: true }) }))
+vi.mock('@/stores/adminSettings', () => ({ useAdminSettingsStore: () => ({ opsMonitoringEnabled: false }) }))
+vi.mock('@/api/client', () => ({
+  apiClient: { get: vi.fn().mockResolvedValue({ data: { items: [] } }) },
 }))
 
 vi.mock('@/stores/app', () => ({
@@ -133,6 +140,7 @@ vi.mock('vue-i18n', async () => {
   return {
     ...actual,
     useI18n: () => ({
+      locale: { value: 'en' },
       t: (key: string) => messages[key] ?? key,
     }),
   }
@@ -200,6 +208,8 @@ const adminMappedLog = {
 
 const sharedPageStubs = {
   AppLayout: layoutStub,
+  InflightUsagePanel: true,
+  AccountPerformance: true,
   Pagination: true,
   Select: true,
   DateRangePicker: true,
@@ -215,6 +225,14 @@ const sharedPageStubs = {
 
 function reasoningCellText(wrapper: ReturnType<typeof mount>): string {
   return wrapper.get('[data-testid="reasoning-effort-cell"]').text()
+}
+
+enableAutoUnmount(afterEach)
+
+function modelCellText(wrapper: ReturnType<typeof mount>): string {
+  const cell = wrapper.findAll('td').find(td => td.text().includes('gpt-5.4'))
+  expect(cell).toBeDefined()
+  return cell!.text()
 }
 
 describe('usage reasoning effort page display', () => {
@@ -259,7 +277,7 @@ describe('usage reasoning effort page display', () => {
     expect(wrapper.text()).not.toContain('XHigh')
   })
 
-  it('admin usage page shows requested and mapped effort after the column is enabled', async () => {
+  it('admin usage shows both efforts with the model and hides both when disabled', async () => {
     const wrapper = mount(AdminUsageView, {
       global: {
         stubs: {
@@ -278,14 +296,18 @@ describe('usage reasoning effort page display', () => {
 
     expect(wrapper.find('[data-testid="reasoning-effort-cell"]').exists()).toBe(false)
 
-    await wrapper.get('[data-testid="usage-column-settings"]').trigger('click')
-    await wrapper.get('[data-testid="usage-column-toggle-reasoning_effort"]').trigger('click')
-    await flushPromises()
-
-    const cell = reasoningCellText(wrapper)
-    expect(cell).toContain('Max')
+    const cell = modelCellText(wrapper)
+    expect(cell).toContain('gpt-5.4-(max)')
     expect(cell).toContain('XHigh')
     expect(cell).toContain('↳')
+    await wrapper.get('[data-testid="usage-display-settings"]').trigger('click')
+    await wrapper.get('input[value=effort]').setValue(false)
+    await wrapper.get('[data-testid=apply-display]').trigger('click')
+    await flushPromises()
+    const hidden = modelCellText(wrapper)
+    expect(hidden).not.toContain('-(max)')
+    expect(hidden).not.toContain('XHigh')
+    expect(hidden).not.toContain('↳')
   })
 
   it('admin usage page shows a single value when reasoning effort was not mapped', async () => {
@@ -311,12 +333,9 @@ describe('usage reasoning effort page display', () => {
     })
     await flushPromises()
 
-    await wrapper.get('[data-testid="usage-column-settings"]').trigger('click')
-    await wrapper.get('[data-testid="usage-column-toggle-reasoning_effort"]').trigger('click')
-    await flushPromises()
-
-    const cell = reasoningCellText(wrapper)
-    expect(cell).toContain('High')
+    const cell = modelCellText(wrapper)
+    expect(cell).toContain('gpt-5.4-(high)')
+    expect(cell.match(/high/gi)).toHaveLength(1)
     expect(cell).not.toContain('↳')
   })
 })

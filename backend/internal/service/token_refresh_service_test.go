@@ -47,6 +47,8 @@ type tokenRefreshAccountRepo struct {
 	setErrorErr                  error
 	setTempUnschedErr            error
 	beforeConditionalState       func()
+	beforeRefreshMutation        func()
+	clearCooldownErr             error
 	openAISuccessCASCalls        int
 	openAIPersistCtxErr          error
 	openAIPersistDeadline        time.Time
@@ -119,6 +121,49 @@ func (r *tokenRefreshAccountRepo) SetTempUnschedulable(ctx context.Context, id i
 	r.setTempUnschedCalls++
 	r.lastTempUnschedReason = reason
 	return r.setTempUnschedErr
+}
+
+func (r *tokenRefreshAccountRepo) matchRefreshAttempt(expected *Account) bool {
+	if r.beforeRefreshMutation != nil {
+		r.beforeRefreshMutation()
+	}
+	if r.accountsByID == nil {
+		return true // legacy write-only fixtures
+	}
+	current := r.accountsByID[expected.ID]
+	return current != nil && current.IsActive() && current.Platform == expected.Platform && current.Type == expected.Type &&
+		reflect.DeepEqual(shallowCopyMap(current.Credentials), expected.Credentials) &&
+		reflect.DeepEqual(current.ProxyID, expected.ProxyID) && reflect.DeepEqual(current.Proxy, expected.Proxy)
+}
+
+func (r *tokenRefreshAccountRepo) SetOAuthRefreshFailureIfUnchanged(ctx context.Context, expected *Account, until *time.Time, reason string) (bool, error) {
+	if expected.IsGrokOAuth() {
+		if until == nil {
+			return r.SetGrokOAuthRefreshErrorIfCredentialsUnchanged(ctx, expected.ID, expected.Credentials, expected.ProxyID, reason)
+		}
+		return r.SetGrokOAuthRefreshTempUnschedulableIfCredentialsUnchanged(ctx, expected.ID, expected.Credentials, expected.ProxyID, *until, reason)
+	}
+	if !r.matchRefreshAttempt(expected) {
+		return false, nil
+	}
+	if until == nil {
+		return true, r.SetError(ctx, expected.ID, reason)
+	}
+	return true, r.SetTempUnschedulable(ctx, expected.ID, *until, reason)
+}
+
+func (r *tokenRefreshAccountRepo) ClearOAuthRefreshCooldownIfUnchanged(ctx context.Context, expected *Account) (bool, error) {
+	if !r.matchRefreshAttempt(expected) || r.clearCooldownErr != nil {
+		return false, r.clearCooldownErr
+	}
+	if current := r.accountsByID[expected.ID]; current != nil {
+		if current.TempUnschedulableReason != expected.TempUnschedulableReason || !reflect.DeepEqual(current.TempUnschedulableUntil, expected.TempUnschedulableUntil) {
+			return false, nil
+		}
+		current.TempUnschedulableUntil = nil
+		current.TempUnschedulableReason = ""
+	}
+	return true, r.ClearTempUnschedulable(ctx, expected.ID)
 }
 
 func (r *tokenRefreshAccountRepo) SetGrokCredentialErrorIfMatch(
@@ -599,10 +644,11 @@ func TestTokenRefreshService_RefreshWithRetry_AntigravityClearsForceRefreshOnSuc
 	service := NewTokenRefreshService(repo, nil, nil, nil, nil, nil, nil, cfg, nil)
 	until := time.Now().Add(10 * time.Minute)
 	account := &Account{
-		ID:                     3709,
-		Platform:               PlatformAntigravity,
-		Type:                   AccountTypeOAuth,
-		TempUnschedulableUntil: &until,
+		ID:                      3709,
+		Platform:                PlatformAntigravity,
+		Type:                    AccountTypeOAuth,
+		TempUnschedulableUntil:  &until,
+		TempUnschedulableReason: "OAuth 401: unauthorized",
 		Extra: map[string]any{
 			antigravityForceTokenRefreshExtraKey:       true,
 			antigravityForceTokenRefreshReasonExtraKey: "401_invalid",
@@ -870,10 +916,11 @@ func TestTokenRefreshService_RefreshWithRetry_ClearsTempUnschedulable(t *testing
 	service := NewTokenRefreshService(repo, nil, nil, nil, nil, invalidator, nil, cfg, tempCache)
 	until := time.Now().Add(10 * time.Minute)
 	account := &Account{
-		ID:                     15,
-		Platform:               PlatformGemini,
-		Type:                   AccountTypeOAuth,
-		TempUnschedulableUntil: &until,
+		ID:                      15,
+		Platform:                PlatformGemini,
+		Type:                    AccountTypeOAuth,
+		TempUnschedulableUntil:  &until,
+		TempUnschedulableReason: `{"status_code":401}`,
 	}
 	refresher := &tokenRefresherStub{
 		credentials: map[string]any{

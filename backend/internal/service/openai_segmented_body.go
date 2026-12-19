@@ -9,7 +9,7 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/MoeForge/moego/ojson"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/httputil"
 	"github.com/klauspost/compress/zstd"
 	"github.com/tidwall/gjson"
 )
@@ -31,6 +31,17 @@ func segmentedResponsesEnabled(account *Account, size int) bool {
 		return size >= segmentZstdWindow && extensionEnabled(extSegmentedZstd)
 	}
 	return extensionEnabled(extSegmentedJSON)
+}
+
+// The caller drops the decoded tree after this call. Only the final wire
+// belongs to the output scope; late history expansion is temporary.
+func marshalSegmentFallback(ctx context.Context, decoded map[string]any, originalSize int) ([]byte, error) {
+	historyCtx, release := httputil.WithRequestBodyMemoryScope(ctx)
+	defer release()
+	if err := materializeHistoryForRequest(historyCtx, decoded, originalSize); err != nil {
+		return nil, err
+	}
+	return marshalSegmentJSON(ctx, decoded)
 }
 
 // The model also feeds the routing header. All other routing fields and
@@ -222,6 +233,7 @@ type segmentedOpenAIBody struct {
 	parts          [][]byte
 	borrow         [][]byte
 	owned          int
+	denseCapacity  int
 	sparseEdits    int
 	encodeFallback bool
 	model          string
@@ -262,20 +274,15 @@ func (b *segmentedOpenAIBody) copyPart(p []byte) bool {
 }
 
 func (v *openAIRequestView) segmentBody() *segmentedOpenAIBody {
-	if !v.HasPatches() || !v.segmentEditsAllowed() || !v.canBatchPatches() {
+	if !v.HasPatches() || !v.segmentEditsAllowed() {
 		return nil
 	}
 	start, length := v.Input.Index, len(v.Input.Raw)
 	if start <= 0 || length <= segmentMaxEnvelope || start > len(v.body)-length {
 		return nil
 	}
-	doc := ojson.NewDoc(v.body)
-	for _, patch := range v.patches {
-		if err := doc.Set(patch.path, patch.value); err != nil {
-			return nil
-		}
-	}
-	if doc.Len()-length > segmentMaxEnvelope {
+	doc := v.patchDocument()
+	if doc == nil || doc.Len()-length > segmentMaxEnvelope {
 		return nil
 	}
 	b := &segmentedOpenAIBody{source: v.body, input: v.body[start : start+length]}

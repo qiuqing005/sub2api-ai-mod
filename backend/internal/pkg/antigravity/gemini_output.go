@@ -143,7 +143,7 @@ func (o *GeminiOutput) observeFrame(v gjson.Result) {
 }
 
 func (o *GeminiOutput) observeMetadata(v gjson.Result) {
-	if v.Get("error").IsObject() {
+	if v.Get("error").IsObject() || v.Get("type").Str == "error" {
 		o.Error = true
 	}
 	if field(v, "totalTokens", "total_tokens").Exists() {

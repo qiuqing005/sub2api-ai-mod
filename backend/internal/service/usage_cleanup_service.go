@@ -19,7 +19,8 @@ import (
 )
 
 const (
-	usageCleanupWorkerName = "usage_cleanup_worker"
+	usageCleanupWorkerName    = "usage_cleanup_worker"
+	usageCleanupFilterVersion = 1
 )
 
 // UsageCleanupService 负责创建与执行使用记录清理任务
@@ -140,6 +141,7 @@ func (s *UsageCleanupService) CreateTask(ctx context.Context, filters UsageClean
 		return nil, err
 	}
 
+	filters.FilterVersion = usageCleanupFilterVersion
 	task := &UsageCleanupTask{
 		Status:    UsageCleanupStatusPending,
 		Filters:   filters,
@@ -193,6 +195,39 @@ func (s *UsageCleanupService) executeTask(ctx context.Context, task *UsageCleanu
 
 	batchSize := s.batchSize()
 	deletedTotal := task.DeletedRows
+	// Each batch commits separately. A later cancel, error or timeout must not
+	// leave the dashboard counting rows the worker has already removed.
+	completed := false
+	defer func() {
+		if s.dashboard != nil && (completed || deletedTotal > 0) {
+			if err := s.dashboard.TriggerRecomputeRange(task.Filters.StartTime, task.Filters.EndTime); err != nil {
+				logger.LegacyPrintf("service.usage_cleanup", "[UsageCleanup] trigger dashboard recompute failed: task=%d err=%v", task.ID, err)
+			}
+		}
+	}()
+	// Legacy model filters targeted model, not the requested model displayed
+	// by the UI. Never apply both predicates over the life of one task.
+	switch task.Filters.FilterVersion {
+	case 0:
+		if task.Filters.Model != nil {
+			s.markTaskFailed(task.ID, deletedTotal, errors.New("legacy model filter changed; review the requested model and recreate the cleanup task"))
+			return
+		}
+	case usageCleanupFilterVersion:
+	default:
+		s.markTaskFailed(task.ID, deletedTotal, errors.New("unsupported cleanup filter version; review filters and recreate the task"))
+		return
+	}
+	// Old tasks stored midnight + 24h - 1ns without a zone name. Across a DST
+	// transition their intended midnight cannot be recovered from the offset.
+	end := task.Filters.EndTime
+	if task.Filters.FilterVersion == 0 && end.Nanosecond() == int(time.Second-1) {
+		if end.Hour() != 23 || end.Minute() != 59 || end.Second() != 59 {
+			s.markTaskFailed(task.ID, deletedTotal, errors.New("ambiguous legacy cleanup date; recreate the task in the original time zone"))
+			return
+		}
+		task.Filters.EndTime = end.Add(time.Nanosecond)
+	}
 	start := time.Now()
 	logger.LegacyPrintf("service.usage_cleanup", "[UsageCleanup] task started: task=%d batch_size=%d deleted_rows=%d %s", task.ID, batchSize, deletedTotal, describeUsageCleanupFilters(task.Filters))
 	var batchNum int
@@ -239,20 +274,13 @@ func (s *UsageCleanupService) executeTask(ctx context.Context, task *UsageCleanu
 		}
 	}
 
+	completed = true
 	updateCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	if err := s.repo.MarkTaskSucceeded(updateCtx, task.ID, deletedTotal); err != nil {
 		logger.LegacyPrintf("service.usage_cleanup", "[UsageCleanup] update task succeeded failed: task=%d err=%v", task.ID, err)
 	} else {
 		logger.LegacyPrintf("service.usage_cleanup", "[UsageCleanup] task succeeded: task=%d deleted_rows=%d duration=%s", task.ID, deletedTotal, time.Since(start))
-	}
-
-	if s.dashboard != nil {
-		if err := s.dashboard.TriggerRecomputeRange(task.Filters.StartTime, task.Filters.EndTime); err != nil {
-			logger.LegacyPrintf("service.usage_cleanup", "[UsageCleanup] trigger dashboard recompute failed: task=%d err=%v", task.ID, err)
-		} else {
-			logger.LegacyPrintf("service.usage_cleanup", "[UsageCleanup] trigger dashboard recompute: task=%d start=%s end=%s", task.ID, task.Filters.StartTime.UTC().Format(time.RFC3339), task.Filters.EndTime.UTC().Format(time.RFC3339))
-		}
 	}
 }
 
@@ -292,13 +320,12 @@ func (s *UsageCleanupService) validateFilters(filters UsageCleanupFilters) error
 	if filters.StartTime.IsZero() || filters.EndTime.IsZero() {
 		return infraerrors.BadRequest("USAGE_CLEANUP_MISSING_RANGE", "start_date and end_date are required")
 	}
-	if filters.EndTime.Before(filters.StartTime) {
+	if !filters.EndTime.After(filters.StartTime) {
 		return infraerrors.BadRequest("USAGE_CLEANUP_INVALID_RANGE", "end_date must be after start_date")
 	}
 	maxDays := s.maxRangeDays()
 	if maxDays > 0 {
-		delta := filters.EndTime.Sub(filters.StartTime)
-		if delta > time.Duration(maxDays)*24*time.Hour {
+		if filters.EndTime.After(filters.StartTime.AddDate(0, 0, maxDays)) {
 			return infraerrors.BadRequest("USAGE_CLEANUP_RANGE_TOO_LARGE", fmt.Sprintf("date range exceeds %d days", maxDays))
 		}
 	}

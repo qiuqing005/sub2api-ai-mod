@@ -2,6 +2,8 @@ package service
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"io"
 	"net/http"
@@ -214,28 +216,51 @@ func RetainStreamAuditBody(raw []byte, needPayloadHash bool) *StreamAuditBody {
 			}
 		}
 		defer streamBodyWorkers.Add(-1)
-		select {
-		case <-b.stop:
-			return
-		default:
-		}
 		if needPayloadHash {
-			b.payloadHash = HashUsageRequestPayload(b.raw)
+			h := sha256.New()
+			if !b.writeChunks(h) {
+				return
+			}
+			b.payloadHash = hex.EncodeToString(h.Sum(nil))
 		}
-		if disk {
+		if disk && !b.stopped() {
 			if file, err := sealedtemp.New(int64(b.size)); err == nil {
-				if _, err = file.Write(b.raw); err == nil && file.Finish() == nil {
+				if b.writeChunks(file) && file.Finish() == nil {
 					b.file, b.raw = file, nil
 					return
 				}
 				_ = file.Close()
 			}
 		}
-		if compress {
+		if compress && !b.stopped() {
 			b.compress()
 		}
 	})
 	return b
+}
+
+func (b *StreamAuditBody) stopped() bool {
+	select {
+	case <-b.stop:
+		return true
+	default:
+		return false
+	}
+}
+
+// Bytes and PayloadHash also stop the worker. Only publish complete results;
+// an interrupted pass must leave the immutable original available to both.
+func (b *StreamAuditBody) writeChunks(w io.Writer) bool {
+	for start := 0; start < len(b.raw); start += streamWindow {
+		if b.stopped() {
+			return false
+		}
+		part := b.raw[start:min(start+streamWindow, len(b.raw))]
+		if n, err := w.Write(part); err != nil || n != len(part) {
+			return false
+		}
+	}
+	return !b.stopped()
 }
 
 func (b *StreamAuditBody) waitForOffload() bool {
@@ -297,6 +322,9 @@ func (b *StreamAuditBody) compress() {
 	packed := make([][]byte, 0, (b.size+streamWindow-1)/streamWindow)
 	var total int
 	for start := 0; start < b.size; start += streamWindow {
+		if b.stopped() {
+			return
+		}
 		end := min(start+streamWindow, b.size)
 		scratch.frame = scratch.enc.EncodeAll(b.raw[start:end], scratch.frame[:0])
 		total += len(scratch.frame)
@@ -305,7 +333,9 @@ func (b *StreamAuditBody) compress() {
 		}
 		packed = append(packed, bytes.Clone(scratch.frame))
 	}
-	b.packed, b.raw = packed, nil
+	if !b.stopped() {
+		b.packed, b.raw = packed, nil
+	}
 }
 
 func (b *StreamAuditBody) Bytes() ([]byte, error) {

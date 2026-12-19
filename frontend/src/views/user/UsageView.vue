@@ -197,21 +197,31 @@
           </div>
         </div>
 
+      <div v-if="activeTab === 'usage' ? logsFailed : errorListFailed" role="alert"
+        class="flex flex-wrap items-center justify-center gap-3 p-6 text-sm text-red-600 dark:text-red-400">
+        {{ t(activeTab === 'usage' ? 'usage.failedToLoad' : 'usage.errors.failedToLoad') }}
+        <button type="button" class="btn btn-secondary" data-testid="usage-retry"
+          @click="activeTab === 'usage' ? loadLogs() : loadErrors()">
+          <Icon name="refresh" size="sm" />{{ t('common.retry') }}
+        </button>
+      </div>
       <template v-if="activeTab === 'usage'">
         <InflightUsagePanel v-if="appStore.cachedPublicSettings?.usage_inflight_enabled !== false" :filters="normalizedFilters" />
-        <UsageTable
-          flat
-          :data="usageLogs"
-          :loading="loading"
-          :columns="visibleColumns"
-          :server-side-sort="true"
-          :show-account-billing="false"
-          :show-upstream-endpoint="false"
-          default-sort-key="created_at"
-          default-sort-order="desc"
-          @sort="handleSort"
-          @ipGeoBatchFailed="handleIpGeoBatchFailed"
-        />
+        <div v-show="!logsFailed">
+          <UsageTable
+            flat
+            :data="usageLogs"
+            :loading="loading"
+            :columns="visibleColumns"
+            :server-side-sort="true"
+            :show-account-billing="false"
+            :show-upstream-endpoint="false"
+            default-sort-key="created_at"
+            default-sort-order="desc"
+            @sort="handleSort"
+            @ipGeoBatchFailed="handleIpGeoBatchFailed"
+          />
+        </div>
 
         <Pagination
           v-if="pagination.total > 0"
@@ -222,19 +232,20 @@
           @update:pageSize="handlePageSizeChange"
         />
       </template>
-      <UserErrorRequestsTable
-        v-else-if="errorViewEnabled"
-        :rows="errorRows"
-        :total="errorTotal"
-        :loading="errorLoading"
-        :page="errorPage"
-        :page-size="errorPageSize"
-        :visible-column-keys="errVisibleColumnKeys"
-        @sort="onErrorSort"
-        @update:page="onErrorPage"
-        @update:pageSize="onErrorPageSize"
-        @ipGeoBatchFailed="handleIpGeoBatchFailed"
-      />
+      <div v-else-if="errorViewEnabled" v-show="!errorListFailed">
+        <UserErrorRequestsTable
+          :rows="errorRows"
+          :total="errorTotal"
+          :loading="errorLoading"
+          :page="errorPage"
+          :page-size="errorPageSize"
+          :visible-column-keys="errVisibleColumnKeys"
+          @sort="onErrorSort"
+          @update:page="onErrorPage"
+          @update:pageSize="onErrorPageSize"
+          @ipGeoBatchFailed="handleIpGeoBatchFailed"
+        />
+      </div>
       </div>
     </div>
   </AppLayout>
@@ -300,12 +311,14 @@ const upstreamEndpointStats = ref<EndpointStat[]>([])
 const endpointPathStats = ref<EndpointStat[]>([])
 
 const loading = ref(false)
+const logsFailed = ref(false)
 const chartsLoading = ref(false)
 const modelStatsLoading = ref(false)
 const endpointStatsLoading = ref(false)
 const exporting = ref(false)
 const errorRows = ref<UserErrorRequest[]>([])
 const errorLoading = ref(false)
+const errorListFailed = ref(false)
 const errorPage = ref(1)
 const errorPageSize = ref(20)
 const errorSortBy = ref('created_at')
@@ -351,11 +364,6 @@ const errorStatusOptions = computed<SelectOption[]>(() => [
   ...COMMON_ERROR_STATUS_CODES.map((c) => ({ value: c, label: String(c) })),
 ])
 
-const applyErrorFilters = () => {
-  errorPage.value = 1
-  void loadErrors()
-}
-
 let abortController: AbortController | null = null
 let chartReqSeq = 0
 let statsReqSeq = 0
@@ -399,6 +407,7 @@ function changeRequestID(event: Event) {
   if (filters.value.request_id === value) return
   filters.value.request_id = value
   pagination.page = 1
+  clearLogs()
   void loadLogs()
 }
 const errorViewEnabled = computed(() => appStore.cachedPublicSettings?.allow_user_view_error_requests ?? false)
@@ -498,11 +507,17 @@ const buildUsageListParams = (page: number, pageSize: number): UsageQueryParams 
   sort_order: sortState.sort_order,
 })
 
+const clearLogs = () => {
+  usageLogs.value = []
+  pagination.total = 0
+}
+
 const loadLogs = async () => {
   abortController?.abort()
   const controller = new AbortController()
   abortController = controller
   loading.value = true
+  logsFailed.value = false
   try {
     const res = await usageAPI.query(buildUsageListParams(pagination.page, pagination.page_size), {
       signal: controller.signal,
@@ -512,9 +527,10 @@ const loadLogs = async () => {
       pagination.total = res.total
     }
   } catch (error: any) {
-    if (error?.name !== 'AbortError' && error?.code !== 'ERR_CANCELED') {
-      appStore.showError(t('usage.failedToLoad'))
-    }
+    if (controller.signal.aborted || error?.name === 'AbortError' || error?.code === 'ERR_CANCELED') return
+    clearLogs()
+    logsFailed.value = true
+    if (activeTab.value === 'usage') appStore.showError(t('usage.failedToLoad'))
   } finally {
     if (abortController === controller) loading.value = false
   }
@@ -600,11 +616,16 @@ const refreshModelOptions = (models: ModelStat[]) => {
 
 const applyFilters = () => {
   pagination.page = 1
+  clearLogs()
+  inboundEndpointStats.value = []
+  requestedModelStats.value = []
+  trendData.value = []
+  groupStats.value = []
   void loadLogs()
   void loadStats()
   void loadModelStats()
   void loadChartData()
-  resetErrorRows()
+  applyErrorFilters()
 }
 
 const refreshData = () => {
@@ -629,11 +650,10 @@ const resetFilters = () => {
     billing_mode: null,
   }
   granularity.value = getGranularityForRange(range.start, range.end)
-  applyFilters()
   if (activeTab.value === 'errors') {
     errorFilter.value = { model: '', category: '', api_key_id: null, status_code: null, has_retries: null }
-    applyErrorFilters()
   }
+  applyFilters()
 }
 
 const onDateRangeChange = (range: { startDate: string; endDate: string; preset: string | null }) => {
@@ -705,24 +725,36 @@ const queryExportPage = async (params: UsageQueryParams) => {
 
 const exportToCSV = async (format: 'csv' | 'xlsx' = 'csv') => {
   if (exporting.value) return
-  if (pagination.total === 0) {
-    appStore.showWarning(t('usage.noDataToExport'))
-    return
-  }
   exporting.value = true
   appStore.showInfo(t('usage.preparingExport'))
   try {
-    const allLogs: UsageLog[] = []
     const exportParams = buildUsageListParams(1, EXPORT_PAGE_SIZE)
-    const totalPages = Math.ceil(pagination.total / EXPORT_PAGE_SIZE)
-    for (let page = 1; page <= totalPages; page++) {
-      const response = await queryExportPage({ ...exportParams, page })
-      allLogs.push(...response.items)
-    }
-    if (allLogs.length === 0) {
+    // The visible list may still belong to a previous filter or be loading.
+    const first = await queryExportPage(exportParams)
+    if (first.total === 0 && first.items.length === 0) {
       appStore.showWarning(t('usage.noDataToExport'))
       return
     }
+    const pageSize = first.page_size ?? EXPORT_PAGE_SIZE
+    const totalPages = first.pages ?? Math.ceil(first.total / pageSize)
+    if (!Number.isSafeInteger(first.total) || first.total < 1 || !Number.isSafeInteger(pageSize) || pageSize < 1 ||
+      !Number.isSafeInteger(totalPages) || totalPages < 1 || totalPages > first.total) {
+      throw new Error('Invalid usage export pagination')
+    }
+    const allLogs: UsageLog[] = []
+    const seenIds = new Set<number>()
+    for (let page = 1; page <= totalPages; page++) {
+      const response = page === 1 ? first : await queryExportPage({ ...exportParams, page, page_size: pageSize })
+      if ((response.page != null && response.page !== page) || response.total !== first.total || !response.items.length) {
+        throw new Error('Inconsistent usage export page')
+      }
+      for (const log of response.items) {
+        if (seenIds.has(log.id)) throw new Error('Duplicate usage export ID')
+        seenIds.add(log.id)
+        allLogs.push(log)
+      }
+    }
+    if (allLogs.length !== first.total) throw new Error('Incomplete usage export')
     const headers = [
       'Time',
       'API Key Name',
@@ -929,20 +961,22 @@ const loadFilterOptions = async () => {
   }
 }
 
-const resetErrorRows = () => {
+const applyErrorFilters = () => {
   errorPage.value = 1
+  errorListFailed.value = false
+  errorRows.value = []
+  errorTotal.value = 0
   if (activeTab.value === 'errors') {
     void loadErrors()
   } else {
     ++errorReqSeq
     errorLoading.value = false
-    errorRows.value = []
-    errorTotal.value = 0
   }
 }
 
 const loadErrors = async () => {
   const seq = ++errorReqSeq
+  errorListFailed.value = false
   errorLoading.value = true
   try {
     const resp = await usageAPI.listMyErrorRequests({
@@ -963,6 +997,7 @@ const loadErrors = async () => {
     errorTotal.value = resp.total
   } catch (error) {
     if (seq !== errorReqSeq) return
+    errorListFailed.value = true
     errorRows.value = []
     errorTotal.value = 0
     console.error('[UsageView] loadErrors failed:', error)

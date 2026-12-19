@@ -45,8 +45,7 @@ type tokenRefreshRegistration struct {
 
 // GrokOAuthRefreshMutationRepository protects background refresh failure
 // mutations with the exact credential document used by the upstream attempt.
-// This contract is intentionally Grok-only; existing provider behavior remains
-// unchanged.
+// Kept for Grok repositories that predate OAuthRefreshFailureRepository.
 type GrokOAuthRefreshMutationRepository interface {
 	SetGrokOAuthRefreshErrorIfCredentialsUnchanged(ctx context.Context, id int64, expectedCredentials map[string]any, expectedProxyID *int64, errorMsg string) (bool, error)
 	SetGrokOAuthRefreshTempUnschedulableIfCredentialsUnchanged(ctx context.Context, id int64, expectedCredentials map[string]any, expectedProxyID *int64, until time.Time, reason string) (bool, error)
@@ -302,6 +301,7 @@ type providerRefreshAttemptGate interface {
 type rateLimitedOAuthRefreshExecutor struct {
 	OAuthRefreshExecutor
 	acquireRate func(context.Context) (func(), error)
+	started     bool
 }
 
 func (e *rateLimitedOAuthRefreshExecutor) Refresh(ctx context.Context, account *Account) (map[string]any, error) {
@@ -316,7 +316,10 @@ func (e *rateLimitedOAuthRefreshExecutor) Refresh(ctx context.Context, account *
 			return nil, err
 		}
 	}
-	defer release()
+	if release != nil {
+		defer release()
+	}
+	e.started = true
 	return e.OAuthRefreshExecutor.Refresh(ctx, account)
 }
 
@@ -866,22 +869,21 @@ func (s *TokenRefreshService) refreshWithRetryWithRateGate(
 		var err error
 		shortCircuit := false
 		credentialsPersisted := false
+		var attemptedAccount *Account
+		var failedAttempt *Account
 
 		// 优先使用统一 API（带分布式锁 + DB 重读保护）
 		if s.refreshAPI != nil && executor != nil {
-			actualExecutor := executor
-			if acquireRate != nil {
-				actualExecutor = &rateLimitedOAuthRefreshExecutor{
-					OAuthRefreshExecutor: executor,
-					acquireRate:          acquireRate,
-				}
-			}
+			actualExecutor := &rateLimitedOAuthRefreshExecutor{OAuthRefreshExecutor: executor, acquireRate: acquireRate}
 			result, refreshErr := s.refreshAPI.RefreshIfNeeded(attemptCtx, account, actualExecutor, refreshWindow)
 			if result != nil && result.Account != nil {
 				account = result.Account
 			}
 			if refreshErr != nil {
 				err = refreshErr
+				if actualExecutor.started && result != nil {
+					failedAttempt = result.Account
+				}
 			} else if result.LockHeld {
 				// 锁被其他 worker 持有，由调用侧策略决定如何计数
 				err = s.refreshPolicy.handleLockHeld()
@@ -891,18 +893,21 @@ func (s *TokenRefreshService) refreshWithRetryWithRateGate(
 				err = s.refreshPolicy.handleAlreadyRefreshed()
 				shortCircuit = true
 			} else {
-				credentialsPersisted = result.NewCredentials != nil
-				_ = result.NewCredentials // 统一 API 已设置 _token_version 并更新 DB，无需重复操作
+				attemptedAccount, newCredentials = result.attempted, result.NewCredentials
+				credentialsPersisted = newCredentials != nil
 			}
 		} else {
 			// 降级：直接调用 refresher（兼容旧路径）
-			attemptedAccount := snapshotOAuthRefreshAccount(account)
+			attemptedAccount = snapshotOAuthRefreshAccount(account)
 			releaseRate := func() {}
 			if acquireRate != nil {
 				releaseRate, err = acquireRate(attemptCtx)
 			}
 			if err == nil {
 				newCredentials, err = refresher.Refresh(attemptCtx, account)
+				if err != nil || attemptCtx.Err() != nil {
+					failedAttempt = attemptedAccount
+				}
 			}
 			if releaseRate != nil {
 				releaseRate()
@@ -910,7 +915,8 @@ func (s *TokenRefreshService) refreshWithRetryWithRateGate(
 			attemptTimedOut := errors.Is(attemptCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil
 			if err == nil && hasOpenAIRefreshCredentials(attemptedAccount, newCredentials) {
 				var durableAccount *Account
-				durableAccount, credentialsPersisted, err = persistOpenAIRefreshCredentials(attemptCtx, s.accountRepo, attemptedAccount, newCredentials)
+				durableAccount, newCredentials, err = persistOpenAIRefreshCredentials(attemptCtx, s.accountRepo, attemptedAccount, newCredentials)
+				credentialsPersisted = newCredentials != nil
 				if err == nil {
 					account = durableAccount
 					if !credentialsPersisted {
@@ -961,6 +967,9 @@ func (s *TokenRefreshService) refreshWithRetryWithRateGate(
 				s.postRefreshStateSyncWithCleanup(ctx, account)
 				return nil
 			}
+			if credentialsPersisted {
+				s.clearOAuthRefreshCooldown(ctx, account, attemptedAccount, newCredentials)
+			}
 			s.postRefreshActions(ctx, account)
 			return nil
 		}
@@ -980,6 +989,12 @@ func (s *TokenRefreshService) refreshWithRetryWithRateGate(
 		if errors.As(err, &stateUnavailableErr) {
 			return &providerCycleContainmentRefreshError{err: err}
 		}
+		// Lock/rate admission and local persistence failures are not evidence
+		// against the candidate or a previous attempt's credentials.
+		if failedAttempt == nil {
+			return err
+		}
+		account = failedAttempt
 		if isAmbiguousGrokEntitlementRefreshError(account, err) {
 			// The current Grok client labels every token-endpoint 403 as an
 			// entitlement denial. Without explicit entitlement evidence, contain
@@ -998,51 +1013,13 @@ func (s *TokenRefreshService) refreshWithRetryWithRateGate(
 		// 不可重试错误（invalid_grant/invalid_client 等）直接标记 error 状态并返回
 		if isNonRetryableRefreshError(err) {
 			errorMsg := "Token refresh failed (non-retryable): " + logredact.RedactText(err.Error())
-			isGrokOAuth := account.IsGrokOAuth()
-			if !isGrokOAuth {
-				s.notifyAccountSchedulingBlocked(account, time.Time{}, "token_refresh_non_retryable")
+			if setErr := persistOAuthRefreshFailure(ctx, s.accountRepo, account, nil, errorMsg); setErr != nil {
+				return setErr
 			}
+			s.notifyAccountSchedulingBlocked(account, time.Time{}, "token_refresh_non_retryable")
 			s.clearAntigravityForceTokenRefresh(ctx, account, "non_retryable")
-			persistentlyBlocked := false
-			var setErr error
-			if isGrokOAuth {
-				conditionalRepo, ok := s.accountRepo.(GrokOAuthRefreshMutationRepository)
-				if !ok {
-					return &providerConfigurationRefreshError{
-						err: errors.New("grok OAuth conditional refresh mutation repository is not configured"),
-					}
-				} else {
-					persistentlyBlocked, setErr = conditionalRepo.SetGrokOAuthRefreshErrorIfCredentialsUnchanged(
-						ctx,
-						account.ID,
-						account.Credentials,
-						account.ProxyID,
-						errorMsg,
-					)
-					if setErr == nil && !persistentlyBlocked {
-						slog.Info("token_refresh.grok_error_status_skipped_stale_credentials", "account_id", account.ID)
-						return errRefreshSkipped
-					}
-				}
-			} else {
-				setErr = s.accountRepo.SetError(ctx, account.ID, errorMsg)
-				persistentlyBlocked = setErr == nil
-			}
-			if setErr != nil {
-				slog.Error("token_refresh.set_error_status_failed",
-					"account_id", account.ID,
-					"error", setErr,
-				)
-				if isGrokOAuth {
-					return &providerCycleContainmentRefreshError{
-						err: fmt.Errorf("failed to conditionally persist Grok OAuth refresh failure: %w", setErr),
-					}
-				}
-			} else if isGrokOAuth && persistentlyBlocked {
-				s.notifyAccountSchedulingBlocked(account, time.Time{}, "token_refresh_non_retryable")
-			}
 			cacheInvalidationFailed := false
-			if account.Type == AccountTypeOAuth && (!isGrokOAuth || persistentlyBlocked) {
+			if account.Type == AccountTypeOAuth {
 				if s.cacheInvalidator == nil {
 					cacheInvalidationFailed = true
 				} else if invalidateErr := s.cacheInvalidator.InvalidateToken(ctx, account); invalidateErr != nil {
@@ -1055,7 +1032,7 @@ func (s *TokenRefreshService) refreshWithRetryWithRateGate(
 			}
 			return &accountPermanentRefreshError{
 				err:                     err,
-				persistentlyBlocked:     persistentlyBlocked,
+				persistentlyBlocked:     true,
 				cacheInvalidationFailed: cacheInvalidationFailed,
 			}
 		}
@@ -1100,55 +1077,11 @@ func (s *TokenRefreshService) refreshWithRetryWithRateGate(
 	if lastErr != nil {
 		reason += ": " + logredact.RedactText(lastErr.Error())
 	}
-	if account.IsGrokOAuth() {
-		conditionalRepo, ok := s.accountRepo.(GrokOAuthRefreshMutationRepository)
-		if !ok {
-			return &providerConfigurationRefreshError{
-				err: errors.New("grok OAuth conditional refresh mutation repository is not configured"),
-			}
-		}
-		applied, setErr := conditionalRepo.SetGrokOAuthRefreshTempUnschedulableIfCredentialsUnchanged(
-			ctx,
-			account.ID,
-			account.Credentials,
-			account.ProxyID,
-			until,
-			reason,
-		)
-		if setErr != nil {
-			slog.Warn("token_refresh.set_temp_unschedulable_failed",
-				"account_id", account.ID,
-				"error", setErr,
-			)
-			return &providerCycleContainmentRefreshError{
-				err: fmt.Errorf("failed to conditionally persist Grok OAuth refresh cooldown: %w", setErr),
-			}
-		} else if !applied {
-			slog.Info("token_refresh.grok_temp_unschedulable_skipped_stale_credentials", "account_id", account.ID)
-			return errRefreshSkipped
-		} else {
-			s.notifyAccountSchedulingBlocked(account, until, "token_refresh_retry_exhausted")
-			slog.Info("token_refresh.temp_unschedulable_set",
-				"account_id", account.ID,
-				"until", until.Format(time.RFC3339),
-			)
-		}
-		return lastErr
+	if setErr := persistOAuthRefreshFailure(ctx, s.accountRepo, account, &until, reason); setErr != nil {
+		return setErr
 	}
-
 	s.notifyAccountSchedulingBlocked(account, until, "token_refresh_retry_exhausted")
-	if setErr := s.accountRepo.SetTempUnschedulable(ctx, account.ID, until, reason); setErr != nil {
-		slog.Warn("token_refresh.set_temp_unschedulable_failed",
-			"account_id", account.ID,
-			"error", setErr,
-		)
-	} else {
-		slog.Info("token_refresh.temp_unschedulable_set",
-			"account_id", account.ID,
-			"until", until.Format(time.RFC3339),
-		)
-	}
-
+	slog.Info("token_refresh.temp_unschedulable_set", "account_id", account.ID, "until", until.Format(time.RFC3339))
 	return lastErr
 }
 
@@ -1169,6 +1102,70 @@ func (s *TokenRefreshService) retryBackoff(accountID int64, attempt int) time.Du
 	return min(backoff, maxTokenRefreshRetryBackoff)
 }
 
+func isOAuthRefreshCooldown(reason string) bool {
+	reason = strings.TrimSpace(reason)
+	return strings.HasPrefix(reason, "OAuth 401:") ||
+		strings.HasPrefix(reason, "Authentication failed (401):") ||
+		strings.HasPrefix(reason, "token refresh retry exhausted:") ||
+		strings.HasPrefix(reason, "token refresh failed on request path:") ||
+		wasTempUnschedByStatusCode(reason, 401)
+}
+
+type oauthRefreshCooldownCache interface {
+	DeleteOAuthRefreshCooldownIfUnchanged(ctx context.Context, id int64, until time.Time, reason string) error
+}
+
+func (s *TokenRefreshService) clearOAuthRefreshCooldown(ctx context.Context, account, attempted *Account, saved map[string]any) {
+	if attempted == nil || !attempted.IsOAuth() || attempted.TempUnschedulableUntil == nil ||
+		!attempted.TempUnschedulableUntil.After(time.Now()) || !isOAuthRefreshCooldown(attempted.TempUnschedulableReason) {
+		return
+	}
+	repo, ok := s.accountRepo.(OAuthRefreshCooldownRepository)
+	if !ok || account == nil || account.ID != attempted.ID || account.TempUnschedulableUntil == nil ||
+		!account.TempUnschedulableUntil.Equal(*attempted.TempUnschedulableUntil) ||
+		account.TempUnschedulableReason != attempted.TempUnschedulableReason {
+		return
+	}
+	// A durable reread can already contain a newer 401 or a reauthorization.
+	// Match only the original cooldown and proxy with our own saved credentials.
+	expected := *attempted
+	expected.Credentials = saved
+	if strings.TrimSpace(expected.GetCredential("access_token")) == "" {
+		return
+	}
+	until, reason := *expected.TempUnschedulableUntil, expected.TempUnschedulableReason
+	// The SQL write and scheduler propagation can race a second runtime block.
+	gateway, _ := s.runtimeBlocker.(*OpenAIGatewayService)
+	block := gateway.peekOpenAIAccountRuntimeBlock(account)
+	applied, err := repo.ClearOAuthRefreshCooldownIfUnchanged(ctx, &expected)
+	if err != nil {
+		slog.Warn("token_refresh.clear_temp_unschedulable_failed", "account_id", account.ID, "error", err)
+		return
+	}
+	if !applied {
+		return
+	}
+	account.TempUnschedulableUntil = nil
+	account.TempUnschedulableReason = ""
+	if !accountPersistedSchedulingCooldownActive(account) {
+		if gateway == nil {
+			s.notifyAccountSchedulingBlockCleared(account.ID)
+		} else if block.until.Truncate(time.Microsecond).Equal(until.Truncate(time.Microsecond)) {
+			gateway.clearOpenAIAccountRuntimeBlockIfUnchanged(account.ID, block)
+		}
+	}
+	if s.tempUnschedCache != nil {
+		if cache, ok := s.tempUnschedCache.(oauthRefreshCooldownCache); ok {
+			err = cache.DeleteOAuthRefreshCooldownIfUnchanged(ctx, account.ID, until, reason)
+		} else {
+			err = s.tempUnschedCache.DeleteTempUnsched(ctx, account.ID)
+		}
+		if err != nil {
+			slog.Warn("token_refresh.clear_temp_unsched_cache_failed", "account_id", account.ID, "error", err)
+		}
+	}
+}
+
 // postRefreshActions 刷新成功后的后续动作（清除错误状态、缓存失效、调度器同步等）
 func (s *TokenRefreshService) postRefreshActions(ctx context.Context, account *Account) {
 	s.clearAntigravityForceTokenRefresh(ctx, account, "success")
@@ -1185,27 +1182,6 @@ func (s *TokenRefreshService) postRefreshActions(ctx context.Context, account *A
 		} else {
 			slog.Info("token_refresh.cleared_missing_project_id_error", "account_id", account.ID)
 			s.notifyAccountSchedulingBlockCleared(account.ID)
-		}
-	}
-	// 刷新成功后清除临时不可调度状态（处理 OAuth 401 恢复场景）
-	if account.TempUnschedulableUntil != nil && time.Now().Before(*account.TempUnschedulableUntil) {
-		if clearErr := s.accountRepo.ClearTempUnschedulable(ctx, account.ID); clearErr != nil {
-			slog.Warn("token_refresh.clear_temp_unschedulable_failed",
-				"account_id", account.ID,
-				"error", clearErr,
-			)
-		} else {
-			slog.Info("token_refresh.cleared_temp_unschedulable", "account_id", account.ID)
-			s.notifyAccountSchedulingBlockCleared(account.ID)
-		}
-		// 同步清除 Redis 缓存，避免调度器读到过期的临时不可调度状态
-		if s.tempUnschedCache != nil {
-			if clearErr := s.tempUnschedCache.DeleteTempUnsched(ctx, account.ID); clearErr != nil {
-				slog.Warn("token_refresh.clear_temp_unsched_cache_failed",
-					"account_id", account.ID,
-					"error", clearErr,
-				)
-			}
 		}
 	}
 	s.postRefreshStateSync(ctx, account)
@@ -1243,6 +1219,16 @@ func (s *TokenRefreshService) postRefreshStateSync(ctx context.Context, account 
 	}
 	// 同步更新调度器缓存，确保调度获取的 Account 对象包含最新的 credentials
 	if s.schedulerCache != nil {
+		// A new cooldown may have replaced the attempted one during refresh.
+		// Never republish the pre-CAS snapshot over a concurrent scheduler edit.
+		if _, conditional := s.accountRepo.(OAuthRefreshCooldownRepository); conditional {
+			current, err := s.accountRepo.GetByID(ctx, account.ID)
+			if err != nil || current == nil || current.ID != account.ID {
+				slog.Warn("token_refresh.scheduler_snapshot_unavailable", "account_id", account.ID, "error", err)
+				return
+			}
+			account = current
+		}
 		if err := s.schedulerCache.SetAccount(ctx, account); err != nil {
 			slog.Warn("token_refresh.sync_scheduler_cache_failed",
 				"account_id", account.ID,

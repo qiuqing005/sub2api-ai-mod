@@ -39,6 +39,42 @@ type OpenAIOAuthRefreshSuccessRepository interface {
 	UpdateOpenAIOAuthCredentialsIfUnchanged(ctx context.Context, id int64, expectedCredentials map[string]any, expectedProxyID *int64, credentials map[string]any) (bool, error)
 }
 
+// A nil until denotes a permanent rejection. Implementations must compare the
+// attempted credentials and proxy and emit the scheduler event in the same write.
+type OAuthRefreshFailureRepository interface {
+	SetOAuthRefreshFailureIfUnchanged(ctx context.Context, attempted *Account, until *time.Time, reason string) (bool, error)
+}
+
+type OAuthRefreshCooldownRepository interface {
+	ClearOAuthRefreshCooldownIfUnchanged(ctx context.Context, expected *Account) (bool, error)
+}
+
+func persistOAuthRefreshFailure(ctx context.Context, repo AccountRepository, attempted *Account, until *time.Time, reason string) error {
+	if attempted == nil || !attempted.IsOAuth() || attempted.IsCredentialShadow() {
+		return errRefreshSkipped
+	}
+	var applied bool
+	var err error
+	if conditional, ok := repo.(OAuthRefreshFailureRepository); ok {
+		applied, err = conditional.SetOAuthRefreshFailureIfUnchanged(ctx, attempted, until, reason)
+	} else if grok, ok := repo.(GrokOAuthRefreshMutationRepository); ok && attempted.IsGrokOAuth() {
+		if until == nil {
+			applied, err = grok.SetGrokOAuthRefreshErrorIfCredentialsUnchanged(ctx, attempted.ID, attempted.Credentials, attempted.ProxyID, reason)
+		} else {
+			applied, err = grok.SetGrokOAuthRefreshTempUnschedulableIfCredentialsUnchanged(ctx, attempted.ID, attempted.Credentials, attempted.ProxyID, *until, reason)
+		}
+	} else {
+		return &providerConfigurationRefreshError{err: errors.New("OAuth conditional refresh mutation repository is not configured")}
+	}
+	if err != nil {
+		return &providerCycleContainmentRefreshError{err: fmt.Errorf("persist OAuth refresh failure: %w", err)}
+	}
+	if !applied {
+		return errRefreshSkipped
+	}
+	return nil
+}
+
 const (
 	defaultRefreshLockTTL                   = 60 * time.Second
 	defaultRefreshLockReleaseTimeout        = 2 * time.Second
@@ -115,6 +151,7 @@ type OAuthRefreshResult struct {
 	NewCredentials map[string]any // 刷新后的 credentials（nil 表示未刷新）
 	Account        *Account       // 成功时为最新 account；刷新错误时为实际尝试的凭据快照
 	LockHeld       bool           // 锁被其他 worker 持有（未执行刷新）
+	attempted      *Account       // 锁内实际刷新前的快照，限定成功后可清理的冷却
 }
 
 func snapshotOAuthRefreshAccount(account *Account) *Account {
@@ -122,12 +159,35 @@ func snapshotOAuthRefreshAccount(account *Account) *Account {
 		return nil
 	}
 	snapshot := *account
-	snapshot.Credentials = shallowCopyMap(account.Credentials)
-	if account.ProxyID != nil {
-		proxyID := *account.ProxyID
-		snapshot.ProxyID = &proxyID
-	}
+	snapshot.Credentials = cloneOAuthCredentialMap(account.Credentials)
+	snapshot.ProxyID = cloneAccountValuePointer(account.ProxyID)
+	snapshot.Proxy = cloneAccountValuePointer(account.Proxy)
+	snapshot.TempUnschedulableUntil = cloneTimePtr(account.TempUnschedulableUntil)
 	return &snapshot
+}
+
+// Freeze the whole JSON document without converting integer token versions to float64.
+func cloneOAuthCredentialMap(src map[string]any) map[string]any {
+	out := make(map[string]any, len(src))
+	for key, value := range src {
+		out[key] = cloneOAuthCredentialValue(value)
+	}
+	return out
+}
+
+func cloneOAuthCredentialValue(value any) any {
+	switch v := value.(type) {
+	case map[string]any:
+		return cloneOAuthCredentialMap(v)
+	case []any:
+		items := make([]any, len(v))
+		for i, item := range v {
+			items[i] = cloneOAuthCredentialValue(item)
+		}
+		return items
+	default:
+		return value
+	}
 }
 
 // OAuthRefreshAPI 统一的 OAuth Token 刷新入口
@@ -278,8 +338,8 @@ func (api *OAuthRefreshAPI) RefreshIfNeeded(
 	if refreshErr == nil && hasOpenAIRefreshCredentials(attemptedAccount, newCredentials) {
 		// The upstream rotation is irreversible. Cancellation of optional
 		// enrichment must not discard its result or cause an old-token retry.
-		durableAccount, applied, persistErr := persistOpenAIRefreshCredentials(ctx, api.accountRepo, attemptedAccount, newCredentials)
-		if applied && api.tokenCache != nil {
+		durableAccount, saved, persistErr := persistOpenAIRefreshCredentials(ctx, api.accountRepo, attemptedAccount, newCredentials)
+		if saved != nil && api.tokenCache != nil {
 			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), defaultRefreshPostPersistCleanupTimeout)
 			defer cancel()
 			if err := api.tokenCache.DeleteAccessToken(cleanupCtx, cacheKey); err != nil {
@@ -289,22 +349,23 @@ func (api *OAuthRefreshAPI) RefreshIfNeeded(
 		if persistErr != nil {
 			return nil, persistErr
 		}
-		result := &OAuthRefreshResult{Refreshed: applied, Account: durableAccount}
-		if applied {
-			result.NewCredentials = newCredentials
-		}
-		return result, nil
+		return &OAuthRefreshResult{
+			Refreshed: saved != nil, Account: durableAccount, NewCredentials: saved, attempted: attemptedAccount,
+		}, nil
 	}
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		// A provider implementation may ignore cancellation and return late
 		// credentials. Never persist them after the attempt/cycle boundary.
+		if refreshErr != nil {
+			return &OAuthRefreshResult{Account: attemptedAccount}, ctxErr
+		}
 		return nil, ctxErr
 	}
 	if refreshErr != nil {
 		// 竞争恢复：invalid_grant 可能是另一个 worker 已消费了旧 refresh_token
 		// 重新读取 DB，如果 refresh_token 已更新则说明是竞争，返回成功
 		if isInvalidGrantError(refreshErr) {
-			if recoveredAccount, recovered := api.tryRecoverFromRefreshRace(ctx, freshAccount); recovered {
+			if recoveredAccount, recovered := api.tryRecoverFromRefreshRace(ctx, attemptedAccount); recovered {
 				if requestPath && recoveredAccount.Platform == PlatformGrok {
 					if eligibilityErr := grokOAuthRequestAccountEligibilityError(recoveredAccount); eligibilityErr != nil {
 						return nil, withGrokCredentialFailureSnapshot(eligibilityErr, recoveredAccount)
@@ -408,6 +469,7 @@ func (api *OAuthRefreshAPI) RefreshIfNeeded(
 		Refreshed:      true,
 		NewCredentials: newCredentials,
 		Account:        freshAccount,
+		attempted:      attemptedAccount,
 	}, nil
 }
 
@@ -421,10 +483,12 @@ func hasOpenAIRefreshCredentials(account *Account, credentials map[string]any) b
 	return strings.TrimSpace(accessToken) != "" && strings.TrimSpace(refreshToken) != ""
 }
 
-func persistOpenAIRefreshCredentials(parent context.Context, repo AccountRepository, attempted *Account, credentials map[string]any) (*Account, bool, error) {
+// Return the exact document written by our CAS, including any rebased settings.
+// A non-nil document means the write committed even if the subsequent read failed.
+func persistOpenAIRefreshCredentials(parent context.Context, repo AccountRepository, attempted *Account, credentials map[string]any) (*Account, map[string]any, error) {
 	conditionalRepo, ok := repo.(OpenAIOAuthRefreshSuccessRepository)
 	if !ok {
-		return nil, false, &providerConfigurationRefreshError{err: errors.New("OpenAI OAuth refresh success CAS repository is not configured")}
+		return nil, nil, &providerConfigurationRefreshError{err: errors.New("OpenAI OAuth refresh success CAS repository is not configured")}
 	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), defaultOpenAIRefreshPersistTimeout)
 	defer cancel()
@@ -434,23 +498,27 @@ func persistOpenAIRefreshCredentials(parent context.Context, repo AccountReposit
 	for saveAttempt := 0; saveAttempt < 3; saveAttempt++ {
 		applied, err := conditionalRepo.UpdateOpenAIOAuthCredentialsIfUnchanged(ctx, attempted.ID, expected.Credentials, expected.ProxyID, replacement)
 		if err != nil {
-			return nil, false, &providerCycleContainmentRefreshError{err: fmt.Errorf("%w: %v", errOAuthRefreshCredentialPersist, err)}
+			return nil, nil, &providerCycleContainmentRefreshError{err: fmt.Errorf("%w: %v", errOAuthRefreshCredentialPersist, err)}
+		}
+		var saved map[string]any
+		if applied {
+			saved = replacement
 		}
 		// Read the durable row rather than publishing the pre-refresh scheduling
 		// snapshot; an administrator may have changed the account while we waited.
 		current, err := repo.GetByID(ctx, attempted.ID)
 		if err != nil || current == nil || current.ID != attempted.ID {
-			return nil, applied, &providerCycleContainmentRefreshError{err: fmt.Errorf("%w: durable account unavailable after OpenAI refresh", errOAuthRefreshCredentialPersist)}
+			return nil, saved, &providerCycleContainmentRefreshError{err: fmt.Errorf("%w: durable account unavailable after OpenAI refresh", errOAuthRefreshCredentialPersist)}
 		}
 		if applied {
-			return current, true, nil
+			return current, saved, nil
 		}
 		if current.Platform != PlatformOpenAI || current.Type != AccountTypeOAuth ||
 			current.IsCredentialShadow() || current.IsOpenAIPersonalAccessToken() ||
 			current.GetCredential("refresh_token") != attempted.GetCredential("refresh_token") ||
 			current.GetCredential("access_token") != attempted.GetCredential("access_token") ||
 			current.GetCredentialAsInt64("_token_version") != attempted.GetCredentialAsInt64("_token_version") {
-			return current, false, nil
+			return current, nil, nil
 		}
 		// A proxy or non-token setting edit must not discard a completed rotation.
 		// Reapply only this refresh's credential changes to the newest snapshot.
@@ -468,7 +536,7 @@ func persistOpenAIRefreshCredentials(parent context.Context, repo AccountReposit
 			}
 		}
 	}
-	return nil, false, &providerCycleContainmentRefreshError{err: fmt.Errorf("%w: OpenAI credentials changed repeatedly during persistence", errOAuthRefreshCredentialPersist)}
+	return nil, nil, &providerCycleContainmentRefreshError{err: fmt.Errorf("%w: OpenAI credentials changed repeatedly during persistence", errOAuthRefreshCredentialPersist)}
 }
 
 func (api *OAuthRefreshAPI) releaseRefreshLock(parent context.Context, cacheKey string) {

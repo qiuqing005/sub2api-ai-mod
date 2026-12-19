@@ -375,13 +375,16 @@ func (g *Group) EffectiveRateMultiplierAtWithUserOverride(baseRate float64, now 
 // temporary group override while preserving the existing peak-rate behavior.
 func computePeakAwareMultipliers(apiKey *APIKey, base float64, now time.Time, userRateOverride ...bool) (text, image float64) {
 	hasUserOverride := len(userRateOverride) > 0 && userRateOverride[0]
+	text, image, _ = computeUsageMultipliers(apiKey, base, now, hasUserOverride)
+	return
+}
+
+// Per-call charges follow the same temporary and user-specific rates as
+// tokens, but never include the peak surcharge or an independent image rate.
+func computeUsageMultipliers(apiKey *APIKey, base float64, now time.Time, hasUserOverride bool) (text, image, perCall float64) {
 	if apiKey != nil && apiKey.Group != nil && !hasUserOverride {
 		if temporary, ok := apiKey.Group.TemporaryRateMultiplierAt(now); ok {
-			text = temporary
-			if apiKey.Group.ImageRateIndependent {
-				return text, resolveImageRateMultiplier(apiKey, base)
-			}
-			return text, temporary
+			return temporary, resolveImageRateMultiplier(apiKey, temporary), temporary
 		}
 	}
 	image = resolveImageRateMultiplier(apiKey, base)
@@ -390,6 +393,7 @@ func computePeakAwareMultipliers(apiKey *APIKey, base float64, now time.Time, us
 		peak = apiKey.Group.PeakMultiplierAt(now)
 	}
 	text = normalizeRateMultiplier(base * peak)
+	perCall = base
 	return
 }
 

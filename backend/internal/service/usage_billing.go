@@ -17,6 +17,10 @@ var ErrUsageBillingRequestConflict = errors.New("usage billing request fingerpri
 
 // UsageBillingCommand describes one billable request that must be applied at most once.
 type UsageBillingCommand struct {
+	// Only async videos can retry a failed settlement with the same durable
+	// request ID. Persist the final row in the money transaction, not the log queue.
+	VideoUsage *UsageLog `json:"-"`
+
 	// Records the amounts applied by this transaction. It does not change the billing fingerprint.
 	FailedDelivery      bool   `json:",omitempty"`
 	DrainSettlement     bool   `json:",omitempty"`
@@ -173,6 +177,7 @@ type AccountQuotaState struct {
 
 type UsageBillingApplyResult struct {
 	Applied              bool
+	VideoUsageID         int64
 	APIKeyQuotaExhausted bool
 	NewBalance           *float64           // post-deduction balance (nil = no balance deduction)
 	BalanceOverdrafted   bool               // true when the sufficient-balance guard missed and debt was still recorded

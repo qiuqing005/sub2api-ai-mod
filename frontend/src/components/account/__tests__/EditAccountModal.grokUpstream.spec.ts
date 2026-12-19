@@ -567,16 +567,17 @@ describe('EditAccountModal Grok OAuth upstream config', () => {
     expect(accountB.grok_model_diagnostics).toBeUndefined()
   })
 
-  it('drops a response that arrives after the same account is closed and reopened', async () => {
+  it.each(['reopened', 'replaced'])('drops a response that arrives after the same account is %s', async change => {
     const account = buildGrokOAuthAccount()
     const first = deferred<any>()
     getByIdMock.mockImplementation(() => first.promise)
     const wrapper = mountModal(account)
-    await wrapper.setProps({ show: false })
+    if (change === 'reopened') await wrapper.setProps({ show: false })
 
     const reopened = deferred<any>()
     getByIdMock.mockImplementation(() => reopened.promise)
-    await wrapper.setProps({ show: true })
+    if (change === 'reopened') await wrapper.setProps({ show: true })
+    else await wrapper.setProps({ account: { ...account, name: 'Updated account' } })
     first.resolve({ ...account, grok_model_diagnostics: diagnostics('closed-model') })
     await flushPromises()
     await openDiagnosticsDetails(wrapper)

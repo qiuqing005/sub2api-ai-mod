@@ -2359,6 +2359,30 @@ func TestOpenAIGatewayServiceRecordUsage_ImageIndependentMultiplierUsesImageRate
 	require.Equal(t, string(BillingModeImage), *usageRepo.lastLog.BillingMode)
 }
 
+func TestGrokVideoBillingRetryCarriesLogIntoTransaction(t *testing.T) {
+	logs := &openAIRecordUsageLogRepoStub{inserted: true}
+	bills := &openAIRecordUsageBillingRepoStub{err: errors.New("settlement failed")}
+	s := newOpenAIRecordUsageServiceWithBillingRepoForTest(logs, bills, &openAIRecordUsageUserRepoStub{}, &openAIRecordUsageSubRepoStub{}, nil)
+	g := &Group{ID: 14, RateMultiplier: 2, Platform: PlatformGrok}
+	in := &OpenAIRecordUsageInput{
+		APIKey: &APIKey{ID: 16, GroupID: &g.ID, Group: g}, User: &User{ID: 17}, Account: &Account{ID: 18, Platform: PlatformGrok},
+		Result: &OpenAIForwardResult{RequestID: "grok-video:retry", Model: "grok-imagine-video", VideoCount: 1, VideoDurationSeconds: 8},
+	}
+	require.Error(t, s.RecordUsage(context.Background(), in))
+	require.NotNil(t, logs.lastLog)
+	require.Zero(t, logs.lastLog.ActualCost)
+	require.NotNil(t, bills.lastCmd.VideoUsage)
+	require.Positive(t, bills.lastCmd.VideoUsage.ActualCost, "diagnostic row must not overwrite the settlement command")
+	bills.err = nil
+	bills.result = &UsageBillingApplyResult{Applied: true, VideoUsageID: 123}
+	require.NoError(t, s.RecordUsage(context.Background(), in))
+	require.NotNil(t, bills.lastCmd.VideoUsage)
+	require.Equal(t, logs.lastLog.RequestID, bills.lastCmd.VideoUsage.RequestID)
+	require.Positive(t, bills.lastCmd.BalanceCost)
+	require.InDelta(t, bills.lastCmd.BalanceCost, bills.lastCmd.VideoUsage.ActualCost, 1e-8)
+	require.Equal(t, 1, logs.calls, "committed log must not enter the queue again")
+}
+
 func TestGrokVideoBillingUsesSeparateVideoRateMultiplier(t *testing.T) {
 	imagePrice2K := 0.4
 	videoPrice480P := 0.08

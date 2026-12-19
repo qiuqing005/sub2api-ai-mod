@@ -276,6 +276,38 @@ func TestAdminService_BulkUpdateAccounts_MixedChannelPreCheckBlocksOnExistingCon
 	require.Empty(t, repo.bindGroupsCalls)
 }
 
+func TestAdminServiceBulkUpdateAccounts_RechecksPlatformBeforeWrite(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		second    *Account
+		wantWrite bool
+	}{
+		{"missing", nil, false},
+		{"changed", &Account{ID: 2, Platform: PlatformOpenAI}, false},
+		{"unchanged", &Account{ID: 2, Platform: PlatformOllamaCloud}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			repo := &accountRepoStubForBulkUpdate{
+				listData:         []Account{{ID: 1}, {ID: 2}},
+				listResult:       &pagination.PaginationResult{Total: 2},
+				getByIDsAccounts: []*Account{{ID: 1, Platform: PlatformOllamaCloud}, tc.second},
+			}
+			s := &adminServiceImpl{accountRepo: repo}
+			_, err := s.BulkUpdateAccounts(context.Background(), &BulkUpdateAccountsInput{
+				Filters: &BulkUpdateAccountFilters{Status: StatusActive}, ExpectedPlatform: PlatformOllamaCloud,
+				Credentials: map[string]any{"api_base_urls": map[string]any{"responses": "https://relay.invalid/v1"}},
+			})
+			if tc.wantWrite {
+				require.NoError(t, err)
+				require.Equal(t, []int64{1, 2}, repo.bulkUpdateIDs)
+				return
+			}
+			requireApplicationErrorReason(t, err, "BULK_TARGET_PLATFORM_CHANGED")
+			require.Zero(t, repo.bulkUpdateCalls)
+		})
+	}
+}
+
 func TestAdminServiceBulkUpdateAccounts_ResolvesIDsFromFilters(t *testing.T) {
 	repo := &accountRepoStubForBulkUpdate{
 		listData: []Account{

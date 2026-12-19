@@ -21,6 +21,69 @@ import (
 	"github.com/tidwall/gjson"
 )
 
+func TestAnthropicStreamFinalCacheCorrection(t *testing.T) {
+	for _, tc := range []struct {
+		name, model, delta string
+		input, write, read int
+	}{
+		{"native correction", "claude-sonnet-4", `"input_tokens":0,"cache_creation_input_tokens":0,"cache_read_input_tokens":600`, 0, 0, 600},
+		{"native zero details", "claude", `"input_tokens":0,"cache_creation_input_tokens":0,"cache_creation":{"ephemeral_1h_input_tokens":0},"cache_read_input_tokens":600`, 0, 0, 600},
+		{"omission", "claude", `"cache_read_input_tokens":600`, 11, 600, 600},
+		{"compatible placeholders", "kimi", `"input_tokens":0,"cache_creation_input_tokens":0,"cache_read_input_tokens":600`, 11, 600, 600},
+		{"zero placeholder", "claude", `"input_tokens":0,"cache_creation_input_tokens":0,"cache_read_input_tokens":0`, 11, 600, 0},
+	} {
+		for _, path := range []string{"standard", "passthrough", "responses"} {
+			t.Run(tc.name+"/"+path, func(t *testing.T) {
+				wire := "data: " + `{"type":"message_start","message":{"type":"message","id":"m1","role":"assistant","model":"` + tc.model + `","usage":{"input_tokens":11,"cache_creation_input_tokens":600,"cache_creation":{"ephemeral_1h_input_tokens":600}}}}` + "\n\n" +
+					"data: " + `{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ok"}}` + "\n\n" +
+					"data: " + `{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":8,` + tc.delta + `}}` + "\n\n" +
+					"data: " + `{"type":"message_stop"}` + "\n\n"
+				resp := &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(wire))}
+				c, _ := gin.CreateTestContext(httptest.NewRecorder())
+				c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+				s := newMinimalGatewayService()
+				var usage ClaudeUsage
+				if path == "responses" {
+					result, err := s.handleResponsesStreamingResponse(resp, c, tc.model, tc.model, nil, time.Now(), apicompat.ResponsesClientToolMapping{})
+					require.NoError(t, err)
+					usage = result.Usage
+				} else {
+					var result *streamingResult
+					var err error
+					if path == "standard" {
+						result, err = s.handleStreamingResponse(context.Background(), resp, c, newAnthropicAPIKeyAccountForTest(), time.Now(), "alias", tc.model, false)
+					} else {
+						result, err = s.handleStreamingResponseAnthropicAPIKeyPassthrough(context.Background(), resp, c, newAnthropicAPIKeyAccountForTest(), time.Now(), tc.model)
+					}
+					require.NoError(t, err)
+					usage = *result.usage
+				}
+				require.Equal(t, tc.input, usage.InputTokens)
+				require.Equal(t, tc.write, usage.CacheCreationInputTokens)
+				require.Equal(t, tc.write, usage.CacheCreation1hTokens)
+				require.Equal(t, tc.read, usage.CacheReadInputTokens)
+				require.Equal(t, 8, usage.OutputTokens)
+			})
+		}
+	}
+}
+
+func TestAnthropicZeroOutputWithCacheRead(t *testing.T) {
+	const last = `{"type":"message_delta","usage":{"output_tokens":0,"cache_read_input_tokens":600}}`
+	var event apicompat.AnthropicStreamEvent
+	require.NoError(t, json.Unmarshal([]byte(last), &event))
+	for _, tc := range []struct {
+		model string
+		want  int
+	}{{"claude-sonnet-4", 0}, {"kimi", 7}} {
+		passthrough, converted := ClaudeUsage{OutputTokens: 7}, ClaudeUsage{OutputTokens: 7}
+		parseSSEUsagePassthrough(last, &passthrough, tc.model)
+		mergeAnthropicUsage(&converted, *event.Usage, tc.model)
+		require.Equal(t, tc.want, passthrough.OutputTokens, tc.model)
+		require.Equal(t, tc.want, converted.OutputTokens, tc.model)
+	}
+}
+
 func TestAnthropicCacheCreationSnapshots(t *testing.T) {
 	tests := []struct {
 		name       string

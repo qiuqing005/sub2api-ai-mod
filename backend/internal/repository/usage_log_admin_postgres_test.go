@@ -81,6 +81,35 @@ func TestUsageAdminPostgres(t *testing.T) {
 			(1,2,'f',0,-1),(1,2,'g',0,2)) v(u,k,rid,age,ms)`, from)
 
 	base := UsageLogFilters{GroupID: 4, StartTime: &from, EndTime: &to, AdminDiagnostics: true}
+	t.Run("cleanup deletes only listed models before the exclusive boundary", func(t *testing.T) {
+		r := newUsageCleanupRepositoryWithSQL(nil, db)
+		exec(`CREATE TEMP TABLE usage_cleanup_tasks (LIKE public.usage_cleanup_tasks INCLUDING ALL)`)
+		exec(`INSERT INTO usage_cleanup_tasks(id,status,filters,created_by) VALUES(1,'running','{}',1)`)
+		ok, err := r.CancelTask(ctx, 1, 1)
+		require.NoError(t, err)
+		require.True(t, ok)
+		require.NoError(t, r.MarkTaskSucceeded(ctx, 1, 2))
+		require.NoError(t, r.MarkTaskFailed(ctx, 1, 2, "late"))
+		status, err := r.GetTaskStatus(ctx, 1)
+		require.NoError(t, err)
+		require.Equal(t, service.UsageCleanupStatusCanceled, status)
+		start := from.AddDate(0, -1, 0)
+		end := start.AddDate(0, 0, 1)
+		name := "clean-A"
+		exec(`INSERT INTO usage_logs(id,user_id,api_key_id,account_id,model,requested_model,created_at)
+			VALUES (901,1,2,3,'clean-B','clean-A',$1), (902,1,2,3,'clean-A','clean-B',$1),
+			       (903,1,2,3,'clean-A',NULL,$2::timestamptz - interval '1 microsecond'), (904,1,2,3,'clean-A','',$2)`, start, end)
+		where, args := usageLogConditions(UsageLogFilters{StartTime: &start, EndTime: &end, Model: name, ModelFilterSource: usagestats.ModelSourceRequested})
+		var ids string
+		require.NoError(t, db.QueryRowContext(ctx, `SELECT string_agg(id::text,',' ORDER BY id) FROM usage_logs WHERE `+strings.Join(where, " AND "), args...).Scan(&ids))
+		require.Equal(t, "901,903", ids)
+		n, err := r.DeleteUsageLogsBatch(ctx, service.UsageCleanupFilters{StartTime: start, EndTime: end, Model: &name}, 10)
+		require.NoError(t, err)
+		require.EqualValues(t, 2, n)
+		require.NoError(t, db.QueryRowContext(ctx, `SELECT string_agg(id::text,',' ORDER BY id) FROM usage_logs WHERE id BETWEEN 901 AND 904`).Scan(&ids))
+		require.Equal(t, "902,904", ids)
+		exec(`DELETE FROM pg_temp.usage_logs WHERE id BETWEEN 901 AND 904`)
+	})
 	t.Run("cache writes round trip and aggregate once", func(t *testing.T) {
 		start := from.Add(-24 * time.Hour)
 		end := start.Add(2 * time.Hour)

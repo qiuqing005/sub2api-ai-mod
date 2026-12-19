@@ -323,6 +323,11 @@ func buildUsageBillingCommand(requestID string, usageLog *UsageLog, p *postUsage
 		RequestPayloadHash: strings.TrimSpace(p.RequestPayloadHash),
 	}
 	if usageLog != nil {
+		if usageLog.VideoCount > 0 && strings.HasPrefix(requestID, "grok-video:") && !p.SimpleModeKeyRateLimitOnly {
+			// A failed settlement can zero the caller's diagnostic log.
+			video := *usageLog
+			cmd.VideoUsage = &video
+		}
 		cmd.Model = usageLog.Model
 		cmd.BillingType = usageLog.BillingType
 		cmd.InputTokens = usageLog.InputTokens
@@ -411,6 +416,9 @@ func applyUsageBilling(ctx context.Context, requestID string, usageLog *UsageLog
 	if result == nil || !result.Applied {
 		deps.deferredService.ScheduleLastUsedUpdate(p.Account.ID)
 		return false, nil
+	}
+	if cmd.VideoUsage != nil && result.VideoUsageID > 0 {
+		usageLog.ID = result.VideoUsageID
 	}
 
 	// Apply 可能在按用户合并的结算通道中排队，结算后的缓存同步使用独立的超时。

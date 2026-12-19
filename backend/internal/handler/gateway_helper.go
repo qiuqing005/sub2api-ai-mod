@@ -527,6 +527,29 @@ func (h *ConcurrencyHelper) AcquireAccountSlotWithWaitTimeout(c *gin.Context, ac
 	return h.waitForSlotWithPingTimeout(c, "account", accountID, maxConcurrency, timeout, isStream, streamStarted, true)
 }
 
+func (h *ConcurrencyHelper) acquireAccountSlotWithPlan(c *gin.Context, accountID int64, plan *service.AccountWaitPlan, isStream bool, streamStarted *bool) (func(), error) {
+	ctx := c.Request.Context()
+	service.RecordOpsSlotWait(c, "account", 0)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	// The slot may have opened since selection. Only queued requests count.
+	release, acquired, err := h.TryAcquireAccountSlot(ctx, accountID, plan.MaxConcurrency)
+	if err != nil || acquired {
+		return release, err
+	}
+	entered, err := h.concurrencyService.TryEnterAccountWaitQueue(ctx, accountID, plan.MaxWaiting)
+	if err != nil {
+		return nil, err
+	}
+	if !entered {
+		return nil, &WaitQueueFullError{SlotType: "account"}
+	}
+	// End the queue reservation before admission, failover or forwarding.
+	defer h.DecrementAccountWaitCount(ctx, accountID)
+	return h.waitForSlotWithPingTimeout(c, "account", accountID, plan.MaxConcurrency, plan.Timeout, isStream, streamStarted, false)
+}
+
 // nextBackoff 计算下一次退避时间
 // 性能优化：使用指数退避 + 随机抖动，避免惊群效应
 // current: 当前退避时间

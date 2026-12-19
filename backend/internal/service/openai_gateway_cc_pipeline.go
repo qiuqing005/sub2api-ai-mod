@@ -13,9 +13,11 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/httputil"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/util/responseheaders"
 	"github.com/gin-gonic/gin"
+	"github.com/tidwall/gjson"
 	"go.uber.org/zap"
 )
 
@@ -302,11 +304,37 @@ type ccStreamScanState struct {
 	FirstTokenMs *int
 	// SawDone 表示上游发出了 [DONE] 哨兵。
 	SawDone bool
-	// Err 为 scanner 读错误或读间隔超时 errAnthropicNativeStreamIdle（客户端
-	// context 取消不属于此类，会原样带出）。
+	// Err also covers conversion failures, in-band errors and premature EOF.
 	// 非 nil 时调用方必须跳过 finalize 并返回 usage-incomplete 错误，避免
 	// 把上游截断伪装成正常收尾。
 	Err error
+}
+
+// An error envelope can also contain choices or usage, and unmarshalling it
+// into the success type silently discards the error.
+func ccResponseFailed(body string) bool {
+	root := gjson.Parse(body)
+	if !root.IsObject() || root.Get("error").Type != gjson.Null || root.Get("response.error").Type != gjson.Null {
+		return true
+	}
+	switch root.Get("type").Str {
+	case "error", "response.failed", "response.error":
+		return true
+	}
+	if root.Get("status").Str == "failed" || root.Get("object").Str == "error" {
+		return true
+	}
+	failed := false
+	root.Get("choices").ForEach(func(_, choice gjson.Result) bool {
+		switch strings.ToLower(strings.TrimSpace(choice.Get("finish_reason").Str)) {
+		case "error", "failed", "failure", "upstream_error":
+			failed = true
+		default:
+			failed = choice.Get("error").Type != gjson.Null
+		}
+		return !failed
+	})
+	return failed
 }
 
 // scanCCStream 驱动两条 CC 回退路径共享的 SSE 读循环：提取 data 行、在 [DONE]
@@ -322,26 +350,54 @@ func (s *OpenAIGatewayService) scanCCStream(
 	logPrefix string,
 	requestID string,
 	startTime time.Time,
-	emit func(*apicompat.ChatCompletionsChunk),
+	emit func(*apicompat.ChatCompletionsChunk) error,
 ) ccStreamScanState {
 	var st ccStreamScanState
+	var finished, usageTrailer, errorEvent bool
 
 	scanner := s.newUpstreamSSEScanner(resp.Body)
-	// handleLine 处理一行上游 SSE；返回 true 表示读到 [DONE] 哨兵，停止读取。
 	handleLine := func(line string) bool {
+		if event, ok := extractOpenAISSEEventLine(line); ok {
+			switch event {
+			case "error", "response.failed", "response.error":
+				errorEvent = true
+			}
+			return false
+		}
+		if errorEvent && line == "" {
+			st.Err = errors.New("upstream chat stream error event")
+			return true
+		}
 		// Ollama Cloud DeepSeek 出站：在解析成 chunk 之前把 reasoning/thinking 归一化
 		// 成 reasoning_content，让协议转换器看到与官方 DeepSeek 完全一致的形态。
 		line = applyRawChatCompletionsReasoningCompatSSELine(account, upstreamModel, line)
 		payload, ok := extractOpenAISSEDataLine(line)
 		if !ok {
-			return false
+			// A proxy may return a bare JSON error to a streaming request.
+			if !strings.HasPrefix(strings.TrimSpace(line), "{") || !ccResponseFailed(line) {
+				return false
+			}
+			payload = line
 		}
 		payload = strings.TrimSpace(payload)
 		if payload == "" {
 			return false
 		}
-		if payload == "[DONE]" {
+		if !errorEvent && payload == "[DONE]" {
 			st.SawDone = true
+			return true
+		}
+		u := extractCCStreamUsage(payload)
+		if u != nil {
+			st.Usage = *u
+		}
+		if errorEvent || ccResponseFailed(payload) {
+			if u == nil {
+				if nested, ok := openAIUsageFromGJSON(gjson.Get(payload, "response.usage")); ok {
+					st.Usage = nested
+				}
+			}
+			st.Err = errors.New("upstream chat stream error event")
 			return true
 		}
 		// 观察上游 CC chunk 回显的 model / service_tier（计费以回显为准）。
@@ -351,24 +407,30 @@ func (s *OpenAIGatewayService) scanCCStream(
 			observer.ObserveOpenAI([]byte(payload), "")
 		}
 
-		if u := extractCCStreamUsage(payload); u != nil {
-			st.Usage = *u
-		}
-
 		var chunk apicompat.ChatCompletionsChunk
 		if err := json.Unmarshal([]byte(payload), &chunk); err != nil {
-			logger.L().Warn(logPrefix+": failed to parse chat stream chunk",
-				zap.Error(err),
-				zap.String("request_id", requestID),
-			)
-			return false
+			st.Err = fmt.Errorf("parse chat stream chunk: %w", err)
+			return true
+		}
+		// An include_usage trailer can replace [DONE]. Running usage carried
+		// alongside a partial delta is not evidence of completion.
+		usageTrailer = u != nil && len(chunk.Choices) == 0 &&
+			(gjson.Get(payload, "usage.completion_tokens").Type == gjson.Number ||
+				gjson.Get(payload, "usage.output_tokens").Type == gjson.Number ||
+				gjson.Get(payload, "usage.total_tokens").Type == gjson.Number)
+		for _, choice := range chunk.Choices {
+			if choice.FinishReason != nil && strings.TrimSpace(*choice.FinishReason) != "" {
+				finished = true
+			}
 		}
 		if st.FirstTokenMs == nil && !isOpenAIChatUsageOnlyStreamChunk(payload) && chatChunkStartsResponsesOutput(&chunk) {
 			ms := int(time.Since(startTime).Milliseconds())
 			st.FirstTokenMs = &ms
 		}
-		emit(&chunk)
-		return false
+		// Stop on conversion errors even if finish_reason was already seen.
+		// Never drain an unbounded stream waiting for a success sentinel.
+		st.Err = emit(&chunk)
+		return st.Err != nil
 	}
 
 	// 读间隔上限：上游返回 200 后挂住 SSE（不发数据也不断连）时结束读取，
@@ -380,7 +442,9 @@ func (s *OpenAIGatewayService) scanCCStream(
 				break
 			}
 		}
-		st.Err = scanner.Err()
+		if st.Err == nil {
+			st.Err = scanner.Err()
+		}
 	} else {
 		pump := newAnthropicNativeLinePump(scanner, streamInterval, s.cfg)
 		defer pump.stop()
@@ -398,6 +462,9 @@ func (s *OpenAIGatewayService) scanCCStream(
 		}
 	}
 
+	if st.Err == nil && (errorEvent || (!st.SawDone && !finished && !usageTrailer)) {
+		st.Err = io.ErrUnexpectedEOF
+	}
 	if errors.Is(st.Err, errAnthropicNativeStreamIdle) {
 		// 关闭上游连接，解除泵 goroutine 阻塞的读并归还连接池位。
 		_ = resp.Body.Close()
@@ -418,6 +485,60 @@ func (s *OpenAIGatewayService) scanCCStream(
 		}
 	}
 	return st
+}
+
+// Both converted streams bill failed turns from complete text frames that
+// actually flushed, never from thinking, tool arguments, or a short write.
+type ccStreamWriter struct {
+	c            *gin.Context
+	headers      func()
+	delivery     openAITextDelivery
+	disconnected bool
+}
+
+func (w *ccStreamWriter) write(frame, text string) bool {
+	if w.disconnected {
+		return false
+	}
+	w.headers()
+	if n, err := io.WriteString(w.c.Writer, frame); err != nil || n != len(frame) {
+		w.disconnected = true
+		return false
+	}
+	w.delivery.written.append(text)
+	return true
+}
+
+func (w *ccStreamWriter) flush() {
+	if w.disconnected {
+		return
+	}
+	if err := httputil.FlushGin(w.c.Writer); err != nil {
+		w.disconnected = true
+		return
+	}
+	w.delivery.flushed = w.delivery.written.text.Len()
+}
+
+const ccStreamFailureMessage = "Upstream chat stream ended before completion"
+
+func (w *ccStreamWriter) fail(result *OpenAIForwardResult, err error, writeError compatErrorWriter, frame string) (*OpenAIForwardResult, error) {
+	c := w.c
+	if !w.disconnected && !c.Writer.Written() && !IsResponseCommitted(c) {
+		writeError(c, http.StatusBadGateway, "api_error", ccStreamFailureMessage)
+	} else {
+		MarkResponseCommitted(c)
+		MarkOpsStreamError(c, "upstream_stream_error", ccStreamFailureMessage, http.StatusBadGateway)
+		if w.write(frame, "") {
+			w.flush()
+		}
+	}
+	result.ClientDisconnect = w.disconnected
+	result.failedDelivery = w.delivery.receipt(firstNonEmpty(result.UpstreamModel, result.Model), &result.Usage)
+	if strings.TrimSpace(result.RequestID) == "" {
+		result.RequestID = resolveUsageBillingRequestID(c.Request.Context(), "")
+	}
+	return result, err
 }
 
 // logCCStreamMissingDoneSentinel 记录"上游未发 [DONE] 哨兵即结束"的 debug 日志。
@@ -456,6 +577,10 @@ func (s *OpenAIGatewayService) readCCUpstreamJSONResponse(
 		writeError(c, http.StatusBadGateway, "api_error", "Failed to parse upstream response")
 		return nil, OpenAIUsage{}, fmt.Errorf("parse chat completions response: %w", err)
 	}
+	if len(ccResp.Choices) == 0 || ccResponseFailed(string(respBody)) || !gjson.GetBytes(respBody, "choices.0.message").IsObject() {
+		writeError(c, http.StatusBadGateway, "api_error", "Invalid upstream chat completion")
+		return nil, OpenAIUsage{}, errors.New("invalid upstream chat completion")
+	}
 	// 观察上游 CC JSON 回显的 model / service_tier（计费以回显为准）。
 	// CC JSON 无 type 字段，按 untyped payload 观察（上游约束）。
 	if observer := upstreamResponseModelObserverFromContext(c); observer != nil {
@@ -470,7 +595,7 @@ func (s *OpenAIGatewayService) readCCUpstreamJSONResponse(
 }
 
 // writeOpenAIResponsesFallbackError 以 /v1/responses 回退路径的既有错误格式回写
-// （裸 error 对象；不调用 MarkResponseCommitted，与原内联写法保持一致）。
+// （裸 error 对象）。
 func writeOpenAIResponsesFallbackError(c *gin.Context, statusCode int, errType, message string) {
 	MarkResponseCommitted(c)
 	c.JSON(statusCode, gin.H{

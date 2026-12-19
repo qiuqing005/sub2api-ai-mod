@@ -187,6 +187,62 @@ func TestStreamAuditBodySkipsLargeIncompressibleTail(t *testing.T) {
 	require.Same(t, &input[0], &b.raw[0])
 }
 
+type auditMemoryPausedWriter struct {
+	started chan struct{}
+	stop    <-chan struct{}
+	written int
+}
+
+func (w *auditMemoryPausedWriter) Write(p []byte) (int, error) {
+	if w.written == 0 {
+		close(w.started)
+		<-w.stop
+	}
+	w.written += len(p)
+	return len(p), nil
+}
+
+func TestStreamAuditMemoryStopDuringWrite(t *testing.T) {
+	raw := bytes.Repeat([]byte("a"), 3*streamWindow+1)
+	for _, operation := range []string{"close", "bytes", "hash"} {
+		t.Run(operation, func(t *testing.T) {
+			b := &StreamAuditBody{raw: raw, size: len(raw), stop: make(chan struct{}), done: make(chan struct{})}
+			w := &auditMemoryPausedWriter{started: make(chan struct{}), stop: b.stop}
+			var completed bool
+			b.timer = time.AfterFunc(0, func() {
+				defer close(b.done)
+				completed = b.writeChunks(w)
+			})
+			defer b.Close()
+			<-w.started
+			switch operation {
+			case "close":
+				b.Close()
+				require.Nil(t, b.raw)
+			case "bytes", "hash":
+				if operation == "hash" {
+					require.Equal(t, HashUsageRequestPayload(raw), b.PayloadHash())
+				}
+				got, err := b.Bytes()
+				require.NoError(t, err)
+				require.Same(t, &raw[0], &got[0])
+				require.Equal(t, HashUsageRequestPayload(raw), b.PayloadHash())
+			}
+			require.False(t, completed)
+			require.Equal(t, streamWindow, w.written)
+		})
+	}
+}
+
+func TestStreamAuditMemoryStoppedCompressionKeepsOriginal(t *testing.T) {
+	raw := bytes.Repeat([]byte("a"), 3*streamWindow+1)
+	b := &StreamAuditBody{raw: raw, size: len(raw), stop: make(chan struct{})}
+	close(b.stop)
+	b.compress()
+	require.Nil(t, b.packed)
+	require.Same(t, &raw[0], &b.raw[0])
+}
+
 func TestStreamAuditFramesOwnedAndBounded(t *testing.T) {
 	old := runtimeExtensions.Swap(nil)
 	defer runtimeExtensions.Store(old)

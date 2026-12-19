@@ -1660,12 +1660,32 @@ func (v openAIRequestView) ApplyPatches(ctx context.Context) ([]byte, error) {
 func (v openAIRequestView) materializePatches() ([]byte, error) {
 	// A single edit already needs only one output buffer. Keep sjson's exact
 	// behavior for it and for inputs outside ojson's compatibility contract.
-	if len(v.patches) == 1 || !v.canBatchPatches() {
-		return v.applyPatchesSequential()
+	if len(v.patches) > 1 {
+		if doc := v.patchDocument(); doc != nil {
+			return doc.Bytes(), nil
+		}
 	}
+	return v.applyPatchesSequential()
+}
 
-	// Doc borrows the immutable request body only within this call. Materialize
-	// once into owned storage; neither Doc nor its borrowed results escape.
+// Segmented attempts can fall back to the decoded tree if a patch cannot
+// be sized without materializing it. Never retry a budget error that way.
+func (v openAIRequestView) applySegmentPatches(ctx context.Context) ([]byte, error) {
+	doc := v.patchDocument()
+	if doc == nil {
+		return nil, errSegmentWireChanged
+	}
+	if err := httputil.ReserveRequestBodyMemory(ctx, int64(doc.Len())); err != nil {
+		return nil, err
+	}
+	return doc.Bytes(), nil
+}
+
+func (v openAIRequestView) patchDocument() *ojson.Doc {
+	if !v.canBatchPatches() {
+		return nil
+	}
+	// Doc borrows the immutable request until the caller materializes it.
 	doc := ojson.NewDoc(v.body)
 	for _, patch := range v.patches {
 		var err error
@@ -1677,10 +1697,10 @@ func (v openAIRequestView) materializePatches() ([]byte, error) {
 		if err != nil {
 			// Doc rejects some edits sjson accepts (e.g. a key under an array).
 			// Only scalar values reach here, so retrying runs no marshaler twice.
-			return v.applyPatchesSequential()
+			return nil
 		}
 	}
-	return doc.Bytes(), nil
+	return doc
 }
 
 func (v openAIRequestView) canBatchPatches() bool {

@@ -169,6 +169,7 @@ type UpdateAccountRequest struct {
 
 // BulkUpdateAccountsRequest represents the payload for bulk editing accounts
 type BulkUpdateAccountsRequest struct {
+	ExpectedPlatform        string                           `json:"expected_platform"`
 	Environment             *service.AccountEnvironmentPatch `json:"environment"`
 	AccountIDs              []int64                          `json:"account_ids"`
 	Filters                 *BulkUpdateAccountFilters        `json:"filters"`
@@ -2396,6 +2397,7 @@ func (h *AccountHandler) BulkUpdate(c *gin.Context) {
 	}
 
 	result, err := h.adminService.BulkUpdateAccounts(c.Request.Context(), &service.BulkUpdateAccountsInput{
+		ExpectedPlatform:      req.ExpectedPlatform,
 		Environment:           req.Environment,
 		AccountIDs:            req.AccountIDs,
 		Filters:               toServiceBulkUpdateAccountFilters(req.Filters),

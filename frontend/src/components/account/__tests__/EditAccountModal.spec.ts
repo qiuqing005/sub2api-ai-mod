@@ -18,10 +18,21 @@ const { updateAccountMock, checkMixedChannelRiskMock, previewUpstreamGroup, auth
   authIsSimpleMode: { value: true }
 }))
 
+const { syncUpstreamModels, getOpenCodeGoUsage, refreshOpenCodeGoUsage, setOpenCodeGoUsageAutoRefresh,
+  listTLSProfiles, showError, showSuccess } = vi.hoisted(() => ({
+  syncUpstreamModels: vi.fn(),
+  getOpenCodeGoUsage: vi.fn(),
+  refreshOpenCodeGoUsage: vi.fn(),
+  setOpenCodeGoUsageAutoRefresh: vi.fn(),
+  listTLSProfiles: vi.fn().mockResolvedValue([]),
+  showError: vi.fn(),
+  showSuccess: vi.fn()
+}))
+
 vi.mock('@/stores/app', () => ({
   useAppStore: () => ({
-    showError: vi.fn(),
-    showSuccess: vi.fn(),
+    showError,
+    showSuccess,
     showInfo: vi.fn()
   })
 }))
@@ -51,6 +62,10 @@ vi.mock('@/api/admin', () => ({
     accounts: {
       update: updateAccountMock,
       previewUpstreamGroup,
+      syncUpstreamModels,
+      getOpenCodeGoUsage,
+      refreshOpenCodeGoUsage,
+      setOpenCodeGoUsageAutoRefresh,
       checkMixedChannelRisk: checkMixedChannelRiskMock
     },
     settings: {
@@ -58,7 +73,7 @@ vi.mock('@/api/admin', () => ({
       getSettings: vi.fn().mockResolvedValue({})
     },
     tlsFingerprintProfiles: {
-      list: vi.fn().mockResolvedValue([])
+      list: listTLSProfiles
     }
   }
 }))
@@ -369,7 +384,172 @@ async function expand(wrapper: ReturnType<typeof mountModal>, selector: string) 
   return details
 }
 
+function deferred<T>() {
+  let resolve!: (value: T) => void
+  let reject!: (error: Error) => void
+  const promise = new Promise<T>((done, fail) => { resolve = done; reject = fail })
+  return { promise, resolve, reject }
+}
+
+describe('EditAccountModal session isolation', () => {
+  beforeEach(() => {
+    syncUpstreamModels.mockReset()
+    getOpenCodeGoUsage.mockReset()
+    refreshOpenCodeGoUsage.mockReset()
+    setOpenCodeGoUsageAutoRefresh.mockReset()
+    listTLSProfiles.mockReset().mockResolvedValue([])
+    showSuccess.mockClear()
+    showError.mockClear()
+  })
+
+  it('keeps the new Antigravity sync busy and applies only its models after switching accounts', async () => {
+    const first = deferred<{ models: string[] }>()
+    const second = deferred<{ models: string[] }>()
+    syncUpstreamModels.mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise)
+    const wrapper = mountModal(buildAntigravityAccount())
+    const sync = () => wrapper.findAll('button').find(button => button.text().startsWith('admin.accounts.syncUpstreamModels'))!
+    const models = () => wrapper.findAll<HTMLInputElement>('input').map(input => input.element.value)
+    await sync().trigger('click')
+    expect(syncUpstreamModels).toHaveBeenCalledWith(3)
+    await wrapper.setProps({ account: { ...buildAntigravityAccount(), id: 4 } })
+    await sync().trigger('click')
+    first.resolve({ models: ['obsolete-model'] })
+    await flushPromises()
+    expect(models()).not.toContain('obsolete-model')
+    expect(showSuccess).not.toHaveBeenCalled()
+    expect(sync().attributes('disabled')).toBeDefined()
+    expect(syncUpstreamModels).toHaveBeenLastCalledWith(4)
+    second.resolve({ models: ['current-model'] })
+    await flushPromises()
+    expect(models()).toContain('current-model')
+    expect(sync().attributes('disabled')).toBeUndefined()
+    wrapper.unmount()
+  })
+
+  it('discards an old Antigravity failure and TLS list after reopening the same account', async () => {
+    const sync = deferred<{ models: string[] }>()
+    const profiles = deferred<{ id: number; name: string }[]>()
+    syncUpstreamModels.mockReturnValueOnce(sync.promise)
+    listTLSProfiles.mockReturnValueOnce(profiles.promise).mockResolvedValueOnce([{ id: 2, name: 'current' }])
+    const wrapper = mountModal(buildAntigravityAccount())
+    await wrapper.findAll('button').find(button => button.text() === 'admin.accounts.syncUpstreamModels')!.trigger('click')
+    await wrapper.setProps({ show: false })
+    await wrapper.setProps({ show: true })
+    await flushPromises()
+    sync.reject(new Error('obsolete failure'))
+    profiles.resolve([{ id: 1, name: 'obsolete' }])
+    await flushPromises()
+    expect(showError).not.toHaveBeenCalled()
+    expect(wrapper.getComponent({ name: 'AccountTLSSettings' }).props('profiles')).toEqual([{ id: 2, name: 'current' }])
+    wrapper.unmount()
+  })
+
+  const usage = (id: number) => ({ account_id: id, eligible: true, auto_refresh_enabled: false })
+  const account = (id: number) => ({
+    ...buildAccount(), id, platform: 'opencode_go', opencode_go_usage: { ...usage(id), snapshot: { status: 'ok' } }
+  })
+
+  it('ignores the earlier OpenCode Go load on reopen without clearing the new loading state', async () => {
+    const first = deferred<ReturnType<typeof usage>>()
+    const second = deferred<ReturnType<typeof usage>>()
+    getOpenCodeGoUsage.mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise)
+    const wrapper = mountModal({ ...account(1), opencode_go_usage: usage(1) })
+    await wrapper.setProps({ show: false })
+    await wrapper.setProps({ show: true })
+    first.resolve({ ...usage(1), auto_refresh_enabled: true })
+    await flushPromises()
+    expect(wrapper.emitted('updated')).toBeUndefined()
+    expect(wrapper.find('[data-testid="opencode-go-refresh"]').exists()).toBe(false)
+    second.resolve(account(1).opencode_go_usage)
+    await flushPromises()
+    expect(wrapper.emitted('updated')).toEqual([[account(1)]])
+    expect(wrapper.get('[data-testid="opencode-go-auto-refresh"]').attributes('aria-checked')).toBe('false')
+    wrapper.unmount()
+  })
+
+  it.each([
+    ['refresh', refreshOpenCodeGoUsage],
+    ['auto-refresh', setOpenCodeGoUsageAutoRefresh]
+  ] as const)('ignores late OpenCode Go %s results and preserves the next request', async (action, request) => {
+    const first = deferred<ReturnType<typeof usage>>()
+    const second = deferred<ReturnType<typeof usage>>()
+    request.mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise)
+    const wrapper = mountModal(account(1))
+    const control = () => wrapper.get(`[data-testid="opencode-go-${action}"]`)
+    await control().trigger('click')
+    await wrapper.setProps({ account: account(2) })
+    await control().trigger('click')
+    first.resolve({ ...usage(1), auto_refresh_enabled: true })
+    await flushPromises()
+    expect(wrapper.emitted('updated')).toBeUndefined()
+    expect(showSuccess).not.toHaveBeenCalled()
+    expect(control().attributes('disabled')).toBeDefined()
+    expect(request.mock.calls.at(-1)?.[0]).toBe(2)
+    const current = { ...account(2).opencode_go_usage, auto_refresh_enabled: true }
+    second.resolve(current)
+    await flushPromises()
+    expect(wrapper.emitted('updated')).toEqual([[{ ...account(2), opencode_go_usage: current }]])
+    expect(control().attributes('disabled')).toBeUndefined()
+    wrapper.unmount()
+  })
+
+  it('does not notify or emit for a late OpenCode Go error or a mismatched response account', async () => {
+    const pending = deferred<ReturnType<typeof usage>>()
+    refreshOpenCodeGoUsage.mockReturnValueOnce(pending.promise).mockResolvedValueOnce(usage(1))
+    const wrapper = mountModal(account(1))
+    await wrapper.get('[data-testid="opencode-go-refresh"]').trigger('click')
+    await wrapper.setProps({ account: account(2) })
+    pending.reject(new Error('obsolete failure'))
+    await flushPromises()
+    await wrapper.get('[data-testid="opencode-go-refresh"]').trigger('click')
+    await flushPromises()
+    expect(showError).not.toHaveBeenCalled()
+    expect(showSuccess).not.toHaveBeenCalled()
+    expect(wrapper.emitted('updated')).toBeUndefined()
+    wrapper.unmount()
+  })
+})
+
 describe('EditAccountModal', () => {
+  it.each(['precheck', '409'])('confirms only the submitted account and groups after a %s warning', async source => {
+    const account = { ...buildAccount(), platform: 'anthropic', group_ids: [17] }
+    checkMixedChannelRiskMock.mockReset().mockResolvedValue({ has_risk: source === 'precheck', message: 'risk' })
+    updateAccountMock.mockReset().mockResolvedValue(account)
+    if (source === '409') {
+      updateAccountMock.mockRejectedValueOnce({ status: 409, error: 'mixed_channel_warning', message: 'risk' })
+    }
+    const wrapper = mountModal(account)
+    await wrapper.get('#edit-account-form').trigger('submit')
+    await flushPromises()
+    const dialog = wrapper.getComponent({ name: 'ConfirmDialog' })
+    expect(dialog.props('show')).toBe(true)
+    expect(updateAccountMock).toHaveBeenCalledTimes(source === '409' ? 1 : 0)
+    account.group_ids.push(18)
+    dialog.vm.$emit('confirm')
+    await flushPromises()
+    expect(checkMixedChannelRiskMock).toHaveBeenCalledTimes(1)
+    expect(updateAccountMock).toHaveBeenLastCalledWith(account.id, expect.objectContaining({
+      group_ids: [17], confirm_mixed_channel_risk: true
+    }))
+    expect(wrapper.emitted('close')).toHaveLength(1)
+    wrapper.unmount()
+  })
+
+  it('discards an earlier account precheck when the editor changes accounts', async () => {
+    let finish!: (result: { has_risk: boolean }) => void
+    checkMixedChannelRiskMock.mockReset().mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+    updateAccountMock.mockReset()
+    const wrapper = mountModal(buildAntigravityAccount())
+    await wrapper.get('#edit-account-form').trigger('submit')
+    expect(checkMixedChannelRiskMock).toHaveBeenCalledTimes(1)
+    await wrapper.setProps({ account: buildGrokOAuthAccount() })
+    finish({ has_risk: false })
+    await flushPromises()
+    expect(updateAccountMock).not.toHaveBeenCalled()
+    expect(wrapper.emitted('close')).toBeUndefined()
+    wrapper.unmount()
+  })
+
   it('saves checked template fields only and locates model conflicts without altering the form', async () => {
     const key = 'sub2api:account-templates:v1:705'
     setDialogDraftUserIdResolver(() => 705)

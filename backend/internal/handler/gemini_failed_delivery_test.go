@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/service"
@@ -46,6 +47,52 @@ func (u *geminiFailedDeliveryUpstream) Do(_ *http.Request, _ string, accountID i
 		return nil, io.ErrUnexpectedEOF
 	}
 	return &http.Response{StatusCode: 200, Header: http.Header{"X-Request-Id": {"partial-replay"}}, Body: io.NopCloser(strings.NewReader(u.wire))}, nil
+}
+
+func TestGeminiCompatFailedDeliveryQueueOverflow(t *testing.T) {
+	const text = `data: {"candidates":[{"content":{"role":"model","parts":[{"text":"partial"}]}}],"usageMetadata":{"promptTokenCount":20,"candidatesTokenCount":3}}` + "\n\n"
+	const failure = `data: {"error":{"code":503,"message":"upstream failed"},"usageMetadata":{"promptTokenCount":20,"candidatesTokenCount":45}}` + "\n\n"
+	for _, path := range []string{"/v1/chat/completions", "/v1/responses"} {
+		for _, policy := range []string{config.UsageRecordOverflowPolicyDrop, config.UsageRecordOverflowPolicySample} {
+			t.Run(path+"/"+policy, func(t *testing.T) {
+				debits := &deliveryDebitRecorder{cmds: make(map[string]*service.UsageBillingCommand)}
+				e := newCachedBillingEnvWithRepo(t, debits, 10, 900)
+				u := &geminiFailedDeliveryUpstream{wire: text + failure}
+				e.h.cfg = &config.Config{}
+				e.h.geminiCompatService = service.NewGeminiMessagesCompatService(nil, nil, nil, nil, nil, nil, u, nil, e.h.cfg)
+				pool := service.NewUsageRecordWorkerPoolWithOptions(service.UsageRecordWorkerPoolOptions{
+					WorkerCount: 1, QueueSize: 1, TaskTimeout: time.Minute,
+					OverflowPolicy: policy, OverflowSamplePercent: 1,
+				})
+				e.h.usageRecordWorkerPool = pool
+				started, unblock := make(chan struct{}), make(chan struct{})
+				t.Cleanup(func() { close(unblock); pool.Stop() })
+				require.Equal(t, service.UsageRecordSubmitModeEnqueued, pool.Submit(func(context.Context) {
+					close(started)
+					<-unblock
+				}))
+				<-started
+				noop := func(context.Context) {}
+				require.Equal(t, service.UsageRecordSubmitModeEnqueued, pool.Submit(noop))
+				if policy == config.UsageRecordOverflowPolicySample {
+					// Consume the first (sampled) overflow so the receipt hits a drop.
+					require.Equal(t, service.UsageRecordSubmitModeSync, pool.Submit(noop))
+				}
+				body, call := `{"model":"gemini-2.5-pro","stream":true,"input":"hi"}`, e.h.Responses
+				if path == "/v1/chat/completions" {
+					body, call = `{"model":"gemini-2.5-pro","stream":true,"messages":[{"role":"user","content":"hi"}]}`, e.h.ChatCompletions
+				}
+				r := e.serve(http.MethodPost, path, body, nil, call)
+				require.Contains(t, r.Body.String(), "partial")
+				require.Equal(t, 1, u.calls)
+				require.EqualValues(t, 1, pool.Stats().DroppedQueueFull)
+				require.Len(t, e.usage.totals(), 1)
+				require.Equal(t, 45, e.usage.first().OutputTokens)
+				require.InDelta(t, 0.00003, e.usage.first().ActualCost, 1e-12)
+				require.Len(t, debits.cmds, 1)
+			})
+		}
+	}
 }
 
 func TestGeminiV1BetaRetryBillsOnlySuccessfulAttempt(t *testing.T) {

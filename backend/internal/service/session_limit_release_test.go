@@ -4,15 +4,17 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 )
 
-// sessionLimitReleaseCacheStub 记录 UnregisterSession 调用，用于验证释放逻辑
+// sessionLimitReleaseCacheStub records conditional rollback attempts.
 type sessionLimitReleaseCacheStub struct {
 	SessionLimitCache
 
 	unregistered map[int64][]string
+	owner        string
 	err          error
 }
 
@@ -22,7 +24,15 @@ func newSessionLimitReleaseCacheStub() *sessionLimitReleaseCacheStub {
 	}
 }
 
-func (s *sessionLimitReleaseCacheStub) UnregisterSession(_ context.Context, accountID int64, sessionUUID string) error {
+func (s *sessionLimitReleaseCacheStub) RegisterSessionWithOwner(_ context.Context, _ int64, _ string, _ int, _ time.Duration, owner string) (bool, bool, error) {
+	s.owner = owner
+	return true, true, s.err
+}
+
+func (s *sessionLimitReleaseCacheStub) UnregisterSessionIfOwner(_ context.Context, accountID int64, sessionUUID, owner string) error {
+	if owner == "" || owner != s.owner {
+		return nil
+	}
 	if s.err != nil {
 		return s.err
 	}
@@ -45,12 +55,58 @@ func newSessionLimitTestAccount() *Account {
 func TestReleaseAccountSession_ReleasesRegisteredSlot(t *testing.T) {
 	cache := newSessionLimitReleaseCacheStub()
 	svc := &GatewayService{sessionLimitCache: cache}
-	acc := newSessionLimitTestAccount()
+	shared := newSessionLimitTestAccount()
+	acc := svc.checkAndRegisterSession(context.Background(), shared, "session-hash-1")
+	require.NotEmpty(t, acc.sessionOwner)
+	require.Empty(t, shared.sessionOwner)
 
 	svc.ReleaseAccountSession(context.Background(), acc, "session-hash-1")
 
 	require.Equal(t, []string{"session-hash-1"}, cache.unregistered[42],
 		"应立即移除注册的会话槽")
+}
+
+func TestReleaseAccountSession_FailOpenHasNoOwner(t *testing.T) {
+	cache := newSessionLimitReleaseCacheStub()
+	svc := &GatewayService{sessionLimitCache: cache}
+	ctx := context.Background()
+	cache.err = errors.New("redis unavailable")
+	acc := svc.checkAndRegisterSession(ctx, newSessionLimitTestAccount(), "session")
+	require.NotNil(t, acc)
+	require.Empty(t, acc.sessionOwner)
+	cache.err = nil
+	svc.ReleaseAccountSession(ctx, acc, "session")
+	require.Empty(t, cache.unregistered)
+}
+
+type sessionRecheckCache struct {
+	SchedulerCache
+	latest *Account
+}
+
+func (s *sessionRecheckCache) GetAccount(context.Context, int64) (*Account, error) {
+	return s.latest, nil
+}
+
+func TestReleaseAccountSession_ProfitRecheckKeepsOwnerLocal(t *testing.T) {
+	cache := newSessionLimitReleaseCacheStub()
+	selected := newSessionLimitTestAccount()
+	latest := newSessionLimitTestAccount()
+	latest.Name = "reloaded"
+	rate := 1.0
+	latest.RateMultiplier = &rate
+	snapshot := NewSchedulerSnapshotService(&sessionRecheckCache{latest: latest}, nil, nil, nil, nil)
+	svc := &GatewayService{sessionLimitCache: cache, schedulerSnapshot: snapshot}
+	ctx := context.WithValue(context.Background(), openAIProfitControlGateCtxKey{}, &openAIProfitControlGate{
+		platform: PlatformAnthropic, threshold: 2,
+	})
+	registered := svc.checkAndRegisterSession(ctx, selected, "session")
+	account, vetoed, _ := svc.GatewayProfitControlVetoLatest(ctx, registered)
+	require.False(t, vetoed)
+	require.Equal(t, latest.Name, account.Name)
+	require.Empty(t, latest.sessionOwner)
+	svc.ReleaseAccountSession(ctx, account, "session")
+	require.Equal(t, []string{"session"}, cache.unregistered[selected.ID])
 }
 
 // TestReleaseAccountSession_NoOpForInapplicableAccounts 验证：
@@ -77,15 +133,17 @@ func TestReleaseAccountSession_NoOpForInapplicableAccounts(t *testing.T) {
 		account   *Account
 		sessionID string
 	}{
-		{"api_key_account", apiKeyAcc, "session-hash"},
-		{"max_sessions_disabled", noLimitAcc, "session-hash"},
-		{"empty_session_id", enabledAcc, ""},
+		{"api_key_account", apiKeyAcc.withSessionOwner("owner"), "session-hash"},
+		{"max_sessions_disabled", noLimitAcc.withSessionOwner("owner"), "session-hash"},
+		{"empty_session_id", enabledAcc.withSessionOwner("owner"), ""},
+		{"no_owner", enabledAcc, "session-hash"},
 		{"nil_account", nil, "session-hash"},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			cache := newSessionLimitReleaseCacheStub()
+			cache.owner = "owner"
 			svc := &GatewayService{sessionLimitCache: cache}
 			svc.ReleaseAccountSession(context.Background(), tc.account, tc.sessionID)
 			require.Empty(t, cache.unregistered, "不适用账号不应触发释放")
@@ -98,12 +156,12 @@ func TestReleaseAccountSession_NoOpForInapplicableAccounts(t *testing.T) {
 func TestReleaseAccountSession_NilCacheAndErrorTolerance(t *testing.T) {
 	// nil cache：no-op
 	svc := &GatewayService{}
-	svc.ReleaseAccountSession(context.Background(), newSessionLimitTestAccount(), "session-hash")
+	svc.ReleaseAccountSession(context.Background(), newSessionLimitTestAccount().withSessionOwner("owner"), "session-hash")
 
 	// 底层错误：不 panic
-	cache := &sessionLimitReleaseCacheStub{err: errors.New("redis down")}
+	cache := &sessionLimitReleaseCacheStub{owner: "owner", err: errors.New("redis down")}
 	svc = &GatewayService{sessionLimitCache: cache}
-	svc.ReleaseAccountSession(context.Background(), newSessionLimitTestAccount(), "session-hash")
+	svc.ReleaseAccountSession(context.Background(), newSessionLimitTestAccount().withSessionOwner("owner"), "session-hash")
 }
 
 // TestReleaseAccountSession_Idempotent 验证释放操作幂等，可安全重复调用
@@ -111,11 +169,11 @@ func TestReleaseAccountSession_NilCacheAndErrorTolerance(t *testing.T) {
 func TestReleaseAccountSession_Idempotent(t *testing.T) {
 	cache := newSessionLimitReleaseCacheStub()
 	svc := &GatewayService{sessionLimitCache: cache}
-	acc := newSessionLimitTestAccount()
+	acc := svc.checkAndRegisterSession(context.Background(), newSessionLimitTestAccount(), "session-hash")
 
 	svc.ReleaseAccountSession(context.Background(), acc, "session-hash")
 	svc.ReleaseAccountSession(context.Background(), acc, "session-hash")
 
-	// 两次调用都透传到缓存层（Redis ZREM 本身幂等，重复移除无副作用）
+	// Both attempts carry the same token. Redis decides whether it still owns the slot.
 	require.Len(t, cache.unregistered[42], 2)
 }

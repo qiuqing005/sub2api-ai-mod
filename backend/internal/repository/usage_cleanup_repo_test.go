@@ -305,7 +305,7 @@ func TestUsageCleanupRepositoryMarkTaskSucceeded(t *testing.T) {
 	repo := &usageCleanupRepository{sql: db}
 
 	mock.ExpectExec("UPDATE usage_cleanup_tasks").
-		WithArgs(service.UsageCleanupStatusSucceeded, int64(12), int64(9)).
+		WithArgs(service.UsageCleanupStatusSucceeded, int64(12), int64(9), service.UsageCleanupStatusRunning).
 		WillReturnResult(sqlmock.NewResult(0, 1))
 
 	err := repo.MarkTaskSucceeded(context.Background(), 9, 12)
@@ -318,7 +318,7 @@ func TestUsageCleanupRepositoryMarkTaskFailed(t *testing.T) {
 	repo := &usageCleanupRepository{sql: db}
 
 	mock.ExpectExec("UPDATE usage_cleanup_tasks").
-		WithArgs(service.UsageCleanupStatusFailed, int64(4), "boom", int64(2)).
+		WithArgs(service.UsageCleanupStatusFailed, int64(4), "boom", int64(2), service.UsageCleanupStatusRunning).
 		WillReturnResult(sqlmock.NewResult(0, 1))
 
 	err := repo.MarkTaskFailed(context.Background(), 2, 4, "boom")
@@ -491,7 +491,7 @@ func TestBuildUsageCleanupWhere(t *testing.T) {
 		BillingType: &billingType,
 	})
 
-	require.Equal(t, "created_at >= $1 AND created_at <= $2 AND user_id = $3 AND api_key_id = $4 AND account_id = $5 AND group_id = $6 AND model = $7 AND stream = $8 AND billing_type = $9", where)
+	require.Equal(t, "created_at >= $1 AND created_at < $2 AND user_id = $3 AND api_key_id = $4 AND account_id = $5 AND group_id = $6 AND COALESCE(NULLIF(TRIM(requested_model), ''), model) = $7 AND stream = $8 AND billing_type = $9", where)
 	require.Equal(t, []any{start, end, userID, apiKeyID, accountID, groupID, "gpt-4", stream, billingType}, args)
 }
 
@@ -508,7 +508,7 @@ func TestBuildUsageCleanupWhereRequestTypePriority(t *testing.T) {
 		Stream:      &stream,
 	})
 
-	require.Equal(t, "created_at >= $1 AND created_at <= $2 AND (request_type = $3 OR (request_type = 0 AND openai_ws_mode = TRUE))", where)
+	require.Equal(t, "created_at >= $1 AND created_at < $2 AND (request_type = $3 OR (request_type = 0 AND openai_ws_mode = TRUE))", where)
 	require.Equal(t, []any{start, end, requestType}, args)
 }
 
@@ -523,7 +523,7 @@ func TestBuildUsageCleanupWhereRequestTypeLegacyFallback(t *testing.T) {
 		RequestType: &requestType,
 	})
 
-	require.Equal(t, "created_at >= $1 AND created_at <= $2 AND (request_type = $3 OR (request_type = 0 AND stream = TRUE AND openai_ws_mode = FALSE))", where)
+	require.Equal(t, "created_at >= $1 AND created_at < $2 AND (request_type = $3 OR (request_type = 0 AND stream = TRUE AND openai_ws_mode = FALSE))", where)
 	require.Equal(t, []any{start, end, requestType}, args)
 }
 
@@ -538,6 +538,6 @@ func TestBuildUsageCleanupWhereModelEmpty(t *testing.T) {
 		Model:     &model,
 	})
 
-	require.Equal(t, "created_at >= $1 AND created_at <= $2", where)
+	require.Equal(t, "created_at >= $1 AND created_at < $2", where)
 	require.Equal(t, []any{start, end}, args)
 }

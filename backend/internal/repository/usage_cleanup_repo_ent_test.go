@@ -117,6 +117,14 @@ func TestUsageCleanupRepositoryEntCancelAndFinish(t *testing.T) {
 	require.NotNil(t, loaded.CanceledAt)
 	require.NotNil(t, loaded.FinishedAt)
 
+	require.NoError(t, repo.MarkTaskSucceeded(context.Background(), task.ID, 3))
+	require.NoError(t, repo.MarkTaskFailed(context.Background(), task.ID, 3, "late failure"))
+	after, err := client.UsageCleanupTask.Get(context.Background(), task.ID)
+	require.NoError(t, err)
+	require.Equal(t, service.UsageCleanupStatusCanceled, after.Status)
+	require.Equal(t, loaded.FinishedAt, after.FinishedAt)
+	require.Nil(t, after.ErrorMessage)
+
 	loaded.Status = service.UsageCleanupStatusSucceeded
 	_, err = client.UsageCleanupTask.Update().Where(dbusagecleanuptask.IDEQ(task.ID)).SetStatus(loaded.Status).Save(context.Background())
 	require.NoError(t, err)

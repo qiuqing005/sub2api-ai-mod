@@ -933,19 +933,21 @@ func TestOpenAITokenProvider_RuntimeMetrics_LockAcquireFailure(t *testing.T) {
 
 func TestOpenAITokenProvider_NoRefreshTokenExpired_DisablesAccount(t *testing.T) {
 	cache := newOpenAITokenCacheStub()
-	repo := &rateLimitAccountRepoStub{}
+	repo := &tokenRefreshAccountRepo{}
 
 	expiresAt := time.Now().Add(-time.Minute).UTC().Format(time.RFC3339)
 	account := &Account{
 		ID:       2881,
 		Platform: PlatformOpenAI,
 		Type:     AccountTypeOAuth,
+		Status:   StatusActive,
 		Credentials: map[string]any{
 			"access_token": "expired-access-token",
 			"expires_at":   expiresAt,
 		},
 	}
 
+	repo.accountsByID = map[int64]*Account{account.ID: snapshotOAuthRefreshAccount(account)}
 	cacheKey := OpenAITokenCacheKey(account)
 	cache.tokens[cacheKey] = "stale-cached-token"
 	// Force the provider past the cache hit branch.
@@ -960,8 +962,8 @@ func TestOpenAITokenProvider_NoRefreshTokenExpired_DisablesAccount(t *testing.T)
 	require.Empty(t, token)
 	require.Contains(t, err.Error(), "refresh_token is missing")
 
-	require.Equal(t, 1, repo.setErrorCalls, "account should be disabled via SetError exactly once")
-	require.Contains(t, repo.lastErrorMsg, "refresh_token is missing")
+	require.Equal(t, 1, repo.setErrorCalls)
+	require.Contains(t, repo.lastErrorMessage, "refresh_token is missing")
 	require.Len(t, blocker.accounts, 1)
 	require.Equal(t, account.ID, blocker.accounts[0].ID)
 	require.Equal(t, "missing_refresh_token", blocker.reasons[0])

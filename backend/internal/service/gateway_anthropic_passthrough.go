@@ -17,6 +17,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/util/responseheaders"
 	"github.com/tidwall/gjson"
@@ -397,6 +398,18 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 	startTime time.Time,
 	model string,
 ) (*streamingResult, error) {
+	relay := anthropicStreamRelay{s.cfg, s.rateLimitService, s.responseHeaderFilter}
+	return relay.forward(ctx, resp, c, account, startTime, model, compositeClientModel(ctx, ""))
+}
+
+// Both Messages gateways must account for the same flushed frames on errors.
+type anthropicStreamRelay struct {
+	cfg                  *config.Config
+	rateLimitService     *RateLimitService
+	responseHeaderFilter *responseheaders.CompiledHeaderFilter
+}
+
+func (s anthropicStreamRelay) forward(ctx context.Context, resp *http.Response, c *gin.Context, account *Account, startTime time.Time, model, clientModel string) (*streamingResult, error) {
 	observer := upstreamResponseModelObserverFromContext(c)
 	if observer == nil {
 		observer = beginUpstreamResponseModelObservation(c)
@@ -520,7 +533,6 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 		keepaliveTimer.Reset(keepaliveInterval)
 	}
 	inPartialEvent := false
-	clientModel := compositeClientModel(ctx, "")
 	var delivered anthropicDeliveryMeter
 	var frameData, frameEvent string
 	var multipleData bool
@@ -559,6 +571,9 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 				return &streamingResult{usage: usage, firstTokenMs: firstTokenMs, clientDisconnect: clientDisconnected}, nil
 			}
 			if ev.err != nil {
+				if failedFrame() {
+					return failedResult(), fmt.Errorf("incomplete upstream error frame: %w", ev.err)
+				}
 				if sawTerminalEvent {
 					return &streamingResult{usage: usage, firstTokenMs: firstTokenMs, clientDisconnect: clientDisconnected}, nil
 				}
@@ -647,6 +662,9 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 			if time.Since(lastRead) < streamInterval {
 				continue
 			}
+			if failedFrame() {
+				return failedResult(), errors.New("incomplete upstream error frame: stream data interval timeout")
+			}
 			if clientDisconnected {
 				return &streamingResult{usage: usage, firstTokenMs: firstTokenMs, clientDisconnect: true}, fmt.Errorf("stream usage incomplete after timeout")
 			}
@@ -727,20 +745,19 @@ func parseSSEUsagePassthrough(data string, usage *ClaudeUsage, models ...string)
 		if deltaUsage.Exists() {
 			// Compatible providers may use zero for an unchanged input bucket.
 			// Native Claude uses explicit zero as final cumulative usage.
-			nativeClaude := len(models) > 0 && strings.HasPrefix(strings.ToLower(models[0]), "claude")
-			if v := deltaUsage.Get("input_tokens"); v.Exists() && v.Type != gjson.Null && (v.Int() > 0 || (nativeClaude && deltaUsage.Get("cache_read_input_tokens").Int() > 0)) {
+			corrected := nativeClaudeCacheSnapshot(models, int(deltaUsage.Get("cache_read_input_tokens").Int()))
+			if v := deltaUsage.Get("input_tokens"); v.Exists() && v.Type != gjson.Null && (v.Int() > 0 || (corrected && v.Type == gjson.Number && v.Int() == 0)) {
 				usage.InputTokens = int(v.Int())
 			}
-			if v := deltaUsage.Get("output_tokens"); v.Exists() && v.Type != gjson.Null && (v.Int() > 0 || deltaUsage.Get("cache_read_input_tokens").Int() > 0) {
+			if v := deltaUsage.Get("output_tokens"); v.Int() > 0 || (corrected && v.Type == gjson.Number && v.Int() == 0) {
 				usage.OutputTokens = int(v.Int())
 			}
 			if v := deltaUsage.Get("cache_read_input_tokens"); v.Exists() && v.Type != gjson.Null {
 				if v.Int() > 0 || usage.CacheReadInputTokens == 0 {
 					usage.CacheReadInputTokens = int(v.Int())
 				}
-				if aggregate := deltaUsage.Get("cache_creation_input_tokens"); nativeClaude && v.Int() > 0 &&
-					aggregate.Type == gjson.Number && aggregate.Int() == 0 && !deltaUsage.Get("cache_creation").IsObject() {
-					usage.CacheCreationInputTokens, usage.CacheCreation5mTokens, usage.CacheCreation1hTokens = 0, 0, 0
+				if aggregate := deltaUsage.Get("cache_creation_input_tokens"); corrected && aggregate.Type == gjson.Number && aggregate.Int() == 0 {
+					usage.resetCacheCreation()
 				}
 			}
 			mergeRawAnthropicCacheCreationUsage(deltaUsage, usage)

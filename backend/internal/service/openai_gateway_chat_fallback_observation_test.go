@@ -139,7 +139,8 @@ func TestChatFallbackResponseObservationReachesUsage(t *testing.T) {
 				require.Equal(t, wantTier, result.UpstreamResponseServiceTier)
 
 				usageRepo := &openAIRecordUsageLogRepoStub{inserted: true}
-				usageSvc := newOpenAIRecordUsageServiceForTest(usageRepo, &openAIRecordUsageUserRepoStub{}, &openAIRecordUsageSubRepoStub{}, nil)
+				require.Equal(t, tt.readError || tt.invalidTool, result.HasFailedDeliveryReceipt())
+				usageSvc := newOpenAIRecordUsageServiceWithBillingRepoForTest(usageRepo, &openAIRecordUsageBillingRepoStub{}, &openAIRecordUsageUserRepoStub{}, &openAIRecordUsageSubRepoStub{}, nil)
 				require.NoError(t, usageSvc.RecordUsage(context.Background(), &OpenAIRecordUsageInput{
 					Result: result, APIKey: &APIKey{ID: 10}, User: &User{ID: 20}, Account: account,
 				}))

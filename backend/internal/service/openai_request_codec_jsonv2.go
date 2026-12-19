@@ -4,12 +4,16 @@ package service
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"encoding/json/jsontext"
 	jsonv2 "encoding/json/v2"
 	"errors"
+	"io"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/Wei-Shaw/sub2api/internal/pkg/httputil"
 )
 
 // ReadValue returns the original numeric spelling, including large integers and exponents.
@@ -36,27 +40,39 @@ func decodeOpenAIRequestMap(body []byte, dst *map[string]any) error {
 // Only Forward's synchronous HTTP attempt borrows values from its immutable
 // input. Model names, metadata, and small strings that may escape stay owned.
 func decodeOpenAIHTTPHistory(body []byte) (map[string]any, error) {
-	return decodeOpenAIHistoryFields(body, false, false)
+	return decodeOpenAIHistoryFields(nil, body, false, false)
+}
+
+func decodeOpenAISegmentCandidate(body []byte, tools bool) (map[string]any, bool) {
+	decoded, eligible, _ := prepareOpenAISegmentCandidate(context.Background(), body, tools, false)
+	return decoded, eligible
 }
 
 // Use a single strict decode to validate the wire and collect the tree. A nil
 // tree requests the original compatibility decoder (including v1 duplicate
 // name and invalid Unicode handling). Never publish a partial strict decode.
-func decodeOpenAISegmentCandidate(body []byte, tools bool) (map[string]any, bool) {
-	decoded, err := decodeOpenAIHistoryFields(body, true, tools)
+func prepareOpenAISegmentCandidate(ctx context.Context, body []byte, tools, prefix bool) (map[string]any, bool, error) {
+	decoded, err := decodeOpenAIHistoryFields(ctx, body, true, tools)
 	if err != nil {
-		return nil, false
+		if errors.Is(err, httputil.ErrRequestBodyMemoryBudget) {
+			return nil, false, err
+		}
+		return nil, false, nil
 	}
-	if plainResponsesText(decoded) || (tools && plainResponsesTools(decoded)) {
-		return decoded, true
+	eligible := plainResponsesText(decoded) || (tools && plainResponsesTools(decoded))
+	if prefix && eligible {
+		first := decoded["input"].([]any)[0].(map[string]any)
+		eligible = first["role"] == "user"
 	}
-	if materializeHistoryForRequest(decoded, len(body)) != nil {
-		return nil, false
+	if !eligible {
+		if err := materializeHistoryForRequest(ctx, decoded, len(body)); err != nil {
+			return nil, false, err
+		}
 	}
-	return decoded, false
+	return decoded, eligible, nil
 }
 
-func decodeOpenAIHistoryFields(body []byte, segmented, tools bool) (map[string]any, error) {
+func decodeOpenAIHistoryFields(ctx context.Context, body []byte, segmented, tools bool) (map[string]any, error) {
 	history := jsonv2.UnmarshalFromFunc(func(dec *jsontext.Decoder, dst *any) error {
 		if dec.PeekKind() != '"' {
 			return errors.ErrUnsupported
@@ -79,6 +95,11 @@ func decodeOpenAIHistoryFields(body []byte, segmented, tools bool) (map[string]a
 				if len(data) >= 4096 && bytes.IndexByte(data, '\\') < 0 && utf8.Valid(data) {
 					*dst = openAIWSPayloadStringView(data)
 					return nil
+				}
+				if len(data) >= 4096 && ctx != nil {
+					text, err := expandSegmentHistory(ctx, field[pos:], len(body), segmented)
+					*dst = text
+					return err
 				}
 			}
 		}
@@ -114,10 +135,42 @@ func canBorrowHistoryText(dec *jsontext.Decoder, path string, tools bool) bool {
 }
 
 func materializeHistoryText(decoded map[string]any) error {
-	return materializeHistoryForRequest(decoded, 0)
+	return materializeHistoryForRequest(context.Background(), decoded, 0)
 }
 
-func materializeHistoryForRequest(decoded map[string]any, requestBytes int) error {
+func expandSegmentHistory(ctx context.Context, quoted []byte, requestBytes int, strict bool) (string, error) {
+	// Both the native decoder and AppendUnquote can use this exact allocation.
+	// The string view keeps the entire backing store alive, even for short text.
+	capacity := len(quoted)
+	if !strict && !utf8.Valid(quoted) {
+		// A v1 decoder replaces each invalid byte with a three-byte U+FFFD.
+		for remaining := quoted; len(remaining) > 0; {
+			r, n := utf8.DecodeRune(remaining)
+			if r == utf8.RuneError && n == 1 {
+				capacity += 2
+			}
+			remaining = remaining[n:]
+		}
+	}
+	if err := httputil.ReserveRequestBodyMemory(ctx, int64(capacity)); err != nil {
+		return "", err
+	}
+	dst := make([]byte, 0, capacity)
+	if !strict {
+		// ReadToken already validated the syntax. Like Token.String, keep the
+		// replacement text on invalid Unicode instead of decoding a second copy.
+		text, _ := jsontext.AppendUnquote(dst, quoted)
+		return openAIWSPayloadStringView(text), nil
+	}
+	text, err := unquoteCodexHistory(dst, quoted, max(requestBytes, len(quoted)))
+	if err != nil {
+		httputil.ReleaseRequestBodyMemory(ctx, int64(capacity))
+		return "", err
+	}
+	return openAIWSPayloadStringView(text), nil
+}
+
+func materializeHistoryForRequest(ctx context.Context, decoded map[string]any, requestBytes int) error {
 	restore := func(item map[string]any, key string) error {
 		value, ok := item[key].(borrowedHistoryText)
 		if !ok {
@@ -125,11 +178,12 @@ func materializeHistoryForRequest(decoded map[string]any, requestBytes int) erro
 		}
 		text := value.quoted[1 : len(value.quoted)-1]
 		if bytes.IndexByte(text, '\\') >= 0 {
-			var err error
-			text, err = unquoteCodexHistory(nil, value.quoted, max(requestBytes, len(value.quoted)))
+			expanded, err := expandSegmentHistory(ctx, value.quoted, requestBytes, true)
 			if err != nil {
 				return err
 			}
+			item[key] = expanded
+			return nil
 		}
 		item[key] = openAIWSPayloadStringView(text)
 		return nil
@@ -181,6 +235,117 @@ func isJSONArrayIndex(index string) bool {
 }
 
 func canReuseOpenAIJSONWire(body []byte) bool { return jsontext.Value(body).IsValid() }
+
+// Keep a small envelope during sizing. Larger envelopes are replayed into
+// the admitted output itself, never grown into a second full-size buffer.
+type segmentJSONBuffer struct {
+	data []byte
+	n    int
+}
+
+func (w *segmentJSONBuffer) Write(p []byte) (int, error) {
+	if w.n < len(w.data) {
+		copy(w.data[w.n:], p)
+	}
+	w.n += len(p)
+	return len(p), nil
+}
+
+// MarshalWrite buffers an entire string token before calling Write. Replace
+// large values with empty strings at encoder-reported offsets, then quote
+// them in bounded pieces with exactly the upstream escaping options.
+func marshalSegmentJSON(ctx context.Context, decoded map[string]any) (out []byte, err error) {
+	type slot struct {
+		end  int
+		text string
+	}
+	var slots []slot
+	record := jsonv2.MarshalToFunc(func(enc *jsontext.Encoder, text string) error {
+		if len(text) < 4096 {
+			return errors.ErrUnsupported
+		}
+		if kind, n := enc.StackIndex(enc.StackDepth()); kind == '{' && n%2 == 0 {
+			return errors.ErrUnsupported
+		}
+		if err := enc.WriteToken(jsontext.String("")); err != nil {
+			return err
+		}
+		slots = append(slots, slot{int(enc.OutputOffset()) - 1, text})
+		return nil
+	})
+	encode := func(w *segmentJSONBuffer) error {
+		slots = slots[:0]
+		return jsonv2.MarshalWrite(w, decoded, json.DefaultOptionsV1(), jsontext.EscapeForHTML(false), jsonv2.WithMarshalers(record))
+	}
+	envelope := segmentJSONBuffer{data: make([]byte, 4096)}
+	if err := encode(&envelope); err != nil {
+		return nil, err
+	}
+	var chunk bytes.Buffer
+	quote := func(w *segmentJSONBuffer, text string) error {
+		for len(text) > 0 {
+			n := min(len(text), 4096)
+			for n < len(text) && n > 0 && !utf8.RuneStart(text[n]) {
+				n--
+			}
+			if n == 0 {
+				n = 4096 // invalid UTF-8: let the v1 encoder replace it
+			}
+			chunk.Reset()
+			if err := jsonv2.MarshalWrite(&chunk, text[:n], json.DefaultOptionsV1(), jsontext.EscapeForHTML(false)); err != nil {
+				return err
+			}
+			_, _ = w.Write(chunk.Bytes()[1 : chunk.Len()-1])
+			text = text[n:]
+		}
+		return nil
+	}
+	var extra segmentJSONBuffer
+	for _, s := range slots {
+		if err := quote(&extra, s.text); err != nil {
+			return nil, err
+		}
+	}
+	size := envelope.n + extra.n
+	if err := httputil.ReserveRequestBodyMemory(ctx, int64(size)); err != nil {
+		return nil, err
+	}
+	defer func() {
+		if err != nil {
+			httputil.ReleaseRequestBodyMemory(ctx, int64(size))
+		}
+	}()
+	out = make([]byte, size)
+	// The unread envelope always fits after the expanded prefix. copy handles
+	// overlap, so no second reservation or transient growth is needed.
+	if envelope.n > len(envelope.data) {
+		full := segmentJSONBuffer{data: out[extra.n:]}
+		if err := encode(&full); err != nil {
+			return nil, err
+		}
+		if full.n != envelope.n {
+			return nil, io.ErrShortBuffer
+		}
+		envelope = full
+	}
+	dst := segmentJSONBuffer{data: out}
+	start := 0
+	for _, s := range slots {
+		if s.end <= start || s.end >= envelope.n || string(envelope.data[s.end-1:s.end+1]) != `""` {
+			return nil, errSegmentWireChanged
+		}
+		_, _ = dst.Write(envelope.data[start:s.end])
+		if err := quote(&dst, s.text); err != nil {
+			return nil, err
+		}
+		start = s.end
+	}
+	_, _ = dst.Write(envelope.data[start:envelope.n])
+	if dst.n != size {
+		return nil, io.ErrShortBuffer
+	}
+	return out, nil
+}
 
 // A transform can discard most of the request. Above the normal allocation
 // cap, grow only for text still present in the outgoing history. Counting

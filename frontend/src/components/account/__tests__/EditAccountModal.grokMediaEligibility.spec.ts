@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { defineComponent } from 'vue'
-import { mount } from '@vue/test-utils'
+import { flushPromises, mount } from '@vue/test-utils'
 
 const {
   updateAccountMock,
@@ -73,9 +73,9 @@ function mountModal(value = account()) {
   })
 }
 
-async function waitForEligibility(wrapper: ReturnType<typeof mountModal>) {
+async function waitForEligibility(wrapper: ReturnType<typeof mountModal>, id = 12) {
   await vi.waitFor(() => {
-    expect(getEligibilityMock).toHaveBeenCalledWith(12)
+    expect(getEligibilityMock).toHaveBeenCalledWith(id)
     expect(wrapper.get('[data-testid="grok-media-eligibility-mode"]').attributes('disabled')).toBeUndefined()
     expect(wrapper.find('[data-testid="grok-media-eligibility-status"]').exists()).toBe(true)
   })
@@ -93,6 +93,60 @@ describe('EditAccountModal Grok media eligibility', () => {
     updateEligibilityMock.mockImplementation(async (_id: number, mode: string) => ({
       account_id: 12, mode, eligible: mode === 'enabled', reason: mode === 'enabled' ? 'override_enabled' : 'override_disabled'
     }))
+  })
+
+  it('finishes saving the submitted mode without changing or closing the next account', async () => {
+    let finish!: (value: ReturnType<typeof account>) => void
+    updateAccountMock.mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+    const wrapper = mountModal()
+    await waitForEligibility(wrapper)
+    const mode = () => wrapper.get<HTMLSelectElement>('[data-testid="grok-media-eligibility-mode"]')
+    await mode().setValue('enabled')
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    await vi.waitFor(() => expect(updateAccountMock).toHaveBeenCalledTimes(1))
+    await wrapper.setProps({ show: false })
+    await wrapper.setProps({ show: true, account: { ...account(), id: 13 } })
+    await waitForEligibility(wrapper, 13)
+    await mode().setValue('disabled')
+    finish(account())
+    await flushPromises()
+    expect(updateEligibilityMock.mock.calls).toEqual([[12, 'enabled']])
+    expect(wrapper.emitted('updated')).toEqual([[expect.objectContaining({
+      id: 12, extra: expect.objectContaining({ grok_media_eligible: true })
+    })]])
+    expect(mode().element.value).toBe('disabled')
+    expect(wrapper.emitted('close')).toBeUndefined()
+    wrapper.unmount()
+  })
+
+  it('does not refresh an old eligibility failure into a second dialog or unlock its pending save', async () => {
+    let fail!: (error: Error) => void
+    updateEligibilityMock.mockReturnValueOnce(new Promise((_, reject) => { fail = reject }))
+    const wrapper = mountModal()
+    await waitForEligibility(wrapper)
+    await wrapper.get('[data-testid="grok-media-eligibility-mode"]').setValue('enabled')
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    expect(updateEligibilityMock).toHaveBeenCalledWith(12, 'enabled')
+
+    const next = { ...account(), id: 13 }
+    await wrapper.setProps({ account: next })
+    await waitForEligibility(wrapper, 13)
+    let finish!: (value: typeof next) => void
+    updateAccountMock.mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+    await wrapper.get('form').trigger('submit')
+    expect(updateAccountMock).toHaveBeenLastCalledWith(13, expect.anything())
+    fail(new Error('old save failed'))
+    await flushPromises()
+    expect(getEligibilityMock.mock.calls).toEqual([[12], [13]])
+    expect(showErrorMock).not.toHaveBeenCalled()
+    expect(wrapper.get('[data-tour="account-form-submit"]').attributes('disabled')).toBeDefined()
+    expect(wrapper.emitted('close')).toBeUndefined()
+    finish(next)
+    await flushPromises()
+    expect(wrapper.emitted('close')).toHaveLength(1)
+    expect(updateEligibilityMock).toHaveBeenCalledTimes(1)
+    wrapper.unmount()
   })
 
   it('shows only for Grok OAuth and fills the current decision', async () => {

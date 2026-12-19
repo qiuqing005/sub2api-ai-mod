@@ -97,28 +97,38 @@
           </template>
         </UsageFilters>
 
+        <div v-if="(activeTab === 'usage' && logsFailed) || (activeTab === 'errors' && errListFailed)" role="alert"
+          class="flex flex-wrap items-center justify-center gap-3 p-6 text-sm text-red-600 dark:text-red-400">
+          {{ t(activeTab === 'usage' ? 'usage.failedToLoad' : 'usage.errors.failedToLoad') }}
+          <button type="button" class="btn btn-secondary" data-testid="usage-retry" :disabled="pendingFilters"
+            @click="activeTab === 'usage' ? loadLogs() : loadAdminErrors()">
+            <Icon name="refresh" size="sm" />{{ t('common.retry') }}
+          </button>
+        </div>
         <div v-show="activeTab === 'usage'" class="overflow-hidden rounded-b-2xl">
           <InflightUsagePanel v-if="activeTab === 'usage' && extensions.usage_inflight_enabled"
             admin :inspect="canInspect" :filters="filters" @user-click="handleUserClick" />
-          <UsageTable
-            flat
-            :inspect-requests="canInspect"
-            :data="usageLogs"
-            :loading="loading"
-            :display="usageDisplay"
-            @reorder="reorder('usage', $event)"
-            :report="reportDisplay"
-            @settings="editing = 'report'"
-            :server-side-sort="true"
-            :default-sort-key="'created_at'"
-            :default-sort-order="'desc'"
-            @sort="handleSort"
-            @userClick="handleUserClick"
-            @ipGeoBatchFailed="handleIpGeoBatchFailed"
-          />
+          <div v-show="!logsFailed">
+            <UsageTable
+              flat
+              :inspect-requests="canInspect"
+              :data="usageLogs"
+              :loading="loading"
+              :display="usageDisplay"
+              @reorder="reorder('usage', $event)"
+              :report="reportDisplay"
+              @settings="editing = 'report'"
+              :server-side-sort="true"
+              :default-sort-key="'created_at'"
+              :default-sort-order="'desc'"
+              @sort="handleSort"
+              @userClick="handleUserClick"
+              @ipGeoBatchFailed="handleIpGeoBatchFailed"
+            />
+          </div>
           <Pagination v-if="pagination.total > 0" :page="pagination.page" :total="pagination.total" :page-size="pagination.page_size" @update:page="handlePageChange" @update:pageSize="handlePageSizeChange" />
         </div>
-        <div v-show="activeTab === 'errors'" class="overflow-hidden rounded-b-2xl">
+        <div v-show="activeTab === 'errors' && !errListFailed" class="overflow-hidden rounded-b-2xl">
           <OpsErrorLogTable
             flat
             :rows="errRows" :total="errTotal" :loading="errLoading"
@@ -396,23 +406,39 @@ const buildUsageListParams = (
 }
 
 const logsCurrent = ref(false)
+const logsFailed = ref(false)
 const completeRows = computed(() => logsCurrent.value && !endpointStatsLoading.value && pagination.page === 1
   && pagination.total === usageLogs.value.length && usageStats.value?.total_requests === usageLogs.value.length
   ? usageLogs.value : undefined)
+const clearLogs = () => {
+  usageLogs.value = []
+  pagination.total = 0
+}
 const loadLogs = async () => {
   logsCurrent.value = false
-  abortController?.abort(); const c = new AbortController(); abortController = c; loading.value = true
+  logsFailed.value = false
+  abortController?.abort()
+  const controller = new AbortController()
+  abortController = controller
+  loading.value = true
   try {
     const res = await adminAPI.usage.list(
       buildUsageListParams(pagination.page, pagination.page_size, false),
-      { signal: c.signal }
+      { signal: controller.signal }
     )
-    if (!c.signal.aborted) {
+    if (!controller.signal.aborted) {
       usageLogs.value = res.items
       pagination.total = res.total
       logsCurrent.value = true
     }
-  } catch (error: any) { if(error?.name !== 'AbortError') console.error('Failed to load usage logs:', error) } finally { if(abortController === c) loading.value = false }
+  } catch (error: any) {
+    if (controller.signal.aborted || error?.name === 'AbortError' || error?.code === 'ERR_CANCELED') return
+    clearLogs()
+    logsFailed.value = true
+    if (activeTab.value === 'usage') appStore.showError(t('usage.failedToLoad'))
+  } finally {
+    if (abortController === controller) loading.value = false
+  }
 }
 const loadStats = async (force = false) => {
   const seq = ++statsReqSeq
@@ -536,22 +562,41 @@ const loadChartData = async () => {
     if (signal.aborted || seq !== chartReqSeq) return
     trendData.value = snapshot.trend || []
     groupStats.value = snapshot.groups || []
-  } catch (error) { if (!signal.aborted) console.error('Failed to load chart data:', error) } finally { if (seq === chartReqSeq) chartsLoading.value = false }
+  } catch (error) {
+    if (signal.aborted || seq !== chartReqSeq) return
+    trendData.value = []
+    groupStats.value = []
+    console.error('Failed to load chart data:', error)
+  } finally {
+    if (seq === chartReqSeq) chartsLoading.value = false
+  }
 }
 const applyFilters = () => {
   pagination.page = 1
+  clearLogs()
+  usageStats.value = null
+  inboundEndpointStats.value = []
+  upstreamEndpointStats.value = []
+  endpointPathStats.value = []
+  requestedModelStats.value = []
+  upstreamModelStats.value = []
+  mappingModelStats.value = []
+  trendData.value = []
+  groupStats.value = []
   invalidateModelStatsCache()
   loadLogs()
   loadStats()
   loadModelStats(modelDistributionSource.value, true)
   loadChartData()
   errPage.value = 1
+  errListFailed.value = false
+  errRows.value = []
+  errTotal.value = 0
   if (activeTab.value === 'errors') {
     loadAdminErrors()
   } else {
     ++errReqSeq
     errLoading.value = false
-    errRows.value = []
   }
 }
 const refreshData = () => {
@@ -716,6 +761,7 @@ const switchTab = (tab: DetailTab) => {
 // Error tab state
 const errRows = ref<OpsErrorLog[]>([])
 const errLoading = ref(false)
+const errListFailed = ref(false)
 const errPage = ref(1)
 const errPageSize = ref(20)
 const errTotal = ref(0)
@@ -731,6 +777,7 @@ const toRFC3339 = (d: string | undefined, endOfDay = false): string | undefined 
 let errReqSeq = 0
 const loadAdminErrors = async () => {
   const seq = ++errReqSeq
+  errListFailed.value = false
   errLoading.value = true
   try {
     const resp = await listErrorLogs({
@@ -757,6 +804,7 @@ const loadAdminErrors = async () => {
     errTotal.value = resp.total
   } catch (error) {
     if (seq !== errReqSeq) return
+    errListFailed.value = true
     errRows.value = []
     errTotal.value = 0
     console.error('Failed to load admin errors:', error)
@@ -784,7 +832,11 @@ onMounted(() => {
   loadModelStats(modelDistributionSource.value, true)
   void loadChartData()
 })
-onUnmounted(() => { abortController?.abort(); exportAbortController?.abort() })
+onUnmounted(() => {
+  ++errReqSeq
+  abortController?.abort()
+  exportAbortController?.abort()
+})
 
 watch(modelDistributionSource, (source) => {
   void loadModelStats(source)

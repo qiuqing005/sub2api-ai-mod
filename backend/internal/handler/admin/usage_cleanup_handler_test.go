@@ -346,9 +346,39 @@ func TestUsageHandlerCreateCleanupTaskSuccess(t *testing.T) {
 	require.Equal(t, "gpt-4", *created.Filters.Model)
 
 	start := time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)
-	end := time.Date(2024, 1, 2, 0, 0, 0, 0, time.UTC).Add(24*time.Hour - time.Nanosecond)
+	end := time.Date(2024, 1, 3, 0, 0, 0, 0, time.UTC)
 	require.True(t, created.Filters.StartTime.Equal(start))
 	require.True(t, created.Filters.EndTime.Equal(end))
+}
+
+func TestUsageHandlerCreateCleanupTaskDayBoundary(t *testing.T) {
+	for _, tc := range []struct {
+		date string
+		want time.Duration
+	}{{"2026-03-08", 23 * time.Hour}, {"2026-11-01", 25 * time.Hour}} {
+		t.Run(tc.date, func(t *testing.T) {
+			repo := &cleanupRepoStub{}
+			cfg := &config.Config{UsageCleanup: config.UsageCleanupConfig{Enabled: true, MaxRangeDays: 1}}
+			svc := service.NewUsageCleanupService(repo, nil, nil, cfg)
+			defer svc.Stop()
+			router := setupCleanupRouter(svc, 99)
+			body, err := json.Marshal(map[string]string{
+				"start_date": tc.date, "end_date": tc.date, "timezone": "America/New_York",
+			})
+			require.NoError(t, err)
+			req := httptest.NewRequest(http.MethodPost, "/api/v1/admin/usage/cleanup-tasks", bytes.NewReader(body))
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, req)
+			require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+			repo.mu.Lock()
+			defer repo.mu.Unlock()
+			require.Len(t, repo.created, 1)
+			f := repo.created[0].Filters
+			require.Equal(t, tc.want, f.EndTime.Sub(f.StartTime))
+			require.Equal(t, "00:00:00", f.EndTime.Format("15:04:05"))
+		})
+	}
 }
 
 func TestUsageHandlerListCleanupTasksUnavailable(t *testing.T) {

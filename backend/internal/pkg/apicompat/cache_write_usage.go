@@ -86,9 +86,18 @@ func hasCacheWriteFields(raw string) bool {
 func cacheWriteTotal(usage, input, prompt gjson.Result) (int, bool) {
 	for _, key := range []string{"cache_write_tokens", "cache_creation_tokens", "cache_write_input_tokens", "cache_creation_input_tokens"} {
 		for _, node := range []gjson.Result{input, prompt} {
-			if n, ok := cacheWriteAggregate(node.Get(key)); ok {
-				// Even an explicit nested zero overrides compatibility aliases.
+			value := node.Get(key)
+			if n, ok := cacheWriteAggregate(value); ok {
 				return n, true
+			}
+			// Responses can use null placeholders alongside creation aliases.
+			// Typed Chat treats even a null write as explicit. Invalid counts
+			// must never be replaced by a chargeable alias in either protocol.
+			if key == "cache_write_tokens" && value.Exists() {
+				if value.Type == gjson.Null && usage.Get("input_tokens").Type == gjson.Number && !usage.Get("prompt_tokens").Exists() {
+					continue
+				}
+				return 0, true
 			}
 		}
 	}

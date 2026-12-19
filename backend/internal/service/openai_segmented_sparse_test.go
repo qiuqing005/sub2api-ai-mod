@@ -4,6 +4,7 @@ package service
 
 import (
 	"bytes"
+	"context"
 	"encoding/json/jsontext"
 	"io"
 	"net/http"
@@ -105,7 +106,7 @@ func TestSegmentedSparseEscapesAndJoins(t *testing.T) {
 	} {
 		var b segmentedOpenAIBody
 		q := []byte(`"` + strings.Repeat("a", segmentMaxEnvelope) + value + `"`)
-		require.True(t, b.appendHistoryWire(borrowedHistoryText{quoted: q}))
+		require.NoError(t, b.appendHistoryWire(context.Background(), borrowedHistoryText{quoted: q}))
 		want := bytes.Contains(b.bytes(), []byte(openAICompatClaudeCodeTodoGuardMarker)) ||
 			bytes.Contains(b.bytes(), []byte(openAICompatClaudeCodeTodoGuardLegacyMarker))
 		require.Equal(t, want, b.hasBridgeMarker())

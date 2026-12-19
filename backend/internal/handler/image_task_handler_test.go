@@ -214,7 +214,10 @@ func TestAsyncImageHandlerSubmitRejectsWhenBodyCannotBeRetained(t *testing.T) {
 				ctx, release := pkghttputil.WithRequestBodyMemoryBudget(c.Request.Context(), budget)
 				defer release()
 				c.Request = c.Request.WithContext(ctx)
-				c.Request.Body = pkghttputil.NewPrereadBody([]byte(requestBody))
+				// This fixture reserves exactly len(requestBody); a string conversion can have spare capacity.
+				payload := make([]byte, len(requestBody))
+				copy(payload, requestBody)
+				c.Request.Body = pkghttputil.NewPrereadBody(payload)
 				if tt.chargeRequest {
 					require.NoError(t, pkghttputil.ReserveRequestBodyMemory(ctx, int64(len(requestBody))))
 				} else {

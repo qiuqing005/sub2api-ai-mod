@@ -4,6 +4,7 @@ package payment
 
 import (
 	"context"
+	"errors"
 	"time"
 )
 
@@ -180,6 +181,13 @@ type PaymentNotification struct {
 	Metadata map[string]string
 }
 
+// Only these errors prove that no refund can settle. All other submission
+// errors are ambiguous unless the provider returned a definitive status.
+var (
+	ErrRefundNotSubmitted = errors.New("refund not submitted")
+	ErrRefundRejected     = errors.New("refund rejected")
+)
+
 // RefundRequest contains the parameters for requesting a refund.
 type RefundRequest struct {
 	TradeNo string
@@ -195,7 +203,7 @@ type RefundQueryRequest struct {
 	OrderID  string
 	RefundID string
 	Amount   string
-	// RequestedAt 为退款进入 pending 的时间；零值表示未知。
+	// RequestedAt is the dispatch time, or the pending audit time on older orders.
 	RequestedAt time.Time
 }
 

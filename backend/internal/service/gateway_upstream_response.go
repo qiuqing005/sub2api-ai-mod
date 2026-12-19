@@ -1083,7 +1083,7 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 			}
 		}
 
-		usagePatch := s.extractSSEUsagePatch(event, dataLine)
+		usagePatch := s.extractSSEUsagePatch(event, dataLine, mappedModel)
 		if anthropicStreamEventIsTerminal(eventName, dataLine) {
 			sawTerminalEvent = true
 		}
@@ -1399,9 +1399,10 @@ type sseUsagePatch struct {
 	hasCacheCreation5m       bool
 	cacheCreation1hTokens    int
 	hasCacheCreation1h       bool
+	resetCacheCreation       bool
 }
 
-func (s *GatewayService) extractSSEUsagePatch(event map[string]any, data string) *sseUsagePatch {
+func (s *GatewayService) extractSSEUsagePatch(event map[string]any, data string, models ...string) *sseUsagePatch {
 	if len(event) == 0 {
 		return nil
 	}
@@ -1454,17 +1455,20 @@ func (s *GatewayService) extractSSEUsagePatch(event map[string]any, data string)
 		}
 
 		patch := extractAnthropicPromptPatch(usageObj, data, "usage")
-		if v, ok := parseSSEUsageInt(usageObj["input_tokens"]); ok && v > 0 {
+		read, _ := parseSSEUsageInt(usageObj["cache_read_input_tokens"])
+		corrected := nativeClaudeCacheSnapshot(models, read)
+		if v, ok := parseSSEUsageInt(usageObj["input_tokens"]); ok && (v > 0 || corrected && v == 0) {
 			patch.inputTokens = v
 			patch.hasInputTokens = true
 		}
-		if v, ok := parseSSEUsageInt(usageObj["output_tokens"]); ok && v > 0 {
+		if v, ok := parseSSEUsageInt(usageObj["output_tokens"]); ok && (v > 0 || corrected && v == 0) {
 			patch.outputTokens = v
 			patch.hasOutputTokens = true
 		}
 		if v, ok := parseSSEUsageInt(usageObj["cache_creation_input_tokens"]); ok && v >= 0 {
 			patch.cacheCreationInputTokens = v
 			patch.hasCacheCreationInput = true
+			patch.resetCacheCreation = corrected && v == 0
 		}
 		if v, ok := parseSSEUsageInt(usageObj["cache_read_input_tokens"]); ok {
 			patch.cacheReadInputTokens = max(v, 0)
@@ -1520,6 +1524,9 @@ func mergeSSEUsagePatch(usage *ClaudeUsage, patch *sseUsagePatch) {
 
 	if patch.hasInputTokens {
 		usage.InputTokens = patch.inputTokens
+	}
+	if patch.resetCacheCreation {
+		usage.resetCacheCreation()
 	}
 	if patch.hasCacheCreationInput && (patch.cacheCreationInputTokens > 0 || usage.CacheCreationInputTokens <= 0) {
 		usage.CacheCreationInputTokens = patch.cacheCreationInputTokens

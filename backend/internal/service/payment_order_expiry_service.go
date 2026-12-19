@@ -16,8 +16,8 @@ const (
 	// paymentOrderExpiryLeaderLockKey gates the periodic reconcile + expiry sweep so
 	// that only one instance issues the upstream payment-provider calls per cycle.
 	paymentOrderExpiryLeaderLockKey = "payment:order:expiry:leader"
-	// paymentOrderExpiryLeaderLockTTL must exceed the combined reconcile + expiry
-	// timeouts (2 * expiryCheckTimeout) so the lock never expires mid-run.
+	// Allow for payment reconciliation, expiry, refund queries and a final
+	// detached local settlement before leadership can expire.
 	paymentOrderExpiryLeaderLockTTL = 3 * time.Minute
 )
 
@@ -32,6 +32,10 @@ type PaymentOrderExpiryService struct {
 	lockCache  LeaderLockCache
 	db         *sql.DB
 	instanceID string
+
+	// Owned by the single expiry loop, under the existing leader lock.
+	nextRefundCheck time.Time
+	refundCursor    int64
 }
 
 func NewPaymentOrderExpiryService(paymentSvc *PaymentService, interval time.Duration) *PaymentOrderExpiryService {
@@ -107,13 +111,12 @@ func (s *PaymentOrderExpiryService) runOnce() {
 	}
 
 	expireCtx, cancel := context.WithTimeout(context.Background(), expiryCheckTimeout)
-	defer cancel()
 	expired, err := s.paymentSvc.ExpireTimedOutOrders(expireCtx)
+	cancel()
 	if err != nil {
 		slog.Error("[PaymentOrderExpiry] failed to expire orders", "error", err)
-		return
-	}
-	if expired > 0 {
+	} else if expired > 0 {
 		slog.Info("[PaymentOrderExpiry] expired timed-out orders", "count", expired)
 	}
+	s.reconcileRefunds(time.Now())
 }

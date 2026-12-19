@@ -425,6 +425,18 @@ func ExtractResponsesReasoningEffortFromBody(body []byte, modelCandidates ...str
 	return &normalized
 }
 
+// Only the native cumulative read snapshot can replace an earlier input or
+// write count with zero. Other providers use zeros as unchanged placeholders.
+func nativeClaudeCacheSnapshot(models []string, read int) bool {
+	return read > 0 && len(models) > 0 && strings.HasPrefix(strings.ToLower(models[0]), "claude")
+}
+
+func (u *ClaudeUsage) resetCacheCreation() {
+	u.CacheCreationInputTokens, u.CacheCreation5mTokens, u.CacheCreation1hTokens = 0, 0, 0
+	u.cacheCreationInputTokensPresent = true
+	u.cacheCreationInputTokensFromDetails = false
+}
+
 func mergeAnthropicUsage(dst *ClaudeUsage, src apicompat.AnthropicUsage, models ...string) {
 	if dst == nil {
 		return
@@ -444,9 +456,9 @@ func mergeAnthropicUsage(dst *ClaudeUsage, src apicompat.AnthropicUsage, models 
 		cacheReadTokens = max(*src.PromptCacheHitTokens, 0)
 		hasCacheReadTokens = true
 	}
-	if len(models) > 0 && strings.HasPrefix(strings.ToLower(models[0]), "claude") &&
-		src.HasCacheCreationInputTokens() && src.CacheCreationInputTokens == 0 && src.CacheCreation == nil && src.CacheReadInputTokens > 0 {
-		dst.CacheCreationInputTokens, dst.CacheCreation5mTokens, dst.CacheCreation1hTokens = 0, 0, 0
+	corrected := nativeClaudeCacheSnapshot(models, src.CacheReadInputTokens)
+	if corrected && src.HasCacheCreationInputTokens() && src.CacheCreationInputTokens == 0 {
+		dst.resetCacheCreation()
 	}
 	mergeAnthropicCacheCreationUsage(dst, src)
 
@@ -462,8 +474,7 @@ func mergeAnthropicUsage(dst *ClaudeUsage, src apicompat.AnthropicUsage, models 
 		// stream uses independent input and cache fields.
 		// Some compatible providers send zero as an unchanged input bucket.
 		// Native Claude cumulative usage distinguishes explicit zero from omission.
-		nativeClaude := len(models) > 0 && strings.HasPrefix(strings.ToLower(models[0]), "claude")
-		if src.InputTokens > 0 || (nativeClaude && src.HasInputTokens() && src.CacheReadInputTokens > 0) {
+		if src.InputTokens > 0 || (corrected && src.HasInputTokens()) {
 			dst.InputTokens = src.InputTokens
 		}
 	}
@@ -471,7 +482,7 @@ func mergeAnthropicUsage(dst *ClaudeUsage, src apicompat.AnthropicUsage, models 
 		dst.CacheReadInputTokens = cacheReadTokens
 	}
 	normalizeAnthropicPromptTotal(dst, src.PromptTokens, src.PromptCacheMissTokens)
-	if src.OutputTokens > 0 || (src.HasOutputTokens() && src.CacheReadInputTokens > 0) {
+	if src.OutputTokens > 0 || (corrected && src.HasOutputTokens() && src.OutputTokens == 0) {
 		dst.OutputTokens = src.OutputTokens
 	}
 	if src.OutputTokensDetails != nil {

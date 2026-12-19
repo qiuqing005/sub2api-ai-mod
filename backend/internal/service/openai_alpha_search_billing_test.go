@@ -42,6 +42,41 @@ func TestCalculateWebSearchCostDefaultAndOverride(t *testing.T) {
 	require.Empty(t, cost.BillingMode)
 }
 
+func TestWebSearchSettlementUsesEffectiveNonPeakRate(t *testing.T) {
+	now := time.Date(2026, 1, 15, 12, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name     string
+		rate     float64
+		override *float64
+		expires  time.Time
+		want     float64
+	}{
+		{"temporary free", 0, nil, now.Add(time.Hour), 0},
+		{"temporary discount", 0.5, nil, now.Add(time.Hour), 0.5},
+		{"user wins", 0, float64Ptr(1.5), now.Add(time.Hour), 1.5},
+		{"expired at request time", 0, nil, now, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logs := &openAIRecordUsageLogRepoStub{inserted: true}
+			bills := &openAIRecordUsageBillingRepoStub{}
+			s := newOpenAIRecordUsageServiceWithBillingRepoForTest(logs, bills, &openAIRecordUsageUserRepoStub{}, &openAIRecordUsageSubRepoStub{}, &openAIUserGroupRateRepoStub{rate: tc.override})
+			group := &Group{ID: 14, RateMultiplier: 2, Platform: PlatformOpenAI,
+				SubscriptionType: "subscription", PeakRateEnabled: true, PeakStart: "00:00", PeakEnd: "23:59", PeakRateMultiplier: 3,
+				TemporaryRateEnabled: true, TemporaryRateExpiresAt: &tc.expires, TemporaryRateMultiplier: tc.rate}
+			err := s.RecordUsage(context.Background(), &OpenAIRecordUsageInput{
+				APIKey: &APIKey{ID: 16, GroupID: &group.ID, Group: group}, User: &User{ID: 17}, Account: &Account{ID: 18, Platform: PlatformOpenAI},
+				Result: &OpenAIForwardResult{RequestID: "alpha-search", Model: "gpt-5.1", WebSearchCalls: 1}, PricingAt: now,
+			})
+			require.NoError(t, err)
+			require.NotNil(t, logs.lastLog)
+			require.NotNil(t, bills.lastCmd)
+			require.Equal(t, tc.want, logs.lastLog.RateMultiplier)
+			require.InDelta(t, 0.01*tc.want, logs.lastLog.ActualCost, 1e-12)
+			require.InDelta(t, logs.lastLog.ActualCost, bills.lastCmd.BalanceCost, 1e-12)
+		})
+	}
+}
+
 func TestCalculateOpenAIRecordUsageCostWebSearchPerCall(t *testing.T) {
 	t.Parallel()
 	svc := &OpenAIGatewayService{billingService: &BillingService{}}

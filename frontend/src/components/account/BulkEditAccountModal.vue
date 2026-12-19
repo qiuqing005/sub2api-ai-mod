@@ -10,7 +10,7 @@
       <div class="flex flex-wrap items-center justify-between gap-2">
         <p class="flex items-center gap-2 text-sm text-gray-700 dark:text-gray-300">
           <Icon name="users" size="md" class="shrink-0 text-primary-600 dark:text-primary-400" />
-          {{ t('admin.accounts.bulkEdit.selectionInfo', { count: targetMode === 'filtered' ? targetPreviewCount : accountIds.length }) }}
+          {{ t('admin.accounts.bulkEdit.selectionInfo', { count: targetPreviewCount }) }}
         </p>
         <span aria-live="polite" data-testid="bulk-change-count" class="text-xs font-medium tabular-nums text-primary-700 dark:text-primary-300">
           {{ t('admin.accounts.editor.pending', { count: changeCount }) }}
@@ -1675,9 +1675,9 @@
   </BaseDialog>
 
   <ConfirmDialog
-    :show="showMixedChannelWarning"
+    :show="!!pendingConfirmation"
     :title="t('admin.accounts.mixedChannelWarningTitle')"
-    :message="mixedChannelWarningMessage"
+    :message="pendingConfirmation?.message ?? ''"
     :confirm-text="t('common.confirm')"
     :cancel-text="t('common.cancel')"
     :danger="true"
@@ -1687,7 +1687,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, watch, computed } from 'vue'
+import { ref, shallowRef, watch, computed, onBeforeUnmount } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useAppStore } from '@/stores/app'
 import { adminAPI } from '@/api/admin'
@@ -1758,8 +1758,10 @@ interface Props {
   selectedTypes: AccountType[]
   target?: {
     mode: 'selected' | 'filtered'
+    accountIds?: number[]
     filters?: Record<string, unknown>
     previewCount?: number
+    metadataComplete?: boolean
     environmentEligible?: boolean
     codexStrategyEligible?: boolean
     selectedPlatforms?: AccountPlatform[]
@@ -1782,9 +1784,18 @@ const configPanel = ref<InstanceType<typeof AccountConfigPanel>>()
 
 // Platform awareness
 const targetMode = computed(() => props.target?.mode ?? 'selected')
-const targetPreviewCount = computed(() => props.target?.previewCount ?? props.accountIds.length)
+const targetAccountIds = computed(() => props.target?.accountIds ?? props.accountIds)
+const targetPreviewCount = computed(() => targetMode.value === 'filtered'
+  ? props.target?.previewCount ?? 0 : targetAccountIds.value.length)
 const targetSelectedPlatforms = computed(() => props.target?.selectedPlatforms ?? props.selectedPlatforms)
 const targetSelectedTypes = computed(() => props.target?.selectedTypes ?? props.selectedTypes)
+const allTargetsOllama = computed(() => {
+  const platforms = targetSelectedPlatforms.value
+  // A deduplicated preview cannot prove that every target is an Ollama account.
+  const complete = props.target?.metadataComplete ??
+    (targetMode.value === 'selected' && platforms.length === targetAccountIds.value.length)
+  return complete && targetPreviewCount.value > 0 && platforms.length > 0 && platforms.every(p => p === 'ollama_cloud')
+})
 // Grok 快捷端点仅在所选账号全部为 grok 平台时展示（其他平台不显示）
 const allTargetsGrok = computed(
   () =>
@@ -1939,9 +1950,13 @@ const enableRpmLimit = ref(false)
 
 // State - field values
 const submitting = ref(false)
-const showMixedChannelWarning = ref(false)
-const mixedChannelWarningMessage = ref('')
-const pendingUpdatesForConfirm = ref<Record<string, unknown> | null>(null)
+type BulkSubmission = {
+  session: number
+  target: { filters: Record<string, unknown> } | { accountIds: number[] }
+  updates: Record<string, unknown>
+}
+let bulkSession = 0
+const pendingConfirmation = shallowRef<{ submission: BulkSubmission; message: string } | null>(null)
 const baseUrl = ref('')
 const modelRestrictionMode = ref<'whitelist' | 'mapping'>('whitelist')
 const allowedModels = ref<string[]>([])
@@ -2321,7 +2336,8 @@ const buildUpdatePayload = (): Record<string, unknown> | null => {
     const baseUrlValue = baseUrl.value.trim()
     if (baseUrlValue) {
       credentials.base_url = baseUrlValue
-      if (props.selectedPlatforms.length > 0 && props.selectedPlatforms.every((p) => p === 'ollama_cloud')) {
+      if (allTargetsOllama.value) {
+        updates.expected_platform = 'ollama_cloud'
         const anthropicBase = baseUrlValue.replace(/\/v1\/?$/, '') || baseUrlValue
         credentials.api_base_urls = {
           chat_completions: baseUrlValue,
@@ -2404,7 +2420,7 @@ const buildUpdatePayload = (): Record<string, unknown> | null => {
       credentials.model_mapping = modelMapping ?? {}
       credentialsChanged = true
     }
-    if (props.selectedPlatforms.includes('ollama_cloud')) {
+    if (allTargetsOllama.value) {
       ensureExtra().allowed_models = null
     }
   }
@@ -2552,48 +2568,23 @@ const buildUpdatePayload = (): Record<string, unknown> | null => {
   return Object.keys(updates).length > 0 ? updates : null
 }
 
-const mixedChannelConfirmed = ref(false)
-
-// 是否需要预检查：改了分组 + 全是单一的 antigravity 或 anthropic 平台
-// 多平台混合的情况由 submitBulkUpdate 的 409 catch 兜底
-const canPreCheck = () =>
-  enableGroups.value &&
-  groupIds.value.length > 0 &&
-  targetSelectedPlatforms.value.length === 1 &&
-  (targetSelectedPlatforms.value[0] === 'antigravity' || targetSelectedPlatforms.value[0] === 'anthropic')
+const invalidateBulkSession = () => {
+  bulkSession++
+  pendingConfirmation.value = null
+  submitting.value = false
+}
+watch([() => props.show, () => props.target, () => targetMode.value === 'selected' ? targetAccountIds.value : null], invalidateBulkSession)
+onBeforeUnmount(invalidateBulkSession)
 
 const handleClose = () => {
-  showMixedChannelWarning.value = false
-  mixedChannelWarningMessage.value = ''
-  pendingUpdatesForConfirm.value = null
-  mixedChannelConfirmed.value = false
+  invalidateBulkSession()
   emit('close')
 }
 
-// 预检查：提交前调接口检测，有风险就弹窗阻止，返回 false 表示需要用户确认
-const preCheckMixedChannelRisk = async (built: Record<string, unknown>): Promise<boolean> => {
-  if (!canPreCheck()) return true
-  if (mixedChannelConfirmed.value) return true
-
-  try {
-    const result = await adminAPI.accounts.checkMixedChannelRisk({
-      platform: targetSelectedPlatforms.value[0],
-      group_ids: groupIds.value
-    })
-    if (!result.has_risk) return true
-
-    pendingUpdatesForConfirm.value = built
-    mixedChannelWarningMessage.value = result.message || t('admin.accounts.bulkEdit.failed')
-    showMixedChannelWarning.value = true
-    return false
-  } catch (error: any) {
-    appStore.showError(error.message || t('admin.accounts.bulkEdit.failed'))
-    return false
-  }
-}
-
 const handleSubmit = async () => {
-  if (targetMode.value === 'selected' && props.accountIds.length === 0) {
+  if (!props.show || submitting.value || pendingConfirmation.value) return
+  const filters = targetMode.value === 'filtered' ? props.target?.filters : undefined
+  if (targetMode.value === 'filtered' ? !filters : !targetAccountIds.value.length) {
     appStore.showError(t('admin.accounts.bulkEdit.noSelection'))
     return
   }
@@ -2647,27 +2638,37 @@ const handleSubmit = async () => {
     count: targetPreviewCount.value,
     fields: clearing.map(key => key === 'model_mapping' ? t('admin.accounts.modelWhitelist') : 'Compact').join(' / ')
   }))) return
-  const canContinue = await preCheckMixedChannelRisk(built)
-  if (!canContinue) return
-
-  await submitBulkUpdate(built)
+  // Snapshot the JSON request, including nested reactive form values, before any await.
+  const submission: BulkSubmission = {
+    session: bulkSession,
+    target: filters ? { filters: { ...filters } } : { accountIds: [...targetAccountIds.value] },
+    updates: JSON.parse(JSON.stringify(built))
+  }
+  await submitBulkUpdate(submission)
 }
 
-const submitBulkUpdate = async (baseUpdates: Record<string, unknown>) => {
-  // 无论是预检查确认还是 409 兜底确认，只要 mixedChannelConfirmed 为 true 就带上 flag
-  const updates = mixedChannelConfirmed.value
-    ? { ...baseUpdates, confirm_mixed_channel_risk: true }
-    : baseUpdates
-
+const submitBulkUpdate = async (submission: BulkSubmission, confirmed = false) => {
+  const { target, session, updates } = submission
+  if (session !== bulkSession || !props.show || submitting.value) return
   submitting.value = true
-
   try {
-    const res = targetMode.value === 'filtered' && props.target?.filters
-      ? await adminAPI.accounts.bulkUpdate({
-        filters: props.target.filters,
-        ...updates
-      })
-      : await adminAPI.accounts.bulkUpdate(props.accountIds, updates)
+    const platforms = targetSelectedPlatforms.value
+    const groups = updates.group_ids as number[] | undefined
+    if (!confirmed && groups?.length && platforms.length === 1 &&
+      (platforms[0] === 'antigravity' || platforms[0] === 'anthropic')) {
+      const result = await adminAPI.accounts.checkMixedChannelRisk({ platform: platforms[0], group_ids: groups })
+      if (session !== bulkSession) return
+      if (result.has_risk) {
+        pendingConfirmation.value = { submission, message: result.message || t('admin.accounts.bulkEdit.failed') }
+        return
+      }
+    }
+
+    const payload = confirmed ? { ...updates, confirm_mixed_channel_risk: true } : updates
+    const res = 'filters' in target
+      ? await adminAPI.accounts.bulkUpdate({ filters: target.filters, ...payload })
+      : await adminAPI.accounts.bulkUpdate(target.accountIds, payload)
+    if (session !== bulkSession) return
     const success = res.success || 0
     const failed = res.failed || 0
     const inherited = res.long_context_inherited_count || 0
@@ -2693,16 +2694,14 @@ const submitBulkUpdate = async (baseUpdates: Record<string, unknown>) => {
     }
 
     if (success > 0) {
-      pendingUpdatesForConfirm.value = null
       emit('updated')
       handleClose()
     }
   } catch (error: any) {
+    if (session !== bulkSession) return
     // 兜底：多平台混合场景下，预检查跳过，由后端 409 触发确认框
-    if (error.status === 409 && error.error === 'mixed_channel_warning') {
-      pendingUpdatesForConfirm.value = baseUpdates
-      mixedChannelWarningMessage.value = error.message
-      showMixedChannelWarning.value = true
+    if (!confirmed && error.status === 409 && error.error === 'mixed_channel_warning') {
+      pendingConfirmation.value = { submission, message: error.message || t('admin.accounts.bulkEdit.failed') }
     } else if (error.reason === 'UPSTREAM_BILLING_RATE_SYNC_BULK_CONFLICT') {
       appStore.showError(t('admin.accounts.bulkEdit.rateSyncConflict', {
         count: error.metadata?.count ?? 1
@@ -2714,21 +2713,18 @@ const submitBulkUpdate = async (baseUpdates: Record<string, unknown>) => {
       console.error('Error bulk updating accounts:', error)
     }
   } finally {
-    submitting.value = false
+    if (session === bulkSession) submitting.value = false
   }
 }
 
 const handleMixedChannelConfirm = async () => {
-  showMixedChannelWarning.value = false
-  mixedChannelConfirmed.value = true
-  if (pendingUpdatesForConfirm.value) {
-    await submitBulkUpdate(pendingUpdatesForConfirm.value)
-  }
+  const pending = pendingConfirmation.value
+  pendingConfirmation.value = null
+  if (pending) await submitBulkUpdate(pending.submission, true)
 }
 
 const handleMixedChannelCancel = () => {
-  showMixedChannelWarning.value = false
-  pendingUpdatesForConfirm.value = null
+  pendingConfirmation.value = null
 }
 
 // Reset form when modal closes
@@ -2813,12 +2809,6 @@ watch(
       bulkRpmStrategy.value = 'tiered'
       bulkRpmStickyBuffer.value = null
       userMsgQueueMode.value = null
-
-      // Reset mixed channel warning state
-      showMixedChannelWarning.value = false
-      mixedChannelWarningMessage.value = ''
-      pendingUpdatesForConfirm.value = null
-      mixedChannelConfirmed.value = false
     }
   }
 )

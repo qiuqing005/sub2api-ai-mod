@@ -2040,7 +2040,8 @@
           <UpstreamBalanceAlert v-if="account.type === 'apikey'" v-model="balanceAlert" :probing="upstreamBillingAutoProbeEnabled" />
 
           <OllamaCloudUsageSettings
-            v-if="account?.ollama_cloud_usage?.eligible"
+            v-if="show && account?.ollama_cloud_usage?.eligible"
+            :key="editSession"
             :account="account"
             @updated="handleOllamaCloudUsageUpdated"
           />
@@ -3695,7 +3696,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, reactive, computed, watch, nextTick, onBeforeUnmount, onMounted, toRef } from 'vue'
+import { ref, reactive, computed, watch, nextTick, onBeforeUnmount, toRef } from 'vue'
 import AccountConfigPanel from './AccountConfigPanel.vue'
 import AccountIdentityPanel from './AccountIdentityPanel.vue'
 import type { AccountIdentityHealth } from '@/api/admin/accountIdentityHealth'
@@ -3899,12 +3900,17 @@ const hideAccountLongContextBilling = computed(() => {
   return allSelectedGroupsEnableLongContextPricing(form.group_ids, props.groups)
 })
 
+let editSession = 0
+const isCurrentEdit = (session: number, accountID: number) =>
+  session === editSession && props.show && props.account?.id === accountID
+
 const handleOllamaCloudUsageUpdated = (state: OllamaCloudUsageState) => {
-  if (props.account) emit('updated', { ...props.account, ollama_cloud_usage: state })
+  if (!props.show || !props.account || props.account.id !== state.account_id) return
+  emit('updated', { ...props.account, ollama_cloud_usage: state })
 }
 
 // OpenCode Go usage panel state
-const opencodeGoState = ref<OpenCodeGoUsageState | null>(props.account?.opencode_go_usage ?? null)
+const opencodeGoState = ref<OpenCodeGoUsageState | null>(null)
 const opencodeGoLoading = ref(false)
 const opencodeGoSaving = ref(false)
 const opencodeGoRefreshing = ref(false)
@@ -3932,58 +3938,37 @@ const opencodeGoWindowSummary = (window?: OpenCodeGoUsageWindow) => {
     : opencodeGoFormatPercent(window.percent)
 }
 
-const applyOpenCodeGoState = (next: OpenCodeGoUsageState) => {
-  opencodeGoState.value = next
-  if (props.account) emit('updated', { ...props.account, opencode_go_usage: next })
-}
-
-const loadOpenCodeGoUsage = async () => {
-  opencodeGoLoading.value = true
+const requestOpenCodeGoUsage = async (
+  action: 'load' | 'autoRefresh' | 'refresh',
+  request: (id: number) => Promise<OpenCodeGoUsageState>
+) => {
+  const account = props.account
+  const busy = { load: opencodeGoLoading, autoRefresh: opencodeGoSaving, refresh: opencodeGoRefreshing }[action]
+  if (!props.show || !account?.opencode_go_usage?.eligible || busy.value) return
+  const session = editSession
+  const accountID = account.id
+  busy.value = true
   try {
-    applyOpenCodeGoState(await adminAPI.accounts.getOpenCodeGoUsage(props.account!.id))
+    const next = await request(accountID)
+    if (!isCurrentEdit(session, accountID) || next.account_id !== accountID) return
+    opencodeGoState.value = next
+    emit('updated', { ...account, opencode_go_usage: next })
+    if (action === 'refresh') appStore.showSuccess(t('admin.accounts.opencodeGo.refreshSuccess'))
   } catch (error) {
-    appStore.showError(extractApiErrorMessage(error, t('admin.accounts.opencodeGo.loadFailed')))
+    if (!isCurrentEdit(session, accountID)) return
+    appStore.showError(action === 'refresh'
+      ? extractI18nErrorMessage(error, t, 'admin.accounts.opencodeGo.errors', t('admin.accounts.opencodeGo.refreshFailed'))
+      : extractApiErrorMessage(error, action === 'load'
+        ? t('admin.accounts.opencodeGo.loadFailed') : t('admin.accounts.opencodeGo.autoRefreshFailed')))
   } finally {
-    opencodeGoLoading.value = false
+    if (isCurrentEdit(session, accountID)) busy.value = false
   }
 }
 
-const setOpenCodeGoAutoRefresh = async (enabled: boolean) => {
-  opencodeGoSaving.value = true
-  try {
-    applyOpenCodeGoState(await adminAPI.accounts.setOpenCodeGoUsageAutoRefresh(props.account!.id, enabled))
-  } catch (error) {
-    appStore.showError(extractApiErrorMessage(error, t('admin.accounts.opencodeGo.autoRefreshFailed')))
-  } finally {
-    opencodeGoSaving.value = false
-  }
-}
-
-const refreshOpenCodeGoUsage = async () => {
-  opencodeGoRefreshing.value = true
-  try {
-    applyOpenCodeGoState(await adminAPI.accounts.refreshOpenCodeGoUsage(props.account!.id))
-    appStore.showSuccess(t('admin.accounts.opencodeGo.refreshSuccess'))
-  } catch (error) {
-    appStore.showError(extractI18nErrorMessage(
-      error,
-      t,
-      'admin.accounts.opencodeGo.errors',
-      t('admin.accounts.opencodeGo.refreshFailed')
-    ))
-  } finally {
-    opencodeGoRefreshing.value = false
-  }
-}
-
-watch(() => props.account?.id, () => {
-  opencodeGoState.value = props.account?.opencode_go_usage ?? null
-  if (opencodeGoState.value && !opencodeGoState.value.snapshot) void loadOpenCodeGoUsage()
-})
-
-onMounted(() => {
-  if (opencodeGoState.value && !opencodeGoState.value.snapshot) void loadOpenCodeGoUsage()
-})
+const setOpenCodeGoAutoRefresh = (enabled: boolean) =>
+  requestOpenCodeGoUsage('autoRefresh', id => adminAPI.accounts.setOpenCodeGoUsageAutoRefresh(id, enabled))
+const refreshOpenCodeGoUsage = () =>
+  requestOpenCodeGoUsage('refresh', adminAPI.accounts.refreshOpenCodeGoUsage)
 
 // Platform-specific hint for Base URL
 const baseUrlHint = computed(() => {
@@ -4279,7 +4264,6 @@ const diagnosticsLoading = ref(false)
 const diagnosticsRefreshFailed = ref(false)
 const grokDiagnosticsSyncing = ref(false)
 let diagnosticsGeneration = 0
-let grokDiagnosticsSyncVersion = 0
 const GROK_API_KEY_DEFAULT_BASE_URL = 'https://api.x.ai/v1'
 
 function normalizedGrokMapping(value: unknown): Record<string, string> {
@@ -4324,8 +4308,6 @@ const grokDiagnosticsDirty = computed(() => {
 })
 
 const resetGrokDiagnostics = () => {
-  diagnosticsGeneration += 1
-  grokDiagnosticsSyncVersion += 1
   grokDiagnostics.value = null
   diagnosticsLoading.value = false
   diagnosticsRefreshFailed.value = false
@@ -4335,28 +4317,30 @@ const resetGrokDiagnostics = () => {
 const refreshGrokDiagnostics = async () => {
   const id = props.account?.id
   if (!props.show || props.account?.platform !== 'grok' || !id) return
+  const session = editSession
   const generation = ++diagnosticsGeneration
+  const current = () => generation === diagnosticsGeneration && isCurrentEdit(session, id)
   diagnosticsLoading.value = true
   diagnosticsRefreshFailed.value = false
   try {
     const fresh = await adminAPI.accounts.getById(id)
-    if (generation !== diagnosticsGeneration || !props.show || props.account?.id !== id) return
+    if (!current()) return
     grokDiagnostics.value = fresh.grok_model_diagnostics ?? null
   } catch {
-    if (generation === diagnosticsGeneration) diagnosticsRefreshFailed.value = true
+    if (current()) diagnosticsRefreshFailed.value = true
   } finally {
-    if (generation === diagnosticsGeneration) diagnosticsLoading.value = false
+    if (current()) diagnosticsLoading.value = false
   }
 }
 
 const syncGrokDiagnostics = async () => {
   const id = props.account?.id
   if (!props.show || props.account?.platform !== 'grok' || !id || grokDiagnosticsSyncing.value) return
-  const syncVersion = grokDiagnosticsSyncVersion
+  const session = editSession
   grokDiagnosticsSyncing.value = true
   try {
     const result = await adminAPI.accounts.syncUpstreamModels(id)
-    if (syncVersion !== grokDiagnosticsSyncVersion || !props.show || props.account?.id !== id) return
+    if (!isCurrentEdit(session, id)) return
     const warnings = result.warnings ?? []
     if (result.discovery_source === 'configured_fallback') {
       appStore.showWarning(t('admin.accounts.grokModelDiagnostics.configuredFallback'))
@@ -4369,11 +4353,11 @@ const syncGrokDiagnostics = async () => {
       appStore.showWarning(t('admin.accounts.syncUpstreamModelsMetadataPartial'))
     }
   } catch (error) {
-    if (syncVersion !== grokDiagnosticsSyncVersion || !props.show || props.account?.id !== id) return
+    if (!isCurrentEdit(session, id)) return
     const message = extractApiErrorMessage(error, t('admin.accounts.syncUpstreamModelsFailed'))
     appStore.showError(t('admin.accounts.syncUpstreamModelsError', { message }))
   } finally {
-    if (syncVersion === grokDiagnosticsSyncVersion && props.show && props.account?.id === id) {
+    if (isCurrentEdit(session, id)) {
       grokDiagnosticsSyncing.value = false
       await refreshGrokDiagnostics()
     }
@@ -4399,27 +4383,6 @@ const requestGrokCatalogSync = async () => {
   await syncGrokDiagnostics()
 }
 
-watch(
-  [() => props.show, () => props.account?.id, () => props.account?.platform],
-  ([show, id, platform], previous) => {
-    const wasShow = previous?.[0]
-    const previousId = previous?.[1]
-    if (!show || platform !== 'grok' || !id) {
-      resetGrokDiagnostics()
-      return
-    }
-    if (!wasShow || id !== previousId) {
-      resetGrokDiagnostics()
-      void refreshGrokDiagnostics()
-    }
-  },
-  { immediate: true }
-)
-
-onBeforeUnmount(() => {
-  resetGrokDiagnostics()
-})
-
 // Grok Free OAuth accounts use client-tool prompt caching by default. Keep an
 // explicit false in the account extra as the opt-out signal.
 const grokClientToolCacheEnabled = ref(true)
@@ -4443,24 +4406,24 @@ const loadGrokMediaEligibility = async (accountID: number): Promise<GrokMediaEli
   if (!isGrokOAuthAccount.value || typeof adminAPI.accounts.getGrokMediaEligibility !== 'function') {
     return null
   }
+  const session = editSession
   const requestVersion = ++grokMediaEligibilityRequestVersion
+  const current = () => requestVersion === grokMediaEligibilityRequestVersion && isCurrentEdit(session, accountID)
   grokMediaEligibilityLoading.value = true
   grokMediaEligibilityError.value = ''
   try {
     const state = await adminAPI.accounts.getGrokMediaEligibility(accountID)
-    if (requestVersion !== grokMediaEligibilityRequestVersion) return null
+    if (!current()) return null
     grokMediaEligibilityState.value = state
     grokMediaEligibilityMode.value = state.mode
     grokMediaEligibilityInitialMode.value = state.mode
     return state
   } catch (error: any) {
-    if (requestVersion !== grokMediaEligibilityRequestVersion) return null
+    if (!current()) return null
     grokMediaEligibilityError.value = error?.message || t('admin.accounts.grokMediaEligibility.loadFailed')
     return null
   } finally {
-    if (requestVersion === grokMediaEligibilityRequestVersion) {
-      grokMediaEligibilityLoading.value = false
-    }
+    if (current()) grokMediaEligibilityLoading.value = false
   }
 }
 
@@ -4517,7 +4480,28 @@ const mixedChannelWarningDetails = ref<{ groupName: string; currentPlatform: str
 )
 const mixedChannelWarningRawMessage = ref('')
 const mixedChannelWarningAction = ref<(() => Promise<void>) | null>(null)
-const antigravityMixedChannelConfirmed = ref(false)
+
+function clearMixedChannelDialog() {
+  showMixedChannelWarning.value = false
+  mixedChannelWarningDetails.value = null
+  mixedChannelWarningRawMessage.value = ''
+  mixedChannelWarningAction.value = null
+}
+
+function invalidateEditSession() {
+  editSession++
+  isSyncingAntigravityUpstream.value = false
+  opencodeGoLoading.value = false
+  opencodeGoSaving.value = false
+  opencodeGoRefreshing.value = false
+  opencodeGoState.value = null
+  tlsFingerprintProfiles.value = []
+  resetGrokDiagnostics()
+  grokMediaEligibilityLoading.value = false
+  submitting.value = false
+  clearMixedChannelDialog()
+}
+onBeforeUnmount(invalidateEditSession)
 
 // Quota control state (Anthropic OAuth/SetupToken only)
 const windowCostEnabled = ref(false)
@@ -5175,15 +5159,11 @@ const syncFormFromAccount = (newAccount: Account | null) => {
     return
   }
   // 进入回填窗口：抑制 CN 模式/协议 watcher 联动重置 base_url（见 syncingForm 注释）。
+  const session = editSession
   syncingForm.value = true
   void nextTick(() => {
-    syncingForm.value = false
+    if (isCurrentEdit(session, newAccount.id)) syncingForm.value = false
   })
-  antigravityMixedChannelConfirmed.value = false
-  showMixedChannelWarning.value = false
-  mixedChannelWarningDetails.value = null
-  mixedChannelWarningRawMessage.value = ''
-  mixedChannelWarningAction.value = null
   form.name = newAccount.name
   form.notes = newAccount.notes || ''
   form.proxy_id = newAccount.proxy_id
@@ -5465,8 +5445,6 @@ const syncFormFromAccount = (newAccount: Account | null) => {
   grokMediaEligibilityError.value = ''
   if (newAccount.platform === 'grok' && newAccount.type === 'oauth') {
     void loadGrokMediaEligibility(newAccount.id)
-  } else {
-    grokMediaEligibilityRequestVersion++
   }
   if (newAccount.platform === 'grok' && newAccount.type === 'oauth' && newAccount.credentials) {
     const grokCreds = newAccount.credentials as Record<string, unknown>
@@ -5688,33 +5666,40 @@ const syncFormFromAccount = (newAccount: Account | null) => {
   savedBillingBaseUrl.value = billingBaseUrl.value
 }
 
-async function loadTLSProfiles() {
+async function loadTLSProfiles(accountID: number) {
+  const session = editSession
   try {
     const profiles = await adminAPI.tlsFingerprintProfiles.list()
+    if (!isCurrentEdit(session, accountID)) return
     tlsFingerprintProfiles.value = profiles.map(p => ({ id: p.id, name: p.name, owner_account_id: p.owner_account_id }))
   } catch {
-    tlsFingerprintProfiles.value = []
+    if (isCurrentEdit(session, accountID)) tlsFingerprintProfiles.value = []
   }
 }
 
 watch(
-  [() => props.show, () => props.account],
-  ([show, newAccount], [wasShow, previousAccount]) => {
+  [() => props.show, () => props.account, () => props.account?.id, () => props.account?.platform],
+  ([show, newAccount], [wasShow, previousAccount, previousID, previousPlatform]) => {
+    const switched = !wasShow || newAccount?.id !== previousID || newAccount?.platform !== previousPlatform
+    // An emitted usage update can replace the same account without adding a snapshot.
+    const loadUsage = switched || !previousAccount?.opencode_go_usage?.eligible || opencodeGoLoading.value
+    invalidateEditSession()
     if (!show || !newAccount) {
       draftVisible.value = false
       draftOwner.value = null
       return
     }
-    if (!wasShow || newAccount !== previousAccount) {
-      if (!wasShow || newAccount.id !== previousAccount?.id) {
-        restoringIdentity.value = resettingIdentity.value = false
-      }
-      identityUpdated.value = false
-      draftVisible.value = false
-      syncFormFromAccount(newAccount)
-      draftOwner.value = { id: newAccount.id, updated_at: newAccount.updated_at }
-      draftVisible.value = true
-      if (environmentSupported.value) loadTLSProfiles()
+    if (switched) restoringIdentity.value = resettingIdentity.value = false
+    identityUpdated.value = false
+    draftVisible.value = false
+    syncFormFromAccount(newAccount)
+    draftOwner.value = { id: newAccount.id, updated_at: newAccount.updated_at }
+    draftVisible.value = true
+    if (newAccount.platform === 'grok') void refreshGrokDiagnostics()
+    if (environmentSupported.value) void loadTLSProfiles(newAccount.id)
+    opencodeGoState.value = newAccount.opencode_go_usage ?? null
+    if (loadUsage && opencodeGoState.value?.eligible && !opencodeGoState.value.snapshot) {
+      void requestOpenCodeGoUsage('load', adminAPI.accounts.getOpenCodeGoUsage)
     }
   },
   { immediate: true }
@@ -5764,11 +5749,14 @@ const addAntigravityPresetMapping = (from: string, to: string) => {
 }
 
 const syncAntigravityUpstreamModels = async () => {
-  if (!props.account?.id || isSyncingAntigravityUpstream.value) return
+  if (!props.show || props.account?.platform !== 'antigravity' || !props.account.id || isSyncingAntigravityUpstream.value) return
 
+  const session = editSession
+  const accountID = props.account.id
   isSyncingAntigravityUpstream.value = true
   try {
-    const result = await adminAPI.accounts.syncUpstreamModels(props.account.id)
+    const result = await adminAPI.accounts.syncUpstreamModels(accountID)
+    if (!isCurrentEdit(session, accountID)) return
     const upstreamModels = result.models.map((model) => model.trim()).filter(Boolean)
     if (upstreamModels.length === 0) {
       appStore.showInfo(t('admin.accounts.syncUpstreamModelsEmpty'))
@@ -5804,10 +5792,11 @@ const syncAntigravityUpstreamModels = async () => {
       appStore.showWarning(t('admin.accounts.syncUpstreamModelsMetadataPartial'))
     }
   } catch (error) {
+    if (!isCurrentEdit(session, accountID)) return
     const message = extractApiErrorMessage(error, t('admin.accounts.syncUpstreamModelsFailed'))
     appStore.showError(t('admin.accounts.syncUpstreamModelsError', { message }))
   } finally {
-    isSyncingAntigravityUpstream.value = false
+    if (isCurrentEdit(session, accountID)) isSyncingAntigravityUpstream.value = false
   }
 }
 
@@ -6159,8 +6148,6 @@ function toPositiveNumber(value: unknown) {
   return Math.trunc(num)
 }
 
-const needsMixedChannelCheck = () => props.account?.platform === 'antigravity' || props.account?.platform === 'anthropic'
-
 const buildMixedChannelDetails = (resp?: CheckMixedChannelResponse) => {
   const details = resp?.details
   if (!details) {
@@ -6171,13 +6158,6 @@ const buildMixedChannelDetails = (resp?: CheckMixedChannelResponse) => {
     currentPlatform: details.current_platform || 'Unknown',
     otherPlatform: details.other_platform || 'Unknown'
   }
-}
-
-const clearMixedChannelDialog = () => {
-  showMixedChannelWarning.value = false
-  mixedChannelWarningDetails.value = null
-  mixedChannelWarningRawMessage.value = ''
-  mixedChannelWarningAction.value = null
 }
 
 const openMixedChannelDialog = (opts: {
@@ -6192,52 +6172,6 @@ const openMixedChannelDialog = (opts: {
   showMixedChannelWarning.value = true
 }
 
-const withAntigravityConfirmFlag = (payload: Record<string, unknown>) => {
-  if (needsMixedChannelCheck() && antigravityMixedChannelConfirmed.value) {
-    return {
-      ...payload,
-      confirm_mixed_channel_risk: true
-    }
-  }
-  const cloned = { ...payload }
-  delete cloned.confirm_mixed_channel_risk
-  return cloned
-}
-
-const ensureAntigravityMixedChannelConfirmed = async (onConfirm: () => Promise<void>): Promise<boolean> => {
-  if (!needsMixedChannelCheck()) {
-    return true
-  }
-  if (antigravityMixedChannelConfirmed.value) {
-    return true
-  }
-  if (!props.account) {
-    return false
-  }
-
-  try {
-    const result = await adminAPI.accounts.checkMixedChannelRisk({
-      platform: props.account.platform,
-      group_ids: form.group_ids,
-      account_id: props.account.id
-    })
-    if (!result.has_risk) {
-      return true
-    }
-    openMixedChannelDialog({
-      response: result,
-      onConfirm: async () => {
-        antigravityMixedChannelConfirmed.value = true
-        await onConfirm()
-      }
-    })
-    return false
-  } catch (error: any) {
-    appStore.showError(error.message || t('admin.accounts.failedToUpdate'))
-    return false
-  }
-}
-
 const formatDateTimeLocal = formatDateTimeLocalInput
 const parseDateTimeLocal = parseDateTimeLocalInput
 
@@ -6248,77 +6182,83 @@ const handleClose = () => {
     emit('updated', { ...props.account, extra: updatedBrowserExtra() })
     identityUpdated.value = false
   }
-  antigravityMixedChannelConfirmed.value = false
-  clearMixedChannelDialog()
+  invalidateEditSession()
   emit('close')
 }
 
-const persistGrokMediaEligibility = async (accountID: number, updatedAccount: Account): Promise<Account> => {
-  if (
-    !isGrokOAuthAccount.value ||
-    grokMediaEligibilityMode.value === grokMediaEligibilityInitialMode.value ||
-    typeof adminAPI.accounts.updateGrokMediaEligibility !== 'function'
-  ) {
-    return updatedAccount
-  }
-
-  try {
-    const state = await adminAPI.accounts.updateGrokMediaEligibility(accountID, grokMediaEligibilityMode.value)
-    grokMediaEligibilityState.value = state
-    grokMediaEligibilityInitialMode.value = state.mode
-    const nextExtra = { ...((updatedAccount.extra as Record<string, unknown> | undefined) || {}) }
-    if (state.mode === 'auto') {
-      delete nextExtra.grok_media_eligible
-    } else {
-      nextExtra.grok_media_eligible = state.mode === 'enabled'
-    }
-    updatedAccount.extra = nextExtra
-  } catch (error: any) {
-    appStore.showError(t('admin.accounts.grokMediaEligibility.partialSave'))
-    try {
-      const state = await loadGrokMediaEligibility(accountID)
-      if (state) {
-        const nextExtra = { ...((updatedAccount.extra as Record<string, unknown> | undefined) || {}) }
-        if (state.mode === 'auto') delete nextExtra.grok_media_eligible
-        else nextExtra.grok_media_eligible = state.mode === 'enabled'
-        updatedAccount.extra = nextExtra
-      }
-    } catch {
-      // The original save result remains useful even when the refresh fails.
-    }
-  }
-  return updatedAccount
+type AccountSubmission = {
+  session: number
+  accountID: number
+  platform: Account['platform']
+  payload: Record<string, unknown>
+  mediaMode?: GrokMediaEligibilityMode
 }
 
-const submitUpdateAccount = async (accountID: number, updatePayload: Record<string, unknown>) => {
+const submitUpdateAccount = async (submission: AccountSubmission, confirmed = false) => {
+  const { session, accountID, platform, payload, mediaMode } = submission
+  const current = () => isCurrentEdit(session, accountID)
+  if (!current() || submitting.value) return
+  const checkRisk = platform === 'antigravity' || platform === 'anthropic'
+  const onConfirm = () => submitUpdateAccount(submission, true)
   submitting.value = true
   try {
-    let updatedAccount = await adminAPI.accounts.update(accountID, withAntigravityConfirmFlag(updatePayload))
-    updatedAccount = await persistGrokMediaEligibility(accountID, updatedAccount)
-    appStore.showSuccess(t('admin.accounts.accountUpdated'))
+    if (checkRisk && !confirmed) {
+      const response = await adminAPI.accounts.checkMixedChannelRisk({
+        platform, group_ids: payload.group_ids as number[], account_id: accountID
+      })
+      if (!current()) return
+      if (response.has_risk) {
+        openMixedChannelDialog({ response, onConfirm })
+        return
+      }
+    }
+    let updatedAccount = await adminAPI.accounts.update(accountID,
+      confirmed ? { ...payload, confirm_mixed_channel_risk: true } : payload)
+    // Finish both writes for the submitted account, even if the editor has moved on.
+    let partialSave = false
+    if (mediaMode !== undefined) {
+      let state: GrokMediaEligibilityState | null = null
+      try {
+        state = await adminAPI.accounts.updateGrokMediaEligibility(accountID, mediaMode)
+      } catch {
+        partialSave = true
+        if (current()) {
+          appStore.showError(t('admin.accounts.grokMediaEligibility.partialSave'))
+          state = await loadGrokMediaEligibility(accountID)
+        }
+      }
+      if (state) {
+        const extra = { ...updatedAccount.extra }
+        if (state.mode === 'auto') delete extra.grok_media_eligible
+        else extra.grok_media_eligible = state.mode === 'enabled'
+        updatedAccount = { ...updatedAccount, extra }
+      }
+    }
+    if (!current()) {
+      // The parent also syncs a matching editor from this event, including on reopen.
+      if (!props.show || props.account?.id !== accountID) emit('updated', updatedAccount)
+      return
+    }
+    if (!partialSave) appStore.showSuccess(t('admin.accounts.accountUpdated'))
     editAccountDraft.markSubmitted()
     identityUpdated.value = false
     emit('updated', updatedAccount)
     handleClose()
   } catch (error: any) {
-    if (error.status === 409 && error.error === 'mixed_channel_warning' && needsMixedChannelCheck()) {
-      openMixedChannelDialog({
-        message: error.message,
-        onConfirm: async () => {
-          antigravityMixedChannelConfirmed.value = true
-          await submitUpdateAccount(accountID, updatePayload)
-        }
-      })
+    if (!current()) return
+    if (checkRisk && !confirmed && error.status === 409 && error.error === 'mixed_channel_warning') {
+      openMixedChannelDialog({ message: error.message, onConfirm })
       return
     }
     appStore.showError(error.message || t('admin.accounts.failedToUpdate'))
   } finally {
-    submitting.value = false
+    if (current()) submitting.value = false
   }
 }
 
 const handleSubmit = async () => {
-  if (!props.account || restoringIdentity.value || resettingIdentity.value) return
+  if (!props.show || !props.account || submitting.value || showMixedChannelWarning.value ||
+    restoringIdentity.value || resettingIdentity.value) return
   const accountID = props.account.id
 
   if (form.status !== 'active' && form.status !== 'inactive' && form.status !== 'error') {
@@ -7278,14 +7218,14 @@ const handleSubmit = async () => {
       delete sanitizedExtra.codex_auto_reset_credit_state
     }
 
-    const canContinue = await ensureAntigravityMixedChannelConfirmed(async () => {
-      await submitUpdateAccount(accountID, updatePayload)
+    await submitUpdateAccount({
+      session: editSession,
+      accountID,
+      platform: props.account.platform,
+      payload: JSON.parse(JSON.stringify(updatePayload)),
+      mediaMode: isGrokOAuthAccount.value && grokMediaEligibilityMode.value !== grokMediaEligibilityInitialMode.value
+        ? grokMediaEligibilityMode.value : undefined
     })
-    if (!canContinue) {
-      return
-    }
-
-    await submitUpdateAccount(accountID, updatePayload)
   } catch (error: any) {
     appStore.showError(error.message || t('admin.accounts.failedToUpdate'))
   }
@@ -7294,17 +7234,8 @@ const handleSubmit = async () => {
 // Handle mixed channel warning confirmation
 const handleMixedChannelConfirm = async () => {
   const action = mixedChannelWarningAction.value
-  if (!action) {
-    clearMixedChannelDialog()
-    return
-  }
   clearMixedChannelDialog()
-  submitting.value = true
-  try {
-    await action()
-  } finally {
-    submitting.value = false
-  }
+  if (action) await action()
 }
 
 const handleMixedChannelCancel = () => {

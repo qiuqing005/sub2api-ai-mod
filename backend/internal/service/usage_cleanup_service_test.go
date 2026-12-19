@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -57,7 +58,7 @@ type cleanupRepoStub struct {
 
 type dashboardRepoStub struct {
 	recomputeErr   error
-	recomputeCalls int
+	recomputeCalls atomic.Int32
 }
 
 func (s *dashboardRepoStub) AggregateRange(ctx context.Context, start, end time.Time) error {
@@ -65,7 +66,7 @@ func (s *dashboardRepoStub) AggregateRange(ctx context.Context, start, end time.
 }
 
 func (s *dashboardRepoStub) RecomputeRange(ctx context.Context, start, end time.Time) error {
-	s.recomputeCalls++
+	s.recomputeCalls.Add(1)
 	return s.recomputeErr
 }
 
@@ -264,6 +265,10 @@ func TestUsageCleanupServiceCreateTaskSanitizeFilters(t *testing.T) {
 	require.Equal(t, "gpt-4", *task.Filters.Model)
 	require.Nil(t, task.Filters.BillingType)
 	require.Equal(t, int64(9), task.CreatedBy)
+	require.Equal(t, usageCleanupFilterVersion, task.Filters.FilterVersion)
+	svc.executeTask(context.Background(), task)
+	require.Len(t, repo.deleteCalls, 1)
+	require.Equal(t, "gpt-4", *repo.deleteCalls[0].filters.Model)
 }
 
 func TestSanitizeUsageCleanupFiltersRequestTypePriority(t *testing.T) {
@@ -583,7 +588,7 @@ func TestUsageCleanupServiceExecuteTaskDashboardRecomputeError(t *testing.T) {
 	repo.mu.Lock()
 	defer repo.mu.Unlock()
 	require.Len(t, repo.markSucceeded, 1)
-	require.Eventually(t, func() bool { return dashboardRepo.recomputeCalls == 1 }, time.Second, 10*time.Millisecond)
+	require.Eventually(t, func() bool { return dashboardRepo.recomputeCalls.Load() == 1 }, time.Second, 10*time.Millisecond)
 }
 
 func TestUsageCleanupServiceExecuteTaskDashboardRecomputeSuccess(t *testing.T) {
@@ -611,7 +616,71 @@ func TestUsageCleanupServiceExecuteTaskDashboardRecomputeSuccess(t *testing.T) {
 	repo.mu.Lock()
 	defer repo.mu.Unlock()
 	require.Len(t, repo.markSucceeded, 1)
-	require.Eventually(t, func() bool { return dashboardRepo.recomputeCalls == 1 }, time.Second, 10*time.Millisecond)
+	require.Eventually(t, func() bool { return dashboardRepo.recomputeCalls.Load() == 1 }, time.Second, 10*time.Millisecond)
+}
+
+func TestUsageCleanupRecomputeAfterPartialDelete(t *testing.T) {
+	for _, cause := range []error{errors.New("second batch failed"), context.Canceled, context.DeadlineExceeded} {
+		t.Run(cause.Error(), func(t *testing.T) {
+			d := &dashboardRepoStub{}
+			repo := &cleanupRepoStub{deleteQueue: []cleanupDeleteResponse{{deleted: 2}, {err: cause}}}
+			cfg := &config.Config{DashboardAgg: config.DashboardAggregationConfig{Enabled: true}, UsageCleanup: config.UsageCleanupConfig{Enabled: true, BatchSize: 2}}
+			s := NewUsageCleanupService(repo, nil, NewDashboardAggregationService(d, nil, cfg), cfg)
+			s.executeTask(context.Background(), &UsageCleanupTask{ID: 15, Filters: UsageCleanupFilters{
+				StartTime: time.Now().Add(-time.Hour), EndTime: time.Now(),
+			}})
+			require.Empty(t, repo.markSucceeded)
+			require.Len(t, repo.progressCalls, 1)
+			require.EqualValues(t, 2, repo.progressCalls[0].deletedRows)
+			require.Eventually(t, func() bool { return d.recomputeCalls.Load() == 1 }, time.Second, 10*time.Millisecond)
+		})
+	}
+}
+
+func TestUsageCleanupRejectsChangedFilterSemantics(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		version int
+		model   *string
+	}{
+		{"old model filter", 0, new("alias")},
+		{"unknown filter version", usageCleanupFilterVersion + 1, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := &dashboardRepoStub{}
+			repo := &cleanupRepoStub{}
+			cfg := &config.Config{DashboardAgg: config.DashboardAggregationConfig{Enabled: true}}
+			s := NewUsageCleanupService(repo, nil, NewDashboardAggregationService(d, nil, cfg), cfg)
+			s.executeTask(context.Background(), &UsageCleanupTask{ID: 17, DeletedRows: 11, Filters: UsageCleanupFilters{
+				StartTime: time.Now().Add(-time.Hour), EndTime: time.Now(), FilterVersion: tc.version, Model: tc.model,
+			}})
+			require.Empty(t, repo.deleteCalls)
+			require.Len(t, repo.markFailed, 1)
+			require.EqualValues(t, 11, repo.markFailed[0].deletedRows)
+			require.Contains(t, repo.markFailed[0].errMsg, "recreate")
+			require.Eventually(t, func() bool { return d.recomputeCalls.Load() == 1 }, time.Second, 10*time.Millisecond)
+		})
+	}
+}
+
+func TestUsageCleanupLegacyBoundaries(t *testing.T) {
+	loc, err := time.LoadLocation("America/New_York")
+	require.NoError(t, err)
+	for _, month := range []time.Month{time.February, time.March} {
+		start := time.Date(2026, month, 8, 0, 0, 0, 0, loc)
+		repo := &cleanupRepoStub{}
+		s := NewUsageCleanupService(repo, nil, nil, nil)
+		s.executeTask(context.Background(), &UsageCleanupTask{ID: 15, Filters: UsageCleanupFilters{
+			StartTime: start, EndTime: start.Add(24*time.Hour - time.Nanosecond),
+		}})
+		if month == time.March {
+			require.Empty(t, repo.deleteCalls)
+			require.Len(t, repo.markFailed, 1)
+		} else {
+			require.Len(t, repo.deleteCalls, 1)
+			require.Equal(t, start.AddDate(0, 0, 1), repo.deleteCalls[0].filters.EndTime)
+		}
+	}
 }
 
 func TestUsageCleanupServiceExecuteTaskCanceled(t *testing.T) {

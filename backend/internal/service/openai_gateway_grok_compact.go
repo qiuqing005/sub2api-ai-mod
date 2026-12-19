@@ -142,6 +142,12 @@ func convertGrokResponseToOpenAICompact(body []byte) ([]byte, error) {
 	if err := json.Unmarshal(body, &response); err != nil {
 		return nil, fmt.Errorf("decode response: %w", err)
 	}
+	// Some compatible responses omit status. An explicit non-success or
+	// incomplete_details must never promote partial reasoning to replay state.
+	if status, present := response["status"]; (present && status != "completed") ||
+		response["incomplete_details"] != nil || response["error"] != nil {
+		return nil, fmt.Errorf("Grok compact response did not complete")
+	}
 	output, ok := response["output"].([]any)
 	if !ok {
 		return nil, fmt.Errorf("response has no output array")
@@ -153,6 +159,9 @@ func convertGrokResponseToOpenAICompact(body []byte) ([]byte, error) {
 		item, ok := raw.(map[string]any)
 		if !ok {
 			continue
+		}
+		if status, present := item["status"]; present && status != "completed" {
+			return nil, fmt.Errorf("Grok compact output did not complete")
 		}
 		switch strings.TrimSpace(stringValue(item["type"])) {
 		case "reasoning":

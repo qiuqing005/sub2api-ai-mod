@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -16,6 +17,7 @@ import (
 	"entgo.io/ent/dialect"
 	entsql "entgo.io/ent/dialect/sql"
 	dbent "github.com/Wei-Shaw/sub2api/ent"
+	"github.com/Wei-Shaw/sub2api/internal/payment"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/stretchr/testify/require"
@@ -355,6 +357,145 @@ func TestForkSettlementPostgres(t *testing.T) {
 	t.Run("traffic replay and isolation", func(t *testing.T) { testForkTrafficPostgres(t, ctx, db) })
 	t.Run("traffic retention and replay race", func(t *testing.T) { testTrafficRetentionPostgres(t, ctx, db) })
 	t.Run("usage comparison and settled failure receipts", func(t *testing.T) { testUsageInspection(t, ctx, db, a) })
+	t.Run("video retry settles the existing diagnostic row once", func(t *testing.T) {
+		for _, mode := range []string{"single", "batch"} {
+			t.Run(mode, func(t *testing.T) {
+				before := func() float64 {
+					var balance float64
+					require.NoError(t, db.QueryRowContext(ctx, `SELECT balance FROM users WHERE id=$1`, u).Scan(&balance))
+					return balance
+				}
+				initial := before()
+				id := service.StableGrokVideoBillingRequestID("retry-" + mode)
+				row := service.UsageLog{UserID: u, APIKeyID: k, AccountID: a, RequestID: id, VideoCount: 1,
+					Model: "grok-imagine-video", RateMultiplier: 1, TotalCost: 0.8, CreatedAt: time.Now()}
+				cmd := &service.UsageBillingCommand{RequestID: id, UserID: u, APIKeyID: k, AccountID: a, Model: row.Model, BalanceCost: .8, VideoUsage: &row}
+				apply := func() (*service.UsageBillingApplyResult, error) {
+					if mode == "single" {
+						return repo.Apply(ctx, cmd)
+					}
+					results, err := repo.ApplyBatch(ctx, []*service.UsageBillingCommand{cmd})
+					if err != nil {
+						return nil, err
+					}
+					require.Len(t, results, 1)
+					return results[0].Result, results[0].Err
+				}
+				// A failed log write must roll back the debit and its dedup key.
+				_, err := apply()
+				require.ErrorIs(t, err, service.ErrUsageBillingRequestConflict)
+				require.Equal(t, initial, before())
+				require.NoError(t, logs.CreateBestEffort(ctx, &row))
+				var originalID int64
+				var originalTime time.Time
+				require.NoError(t, db.QueryRowContext(ctx, "SELECT id, created_at FROM usage_logs WHERE request_id=$1 AND api_key_id=$2", id, k).Scan(&originalID, &originalTime))
+				row.ActualCost = .8
+				row.CreatedAt = row.CreatedAt.Add(time.Minute)
+				row.Model, row.RequestedModel = "grok-imagine-video-pro", "video-alias"
+				row.UpstreamModel, row.UpstreamResponseModel = new("upstream-video"), new("resolved-video")
+				row.UpstreamModelMismatch, row.ModelMappingChain = new(true), new("video-alias->upstream-video")
+				cmd.Model, cmd.RequestFingerprint = row.Model, ""
+				result, err := apply()
+				require.NoError(t, err)
+				require.True(t, result.Applied)
+				require.Equal(t, originalID, result.VideoUsageID)
+				again, err := apply()
+				require.NoError(t, err)
+				require.False(t, again.Applied)
+				require.InDelta(t, initial-.8, before(), 1e-8)
+				var count int
+				var total float64
+				require.NoError(t, db.QueryRowContext(ctx, "SELECT COUNT(*), SUM(actual_cost) FROM usage_logs WHERE request_id=$1 AND api_key_id=$2", id, k).Scan(&count, &total))
+				require.Equal(t, 1, count)
+				require.InDelta(t, .8, total, 1e-8)
+				var correct bool
+				require.NoError(t, db.QueryRowContext(ctx, `SELECT created_at=$2 AND model=$3 AND requested_model=$4
+					AND upstream_model=$5 AND upstream_response_model=$6 AND upstream_model_mismatch
+					AND model_mapping_chain=$7 FROM usage_logs WHERE id=$1`, originalID, originalTime, row.Model,
+					row.RequestedModel, row.UpstreamModel, row.UpstreamResponseModel, row.ModelMappingChain).Scan(&correct))
+				require.True(t, correct)
+
+				// An existing paid row is never eligible for a second charge.
+				row.RequestID = id + "-paid"
+				_, err = logs.createSingle(ctx, db, &row)
+				require.NoError(t, err)
+				cmd.RequestID, cmd.RequestFingerprint = row.RequestID, ""
+				_, err = apply()
+				require.ErrorIs(t, err, service.ErrUsageBillingRequestConflict)
+				require.InDelta(t, initial-.8, before(), 1e-8)
+			})
+		}
+	})
+	t.Run("confirmed refund rolls back and recovers exactly once", func(t *testing.T) {
+		testConfirmedSubscriptionRefundPostgres(t, ctx, db)
+	})
+}
+
+func testConfirmedSubscriptionRefundPostgres(t *testing.T, ctx context.Context, db *sql.DB) {
+	client := dbent.NewClient(dbent.Driver(entsql.OpenDB(dialect.Postgres, db)))
+	groups := NewGroupRepository(client, db)
+	subs := service.NewSubscriptionService(groups, NewUserSubscriptionRepository(client), nil, client, nil)
+	defer subs.Stop()
+	svc := service.NewPaymentService(client, nil, nil, nil, subs, nil, NewUserRepository(client, db), groups, nil)
+	user, err := client.User.Create().SetEmail("refund@example.invalid").SetUsername("refund").SetPasswordHash("unused").Save(ctx)
+	require.NoError(t, err)
+	group, err := client.Group.Create().SetName("refund-qa").Save(ctx)
+	require.NoError(t, err)
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	sub, err := client.UserSubscription.Create().SetUserID(user.ID).SetGroupID(group.ID).
+		SetStartsAt(now.AddDate(0, 0, -26)).SetExpiresAt(now.AddDate(0, 0, 4)).
+		SetStatus(service.SubscriptionStatusActive).SetDailyUsageUsd(7).Save(ctx)
+	require.NoError(t, err)
+	provider, err := client.PaymentProviderInstance.Create().SetProviderKey(payment.TypeStripe).
+		SetName("refund-qa").SetConfig("{}").SetSupportedTypes("stripe").SetEnabled(true).SetRefundEnabled(true).Save(ctx)
+	require.NoError(t, err)
+	// Empty trade number uses the local-only path. No gateway is contacted.
+	order, err := client.PaymentOrder.Create().SetUserID(user.ID).SetUserEmail(user.Email).SetUserName(user.Username).
+		SetAmount(100).SetPayAmount(100).SetFeeRate(0).SetRechargeCode("refund-qa").SetOutTradeNo("refund-qa").
+		SetPaymentType(payment.TypeStripe).SetPaymentTradeNo("").SetOrderType(payment.OrderTypeSubscription).
+		SetSubscriptionGroupID(group.ID).SetSubscriptionDays(30).SetStatus(service.OrderStatusCompleted).
+		SetExpiresAt(now.Add(time.Hour)).SetPaidAt(now).SetClientIP("127.0.0.1").SetSrcHost("example.invalid").
+		SetProviderInstanceID(strconv.FormatInt(provider.ID, 10)).Save(ctx)
+	require.NoError(t, err)
+	plan, early, err := svc.PrepareRefund(ctx, order.ID, 10, "partial", false, true)
+	require.NoError(t, err)
+	require.Nil(t, early)
+	require.Equal(t, 3, plan.SubDaysToDeduct)
+	_, err = db.ExecContext(ctx, `CREATE FUNCTION qa_fail_refund() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN RAISE EXCEPTION 'qa refund audit offline'; END $$;
+		CREATE TRIGGER qa_fail_refund BEFORE INSERT ON payment_audit_logs FOR EACH ROW
+		WHEN (NEW.action LIKE 'REFUND_SUCCESS%') EXECUTE FUNCTION qa_fail_refund()`)
+	require.NoError(t, err)
+	_, err = svc.ExecuteRefund(ctx, plan)
+	require.ErrorContains(t, err, "qa refund audit offline")
+	check := func(status string, days int, successCount int) {
+		t.Helper()
+		current, err := client.UserSubscription.Get(ctx, sub.ID)
+		require.NoError(t, err)
+		require.True(t, current.ExpiresAt.Equal(sub.ExpiresAt.AddDate(0, 0, -days)))
+		require.Equal(t, sub.DailyUsageUsd, current.DailyUsageUsd)
+		reloaded, err := client.PaymentOrder.Get(ctx, order.ID)
+		require.NoError(t, err)
+		require.Equal(t, status, reloaded.Status)
+		require.Equal(t, 10.0, reloaded.RefundAmount)
+		var confirmed, settled int
+		require.NoError(t, db.QueryRowContext(ctx, `SELECT count(*) FILTER (WHERE action LIKE 'REFUND_CONFIRMED%'),
+			count(*) FILTER (WHERE action LIKE 'REFUND_SUCCESS%') FROM payment_audit_logs WHERE order_id=$1`,
+			strconv.FormatInt(order.ID, 10)).Scan(&confirmed, &settled))
+		require.Equal(t, 1, confirmed)
+		require.Equal(t, successCount, settled)
+	}
+	check(service.OrderStatusRefunding, 0, 0)
+	_, err = db.ExecContext(ctx, `DROP TRIGGER qa_fail_refund ON payment_audit_logs; DROP FUNCTION qa_fail_refund()`)
+	require.NoError(t, err)
+	result, err := svc.QueryAndFinalizeRefund(ctx, order.ID)
+	require.NoError(t, err)
+	require.True(t, result.Success)
+	_, err = svc.QueryAndFinalizeRefund(ctx, order.ID)
+	require.Error(t, err)
+	_, err = svc.ExecuteRefund(ctx, plan)
+	require.Error(t, err)
+	check(service.OrderStatusPartiallyRefunded, 3, 1)
 }
 
 func testForkDedupArchive(t *testing.T, ctx context.Context, db *sql.DB, user, key, account, sub int64) {

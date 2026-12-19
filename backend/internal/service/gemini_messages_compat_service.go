@@ -2707,6 +2707,23 @@ type geminiSSECollectStats struct {
 }
 
 // collectGeminiSSEObserved 在聚合的同时把每个解包后的事件原文交给 observe（可为 nil）。
+// A relay can end an SSE response with a named error or a bare JSON error
+// instead of a data frame. Both live and buffered conversions must see it.
+func geminiSSEErrorLine(line string) bool {
+	if strings.HasPrefix(line, "data:") {
+		return false
+	}
+	if event, ok := extractOpenAISSEEventLine(line); ok && event == "error" {
+		return true
+	}
+	if strings.HasPrefix(strings.TrimSpace(line), "{") {
+		var output antigravity.GeminiOutput
+		output.Observe(line)
+		return output.Error
+	}
+	return false
+}
+
 func collectGeminiSSEObserved(cfg *config.Config, body io.Reader, isOAuth bool, observe func(rawBytes []byte)) (map[string]any, *ClaudeUsage, geminiSSECollectStats, error) {
 	reader := newBoundedSSELineReader(body, cfg)
 
@@ -2723,6 +2740,9 @@ readStream:
 		if len(line) > 0 {
 			trimmed := strings.TrimRight(line, "\r\n")
 			if !strings.HasPrefix(trimmed, "data:") {
+				if geminiSSEErrorLine(trimmed) {
+					stats.output.Error = true
+				}
 				if stats.dataEvents == 0 {
 					stats.fallback.AddLine(trimmed)
 				}
@@ -2734,6 +2754,8 @@ readStream:
 						break readStream
 					}
 				default:
+					// Observe the outer envelope even when OAuth unwrapping fails.
+					stats.output.Observe(payload)
 					var parsed map[string]any
 					var rawBytes []byte
 					if isOAuth {
@@ -2748,7 +2770,6 @@ readStream:
 					}
 					if len(rawBytes) > 0 {
 						stats.dataEvents++
-						stats.output.Observe(payload)
 						if observe != nil {
 							observe(rawBytes)
 						}

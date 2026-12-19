@@ -124,6 +124,7 @@ const mountView = () => mount(AccountsView, {
       AccountTableActions: { template: '<div><slot name="beforeCreate" /><slot name="after" /></div>' },
       AccountTableFilters: AccountTableFiltersStub,
       AccountBulkActionsBar: AccountBulkActionsBarStub,
+      UpstreamBatchPanel: true,
       AccountActionMenu: true,
       ImportDataModal: true,
       ReAuthAccountModal: true,
@@ -137,8 +138,10 @@ const mountView = () => mount(AccountsView, {
       CreateAccountModal: true,
       EditAccountModal: true,
       BulkEditAccountModal: {
-        props: ['target'],
-        template: '<div data-test="eligible" :data-environment="target?.environmentEligible">{{ target?.codexStrategyEligible }}</div>'
+        props: ['target', 'accountIds'],
+        template: `<div data-test="eligible" :data-mode="target?.mode" :data-ids="accountIds.join()"
+          :data-platforms="target?.selectedPlatforms.join()" :data-types="target?.selectedTypes.join()"
+          :data-complete="target?.metadataComplete" :data-environment="target?.environmentEligible">{{ target?.codexStrategyEligible }}</div>`
       },
       PlatformTypeBadge: true,
       AccountCapacityCell: true,
@@ -176,6 +179,76 @@ describe('admin AccountsView select all filtered results', () => {
 
   afterEach(() => {
     vi.restoreAllMocks()
+  })
+
+  it('keeps the opened selection independent of a late filtered preview and live checkboxes', async () => {
+    const page = { items: makeAccounts(2), total: 2, page: 1, page_size: 20, pages: 1 }
+    listAccounts.mockResolvedValue(page)
+    const wrapper = mountView()
+    await flushPromises()
+    let finish!: (value: typeof page) => void
+    listAccounts.mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+    await wrapper.get('[data-test="edit-filtered"]').trigger('click')
+    await wrapper.get('[data-test="select-page"]').trigger('click')
+    await wrapper.get('[data-test="edit-selected"]').trigger('click')
+    finish(page)
+    await flushPromises()
+    const modal = wrapper.get('[data-test="eligible"]')
+    expect(modal.attributes('data-mode')).toBe('selected')
+    await wrapper.get('[data-test="clear"]').trigger('click')
+    expect(modal.attributes('data-ids')).toBe('1,2')
+    wrapper.unmount()
+  })
+
+  it.each([
+    ['openai', 101, 'ollama_cloud,openai'],
+    ['ollama_cloud', 101, 'ollama_cloud'],
+    ['ollama_cloud', 100, '']
+  ] as const)('checks the 101st filtered row (%s, id %i) before authorizing platform settings', async (platform, id, expected) => {
+    const items = makeAccounts(100).map(row => ({ ...row, platform: 'ollama_cloud', type: 'apikey' }))
+    const first = { items, total: 101, page: 1, page_size: 100, pages: 2 }
+    listAccounts.mockResolvedValue(first)
+    const wrapper = mountView()
+    await flushPromises()
+    let finish!: (result: typeof first) => void
+    listAccounts.mockResolvedValueOnce(first).mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+    await wrapper.get('[data-test="edit-filtered"]').trigger('click')
+    await flushPromises()
+    const modal = wrapper.get('[data-test="eligible"]')
+    expect(modal.attributes('data-platforms')).toBe('')
+    expect(modal.attributes('data-types')).toBe('')
+    expect(modal.attributes('data-complete')).toBe('false')
+    expect(listAccounts).toHaveBeenLastCalledWith(2, 100, expect.objectContaining({ lite: '1' }))
+    finish({ ...first, page: 2, items: [{ ...items[0], id, platform }] })
+    await flushPromises()
+    expect(modal.attributes('data-platforms')).toBe(expected)
+    expect(modal.attributes('data-complete')).toBe(String(id === 101))
+    wrapper.unmount()
+  })
+
+  it.each(['openai', 'ollama_cloud'])('keeps off-page %s metadata and rejects an unknown selected ID', async platform => {
+    const first = { ...makeAccounts(1)[0], platform: 'ollama_cloud', type: 'apikey' }
+    const last = { ...first, id: 2, platform }
+    listAccounts.mockImplementation(async (page: number, size: number) => size === 1000
+      ? { items: [first, last], total: 2, page, page_size: size, pages: 1 }
+      : { items: [first], total: 2, page, page_size: 1, pages: 2 })
+    const wrapper = mountView()
+    await flushPromises()
+    await wrapper.get('[data-test="select-all-results"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-test="edit-selected"]').trigger('click')
+    const modal = wrapper.get('[data-test="eligible"]')
+    expect(modal.attributes('data-platforms')).toBe(platform === 'openai' ? 'ollama_cloud,openai' : 'ollama_cloud')
+    expect(modal.attributes('data-complete')).toBe('true')
+
+    wrapper.getComponent({ name: 'UpstreamBatchPanel' }).vm.$emit('select', [1, 3])
+    await flushPromises()
+    await wrapper.get('[data-test="edit-selected"]').trigger('click')
+    expect(modal.attributes('data-ids')).toBe('1,3')
+    expect(modal.attributes('data-platforms')).toBe('')
+    expect(modal.attributes('data-types')).toBe('')
+    expect(modal.attributes('data-complete')).toBe('false')
+    wrapper.unmount()
   })
 
   it.each([

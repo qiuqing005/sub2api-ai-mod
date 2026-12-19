@@ -136,6 +136,17 @@ func (r *tokenRefreshCandidateRepo) ClearTempUnschedulable(context.Context, int6
 	return nil
 }
 
+func (r *tokenRefreshCandidateRepo) SetOAuthRefreshFailureIfUnchanged(ctx context.Context, account *Account, until *time.Time, reason string) (bool, error) {
+	if until == nil {
+		return true, r.SetError(ctx, account.ID, reason)
+	}
+	return true, r.SetTempUnschedulable(ctx, account.ID, *until, reason)
+}
+
+func (r *tokenRefreshCandidateRepo) ClearOAuthRefreshCooldownIfUnchanged(ctx context.Context, account *Account) (bool, error) {
+	return true, r.ClearTempUnschedulable(ctx, account.ID)
+}
+
 type tokenRefreshTestRefresher struct {
 	err error
 }

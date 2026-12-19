@@ -54,7 +54,7 @@ func (r *usageBillingRepository) Apply(ctx context.Context, cmd *service.UsageBi
 	if err := r.applyUsageBillingEffects(ctx, tx, cmd, result); err != nil {
 		return nil, err
 	}
-	if err := recordFailedSettlement(ctx, tx, cmd); err != nil {
+	if err := recordUsageSettlement(ctx, tx, cmd, result); err != nil {
 		return nil, err
 	}
 
@@ -65,7 +65,39 @@ func (r *usageBillingRepository) Apply(ctx context.Context, cmd *service.UsageBi
 	return result, nil
 }
 
-func recordFailedSettlement(ctx context.Context, tx *sql.Tx, cmd *service.UsageBillingCommand) error {
+func recordUsageSettlement(ctx context.Context, tx *sql.Tx, cmd *service.UsageBillingCommand, result *service.UsageBillingApplyResult) error {
+	if cmd.VideoUsage != nil {
+		// Only the winner of the billing dedup claim may replace an earlier
+		// zero-cost diagnostic row. A mismatched or paid row aborts the debit.
+		row := *cmd.VideoUsage
+		if row.VideoCount <= 0 || !strings.HasPrefix(cmd.RequestID, "grok-video:") ||
+			row.RequestID != cmd.RequestID || row.UserID != cmd.UserID || row.APIKeyID != cmd.APIKeyID ||
+			row.AccountID != cmd.AccountID || service.QuantizeUsageBillingAmount(row.ActualCost) != cmd.BalanceCost+cmd.SubscriptionCost {
+			return service.ErrUsageBillingRequestConflict
+		}
+		const query = usageLogSingleInsert + `
+			ON CONFLICT (request_id, api_key_id) DO UPDATE SET
+				model = EXCLUDED.model, requested_model = EXCLUDED.requested_model,
+				upstream_model = EXCLUDED.upstream_model, upstream_response_model = EXCLUDED.upstream_response_model,
+				upstream_model_mismatch = EXCLUDED.upstream_model_mismatch,
+				channel_id = EXCLUDED.channel_id, model_mapping_chain = EXCLUDED.model_mapping_chain,
+				total_cost = EXCLUDED.total_cost, actual_cost = EXCLUDED.actual_cost,
+				rate_multiplier = EXCLUDED.rate_multiplier, account_rate_multiplier = EXCLUDED.account_rate_multiplier,
+				account_stats_cost = EXCLUDED.account_stats_cost, billing_type = EXCLUDED.billing_type,
+				billing_tier = EXCLUDED.billing_tier, billing_mode = EXCLUDED.billing_mode,
+				subscription_id = EXCLUDED.subscription_id, group_id = EXCLUDED.group_id,
+				video_resolution = EXCLUDED.video_resolution, video_duration_seconds = EXCLUDED.video_duration_seconds
+			WHERE usage_logs.actual_cost = 0 AND usage_logs.video_count = EXCLUDED.video_count
+				AND usage_logs.user_id = EXCLUDED.user_id AND usage_logs.account_id = EXCLUDED.account_id
+			RETURNING id`
+		err := tx.QueryRowContext(ctx, query, prepareUsageLogInsert(&row).args...).Scan(&result.VideoUsageID)
+		if errors.Is(err, sql.ErrNoRows) {
+			return service.ErrUsageBillingRequestConflict
+		}
+		if err != nil {
+			return err
+		}
+	}
 	if !cmd.FailedDelivery && !cmd.DrainSettlement {
 		return nil
 	}

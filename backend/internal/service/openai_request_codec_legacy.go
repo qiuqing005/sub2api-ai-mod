@@ -2,6 +2,8 @@
 
 package service
 
+import "context"
+
 const segmentCodecAvailable = false
 
 func decodeOpenAIHTTPHistory(body []byte) (map[string]any, error) {
@@ -10,12 +12,24 @@ func decodeOpenAIHTTPHistory(body []byte) (map[string]any, error) {
 
 func canReuseOpenAIJSONWire([]byte) bool { return false }
 
-func decodeOpenAISegmentCandidate([]byte, bool) (map[string]any, bool) { return nil, false }
+func prepareOpenAISegmentCandidate(context.Context, []byte, bool, bool) (map[string]any, bool, error) {
+	return nil, false, nil
+}
 
-func (*openAIRequestView) segmentCacheableBody(map[string]any) *segmentedOpenAIBody { return nil }
+func decodeOpenAIHistoryFields(_ context.Context, body []byte, _, _ bool) (map[string]any, error) {
+	return decodeOpenAIHTTPHistory(body)
+}
 
-func materializeHistoryText(map[string]any) error            { return nil }
-func materializeHistoryForRequest(map[string]any, int) error { return nil }
+func (*openAIRequestView) segmentCacheableBodyWithBudget(context.Context, map[string]any) (*segmentedOpenAIBody, error) {
+	return nil, nil
+}
+
+func materializeHistoryText(map[string]any) error                             { return nil }
+func materializeHistoryForRequest(context.Context, map[string]any, int) error { return nil }
+
+func marshalSegmentJSON(context.Context, map[string]any) ([]byte, error) {
+	return nil, errSegmentWireChanged
+}
 
 func decodeOpenAIRequestMap(body []byte, dst *map[string]any) error {
 	return decodeOpenAIJSONUseNumber(body, dst)

@@ -1894,13 +1894,14 @@ func (s *OpenAIGatewayService) handleNonStreamingResponse(ctx context.Context, r
 	// "event:" in their text content.
 	// cpr 不在此列：CPR 对响应恒显式写 Content-Type（流式 text/event-stream、
 	// 非流式 application/json，且 content-type 不从上游透传），这条分支对它不可达。
-	if account.Type == AccountTypeOAuth && bodyLooksLikeSSE {
+	grokCompact := account != nil && account.IsGrok() && isOpenAIResponsesCompactPath(c)
+	if bodyLooksLikeSSE && (account.Type == AccountTypeOAuth || grokCompact) {
 		return s.handleSSEToJSON(resp, c, account, body, originalModel, mappedModel)
 	}
-	if account != nil && account.IsGrok() && isOpenAIResponsesCompactPath(c) {
+	if grokCompact {
 		body, err = convertGrokResponseToOpenAICompact(body)
 		if err != nil {
-			return nil, fmt.Errorf("convert Grok compact response: %w", err)
+			return nil, s.writeOpenAINonStreamingProtocolError(resp, c, err.Error())
 		}
 	}
 
@@ -1991,7 +1992,8 @@ func bodyHasSSEFraming(body []byte) bool {
 
 func (s *OpenAIGatewayService) handleSSEToJSON(resp *http.Response, c *gin.Context, account *Account, body []byte, originalModel, mappedModel string) (*openaiNonStreamingResult, error) {
 	bodyText := string(body)
-	terminalType, terminalPayload, terminalOK := extractOpenAISSETerminalEvent(bodyText)
+	grokCompact := account != nil && account.IsGrok() && isOpenAIResponsesCompactPath(c)
+	terminalType, terminalPayload, terminalOK := selectOpenAISSETerminalEvent(bodyText, grokCompact)
 	if terminalOK && (terminalType == "response.failed" || terminalType == "error") {
 		msg := extractOpenAISSEErrorMessage(terminalPayload)
 		if msg == "" {
@@ -2008,9 +2010,22 @@ func (s *OpenAIGatewayService) handleSSEToJSON(resp *http.Response, c *gin.Conte
 		}
 		return nil, s.writeOpenAINonStreamingProtocolError(resp, c, msg)
 	}
-	finalResponse, ok := extractCodexFinalResponse(bodyText)
-	if !ok && terminalOK {
-		finalResponse, ok = extractOpenAINonCompletedTerminalResponse(terminalType, terminalPayload)
+	if grokCompact && terminalType != "response.completed" && terminalType != "response.done" {
+		return nil, s.writeOpenAINonStreamingProtocolError(resp, c, "Grok compact stream did not complete")
+	}
+	var finalResponse []byte
+	var ok bool
+	if grokCompact {
+		response := gjson.GetBytes(terminalPayload, "response")
+		if !response.IsObject() || !gjson.ValidBytes(terminalPayload) {
+			return nil, s.writeOpenAINonStreamingProtocolError(resp, c, "Missing Grok compact response")
+		}
+		finalResponse, ok = []byte(response.Raw), true
+	} else {
+		finalResponse, ok = extractCodexFinalResponse(bodyText)
+		if !ok && terminalOK {
+			finalResponse, ok = extractOpenAINonCompletedTerminalResponse(terminalType, terminalPayload)
+		}
 	}
 
 	usage := s.parseSSEUsageFromBody(bodyText)
@@ -2029,6 +2044,13 @@ func (s *OpenAIGatewayService) handleSSEToJSON(resp *http.Response, c *gin.Conte
 			}
 		}
 		finalResponse = supplementCompactionItemFromSSE(c, finalResponse, bodyText)
+		if grokCompact {
+			compact, err := convertGrokResponseToOpenAICompact(finalResponse)
+			if err != nil {
+				return nil, s.writeOpenAINonStreamingProtocolError(resp, c, err.Error())
+			}
+			finalResponse = compact
+		}
 		body = finalResponse
 		if originalModel != mappedModel {
 			body = s.replaceModelInResponseBody(body, mappedModel, originalModel)
@@ -2088,13 +2110,28 @@ func (s *OpenAIGatewayService) handleSSEToJSON(resp *http.Response, c *gin.Conte
 }
 
 func extractOpenAISSETerminalEvent(body string) (string, []byte, bool) {
+	return selectOpenAISSETerminalEvent(body, false)
+}
+
+// A replayable compact result must have one unambiguous terminal response.
+// Some gateways repeat the same payload as both completed and done.
+func selectOpenAISSETerminalEvent(body string, strict bool) (string, []byte, bool) {
 	var terminalType string
 	var terminalPayload []byte
 	forEachOpenAISSEFrame(body, func(eventType string, data []byte) {
 		switch eventType {
 		case "response.completed", "response.done", "response.failed", "response.incomplete", "response.cancelled", "response.canceled", "error":
+			if strict && terminalPayload != nil {
+				sameCompletion := (terminalType == "response.completed" || terminalType == "response.done") &&
+					(eventType == "response.completed" || eventType == "response.done") &&
+					gjson.ValidBytes(data) && gjson.GetBytes(terminalPayload, "response").Raw == gjson.GetBytes(data, "response").Raw
+				if !sameCompletion {
+					terminalType = "conflict"
+				}
+				return
+			}
 			terminalType = eventType
-			terminalPayload = append([]byte(nil), data...)
+			terminalPayload = data
 		}
 	})
 	if terminalPayload != nil {

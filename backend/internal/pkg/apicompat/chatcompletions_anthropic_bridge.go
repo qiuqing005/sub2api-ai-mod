@@ -3,7 +3,6 @@ package apicompat
 import (
 	"encoding/json"
 	"fmt"
-	"sort"
 	"strings"
 	"time"
 )
@@ -561,6 +560,7 @@ func chatUsageToAnthropicUsage(usage *ChatUsage) AnthropicUsage {
 type ChatCompletionsToAnthropicStreamState struct {
 	MessageStartSent bool
 	MessageStopSent  bool
+	Err              error // sticky: a failed conversion must never emit message_stop
 
 	// Current content block lifecycle.
 	ContentBlockIndex   int
@@ -570,17 +570,13 @@ type ChatCompletionsToAnthropicStreamState struct {
 	CurrentToolHadDelta bool
 	HasToolCall         bool
 
-	// Tool calls keyed by the upstream tool_call index. The Anthropic block
-	// index is assigned when the tool block is announced (content_block_start),
-	// which is deferred until the tool's name has arrived. Argument fragments
-	// and the call ID seen before the name are buffered and flushed with the
-	// announcement; tools whose name never arrives are announced with an empty
-	// name at finalize so their arguments are not lost.
-	toolBlockIndex    map[int]int
-	toolAnnounced     map[int]bool
-	toolName          map[int]string
-	pendingToolCallID map[int]string
-	pendingToolArgs   map[int]*strings.Builder
+	// CC can interleave calls without ever signaling the end of one call.
+	// Stream the first tool and queue later blocks in first-seen order until
+	// the turn ends. Only the open tool can receive live argument deltas.
+	guard      ChatStreamGuard
+	tools      []*ccAnthropicBlock
+	activeTool *ccAnthropicBlock
+	pending    []*ccAnthropicBlock
 
 	// Reasoning (DeepSeek-style): reasoning_content streamed before content.
 	// No separate reasoning block index — it uses ContentBlockIndex like the
@@ -599,27 +595,38 @@ type ChatCompletionsToAnthropicStreamState struct {
 	Created    int64
 }
 
+type ccAnthropicBlock struct {
+	kind, callID, name string
+	data               strings.Builder
+}
+
 // NewChatCompletionsToAnthropicStreamState returns an initialized stream state.
 func NewChatCompletionsToAnthropicStreamState(model string) *ChatCompletionsToAnthropicStreamState {
 	return &ChatCompletionsToAnthropicStreamState{
-		ResponseID:        generateResponsesID(),
-		Model:             model,
-		Created:           time.Now().Unix(),
-		toolBlockIndex:    make(map[int]int),
-		toolAnnounced:     make(map[int]bool),
-		toolName:          make(map[int]string),
-		pendingToolCallID: make(map[int]string),
-		pendingToolArgs:   make(map[int]*strings.Builder),
+		ResponseID: generateResponsesID(),
+		Model:      model,
+		Created:    time.Now().Unix(),
 	}
 }
 
+func (state *ChatCompletionsToAnthropicStreamState) releaseBlocks() {
+	state.tools, state.pending, state.activeTool = nil, nil, nil
+	state.guard = ChatStreamGuard{}
+}
+
+func (state *ChatCompletionsToAnthropicStreamState) fail(err error) {
+	state.Err = err
+	state.releaseBlocks()
+}
+
 // ChatCompletionsChunkToAnthropicEvents converts one Chat Completions stream
-// chunk into zero or more Anthropic stream events, updating state as it goes.
+// chunk into zero or more Anthropic stream events. Check state.Err after
+// conversion and finalization; a rejected chunk emits no events.
 func ChatCompletionsChunkToAnthropicEvents(
 	chunk *ChatCompletionsChunk,
 	state *ChatCompletionsToAnthropicStreamState,
 ) []AnthropicStreamEvent {
-	if chunk == nil || state == nil {
+	if chunk == nil || state == nil || state.MessageStopSent || state.Err != nil {
 		return nil
 	}
 	if chunk.ID != "" {
@@ -646,27 +653,30 @@ func ChatCompletionsChunkToAnthropicEvents(
 		// Reasoning content → thinking block.
 		reasoning := choice.Delta.reasoningText()
 		if reasoning != nil && *reasoning != "" {
-			events = append(events, ensureCCAnthropicThinkingBlock(state)...)
-			events = append(events, ccAnthropicDelta(state, &AnthropicDelta{
-				Type:     "thinking_delta",
-				Thinking: *reasoning,
-			})...)
+			events = append(events, state.textDelta("thinking", *reasoning)...)
+			if state.Err != nil {
+				return nil
+			}
 		}
 
 		// Text content → text block (closes any open thinking block first).
 		if choice.Delta.Content != nil && *choice.Delta.Content != "" {
-			events = append(events, closeCCAnthropicBlockIfOpen(state, "thinking")...)
-			events = append(events, ensureCCAnthropicTextBlock(state)...)
-			events = append(events, ccAnthropicDelta(state, &AnthropicDelta{
-				Type: "text_delta",
-				Text: *choice.Delta.Content,
-			})...)
+			events = append(events, state.textDelta("text", *choice.Delta.Content)...)
+			if state.Err != nil {
+				return nil
+			}
 		}
 
 		// Tool calls → tool_use blocks.
 		for _, toolCall := range choice.Delta.ToolCalls {
-			events = append(events, closeCCAnthropicBlockIfOpen(state, "thinking")...)
-			events = append(events, handleCCAnthropicToolCall(state, &toolCall)...)
+			slot, err := state.guard.toolSlot(choice, toolCall, func(i int) bool {
+				return state.tools[i] == state.activeTool
+			})
+			if err != nil {
+				state.fail(err)
+				return nil
+			}
+			events = append(events, handleCCAnthropicToolCall(state, *slot, &toolCall)...)
 		}
 
 		if choice.FinishReason != nil && *choice.FinishReason != "" {
@@ -680,8 +690,17 @@ func ChatCompletionsChunkToAnthropicEvents(
 // FinalizeChatCompletionsAnthropicStream emits terminal Anthropic events
 // (close open blocks + message_delta + message_stop) when the stream ends.
 func FinalizeChatCompletionsAnthropicStream(state *ChatCompletionsToAnthropicStreamState) []AnthropicStreamEvent {
-	if state == nil || state.MessageStopSent {
+	if state == nil || state.MessageStopSent || state.Err != nil {
 		return nil
+	}
+
+	// Validate the live tool as well as every queued one before closing any
+	// block. Empty arguments get the existing "{}" placeholder on close.
+	for _, block := range state.tools {
+		if block.data.Len() != 0 && !json.Valid([]byte(block.data.String())) {
+			state.fail(errChatToolJSON)
+			return nil
+		}
 	}
 
 	var events []AnthropicStreamEvent
@@ -689,23 +708,15 @@ func FinalizeChatCompletionsAnthropicStream(state *ChatCompletionsToAnthropicStr
 		events = append(events, ensureCCAnthropicMessageStart(state)...)
 	}
 
-	// Announce tools whose name never arrived so their buffered arguments are
-	// not silently dropped. The double-conversion path announced these
-	// immediately with an empty name; the deferred announcement keeps that data
-	// preservation while still delivering correct names when they do arrive.
-	if len(state.pendingToolCallID) > 0 {
-		idxs := make([]int, 0, len(state.pendingToolCallID))
-		for idx := range state.pendingToolCallID {
-			idxs = append(idxs, idx)
-		}
-		sort.Ints(idxs)
-		for _, idx := range idxs {
-			callID := state.pendingToolCallID[idx]
-			events = append(events, closeCCAnthropicBlock(state)...)
-			events = append(events, announceCCAnthropicToolBlock(state, idx, callID, "")...)
+	for _, block := range state.pending {
+		events = append(events, closeCCAnthropicBlock(state)...)
+		if block.kind == "tool_use" {
+			events = append(events, announceCCAnthropicToolBlock(state, block)...)
+		} else {
+			events = append(events, state.emitTextDelta(block.kind, block.data.String())...)
 		}
 	}
-
+	state.releaseBlocks()
 	events = append(events, closeCCAnthropicBlock(state)...)
 
 	stopReason := ccFinishReasonToAnthropicStopReason(state.FinishReason, state.HasToolCall)
@@ -791,100 +802,91 @@ func ensureCCAnthropicTextBlock(state *ChatCompletionsToAnthropicStreamState) []
 	return events
 }
 
-// handleCCAnthropicToolCall processes one upstream tool_call delta. The
-// content_block_start for a tool is deferred until its name has arrived (some
-// upstreams stream id/arguments before the name); argument fragments seen
-// before the announcement are buffered and flushed with it, later fragments
-// stream as input_json_delta on the tool's block.
-func handleCCAnthropicToolCall(state *ChatCompletionsToAnthropicStreamState, toolCall *ChatToolCall) []AnthropicStreamEvent {
-	idx := 0
-	if toolCall.Index != nil {
-		idx = *toolCall.Index
+func (state *ChatCompletionsToAnthropicStreamState) textDelta(kind, text string) []AnthropicStreamEvent {
+	if !state.HasToolCall {
+		return state.emitTextDelta(kind, text)
 	}
+	// Text between tool fragments must not close a still-live tool.
+	n := len(state.pending)
+	newBlock := n == 0 || state.pending[n-1].kind != kind
+	if err := state.guard.reserve(len(text), newBlock); err != nil {
+		state.fail(err)
+		return nil
+	}
+	if newBlock {
+		state.pending = append(state.pending, &ccAnthropicBlock{kind: kind})
+	}
+	state.pending[len(state.pending)-1].data.WriteString(text)
+	return nil
+}
 
-	var events []AnthropicStreamEvent
+func (state *ChatCompletionsToAnthropicStreamState) emitTextDelta(kind, text string) []AnthropicStreamEvent {
+	if kind == "thinking" {
+		events := ensureCCAnthropicThinkingBlock(state)
+		return append(events, ccAnthropicDelta(state, &AnthropicDelta{Type: "thinking_delta", Thinking: text})...)
+	}
+	events := ensureCCAnthropicTextBlock(state)
+	return append(events, ccAnthropicDelta(state, &AnthropicDelta{Type: "text_delta", Text: text})...)
+}
 
-	if _, seen := state.toolAnnounced[idx]; !seen {
-		// New tool call: it ends whatever block is currently streaming.
-		events = append(events, closeCCAnthropicBlock(state)...)
+func handleCCAnthropicToolCall(state *ChatCompletionsToAnthropicStreamState, idx int, toolCall *ChatToolCall) []AnthropicStreamEvent {
+	if idx == len(state.tools) {
+		block := &ccAnthropicBlock{kind: "tool_use"}
+		state.tools = append(state.tools, block)
+		state.pending = append(state.pending, block)
 		state.HasToolCall = true
-
-		callID := toolCall.ID
-		if callID == "" {
-			callID = generateItemID()
-		}
-		if name := toolCall.Function.Name; name != "" {
-			events = append(events, announceCCAnthropicToolBlock(state, idx, callID, name)...)
-		} else {
-			state.toolAnnounced[idx] = false
-			state.pendingToolCallID[idx] = callID
-		}
-	} else if !state.toolAnnounced[idx] && toolCall.Function.Name != "" {
-		// Deferred announcement: the name has arrived.
-		callID := state.pendingToolCallID[idx]
+	}
+	block := state.tools[idx]
+	// Keep one bounded copy for end-of-stream validation even when deltas
+	// have already been forwarded to the live tool.
+	block.data.WriteString(toolCall.Function.Arguments)
+	if block != state.activeTool {
 		if toolCall.ID != "" {
-			callID = toolCall.ID
+			block.callID = toolCall.ID
 		}
-		events = append(events, closeCCAnthropicBlock(state)...)
-		events = append(events, announceCCAnthropicToolBlock(state, idx, callID, toolCall.Function.Name)...)
-	}
-
-	// Argument fragment → input_json_delta on the tool's block once announced,
-	// buffered until the deferred announcement otherwise.
-	if toolCall.Function.Arguments != "" {
-		if state.toolAnnounced[idx] {
-			blockIdx := state.toolBlockIndex[idx]
-			if state.ContentBlockOpen && blockIdx == state.ContentBlockIndex {
-				state.CurrentToolHadDelta = true
-			}
-			events = append(events, AnthropicStreamEvent{
-				Type:  "content_block_delta",
-				Index: &blockIdx,
-				Delta: &AnthropicDelta{
-					Type:        "input_json_delta",
-					PartialJSON: toolCall.Function.Arguments,
-				},
-			})
-		} else {
-			buffer := state.pendingToolArgs[idx]
-			if buffer == nil {
-				buffer = &strings.Builder{}
-				state.pendingToolArgs[idx] = buffer
-			}
-			_, _ = buffer.WriteString(toolCall.Function.Arguments)
+		if toolCall.Function.Name != "" {
+			block.name = toolCall.Function.Name
 		}
+		if state.activeTool != nil || state.pending[0] != block || block.name == "" {
+			return nil
+		}
+		state.activeTool = block
+		state.pending = state.pending[1:]
+		events := closeCCAnthropicBlock(state)
+		return append(events, announceCCAnthropicToolBlock(state, block)...)
 	}
-
-	return events
+	if toolCall.Function.Arguments == "" {
+		return nil
+	}
+	state.CurrentToolHadDelta = true
+	return ccAnthropicDelta(state, &AnthropicDelta{Type: "input_json_delta", PartialJSON: toolCall.Function.Arguments})
 }
 
 // announceCCAnthropicToolBlock assigns the next Anthropic block index to the
 // tool, emits its content_block_start, and flushes any argument fragments
 // buffered while the announcement was deferred.
-func announceCCAnthropicToolBlock(state *ChatCompletionsToAnthropicStreamState, idx int, callID, name string) []AnthropicStreamEvent {
+func announceCCAnthropicToolBlock(state *ChatCompletionsToAnthropicStreamState, block *ccAnthropicBlock) []AnthropicStreamEvent {
 	blockIdx := state.ContentBlockIndex
-	state.toolBlockIndex[idx] = blockIdx
-	state.toolAnnounced[idx] = true
-	state.toolName[idx] = name
-	state.CurrentToolName = name
+	if block.callID == "" {
+		block.callID = generateItemID()
+	}
+	state.CurrentToolName = block.name
 	state.CurrentToolHadDelta = false
 	state.ContentBlockOpen = true
 	state.CurrentBlockType = "tool_use"
-	delete(state.pendingToolCallID, idx)
 
 	events := []AnthropicStreamEvent{{
 		Type:  "content_block_start",
 		Index: &blockIdx,
 		ContentBlock: &AnthropicContentBlock{
 			Type:  "tool_use",
-			ID:    fromResponsesCallID(callID),
-			Name:  name,
+			ID:    fromResponsesCallID(block.callID),
+			Name:  block.name,
 			Input: json.RawMessage("{}"),
 		},
 	}}
-	if buffer := state.pendingToolArgs[idx]; buffer != nil && buffer.Len() > 0 {
-		pending := buffer.String()
-		delete(state.pendingToolArgs, idx)
+	if block.data.Len() > 0 {
+		pending := block.data.String()
 		state.CurrentToolHadDelta = true
 		events = append(events, AnthropicStreamEvent{
 			Type:  "content_block_delta",
@@ -909,15 +911,6 @@ func ccAnthropicDelta(state *ChatCompletionsToAnthropicStreamState, delta *Anthr
 		Index: &idx,
 		Delta: delta,
 	}}
-}
-
-// closeCCAnthropicBlockIfOpen closes the current block only if it matches the
-// given type (used to close a thinking block before opening text/tool).
-func closeCCAnthropicBlockIfOpen(state *ChatCompletionsToAnthropicStreamState, blockType string) []AnthropicStreamEvent {
-	if !state.ContentBlockOpen || state.CurrentBlockType != blockType {
-		return nil
-	}
-	return closeCCAnthropicBlock(state)
 }
 
 // closeCCAnthropicBlock closes the currently open content block. A tool_use

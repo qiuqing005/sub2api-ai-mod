@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/payment"
 	stripe "github.com/stripe/stripe-go/v85"
@@ -222,13 +223,14 @@ func (s *Stripe) Refund(ctx context.Context, req payment.RefundRequest) (*paymen
 
 	amountInMinorUnit, err := payment.AmountToMinorUnit(req.Amount, s.currency())
 	if err != nil {
-		return nil, fmt.Errorf("stripe refund: %w", err)
+		return nil, fmt.Errorf("%w: stripe refund: %w", payment.ErrRefundNotSubmitted, err)
 	}
 
 	params := &stripe.RefundCreateParams{
 		PaymentIntent: stripe.String(req.TradeNo),
 		Amount:        stripe.Int64(amountInMinorUnit),
 		Reason:        stripe.String(string(stripe.RefundReasonRequestedByCustomer)),
+		Metadata:      map[string]string{"orderId": req.OrderID},
 	}
 	params.SetIdempotencyKey(fmt.Sprintf("re-%s-%d", req.OrderID, amountInMinorUnit))
 	params.Context = ctx
@@ -249,34 +251,61 @@ func (s *Stripe) Refund(ctx context.Context, req payment.RefundRequest) (*paymen
 	}, nil
 }
 
-// QueryRefund retrieves a Stripe refund by refund ID when available, otherwise
-// falls back to the latest refund for the PaymentIntent.
+// QueryRefund never treats the newest refund on an intent as our refund.
 func (s *Stripe) QueryRefund(ctx context.Context, req payment.RefundQueryRequest) (*payment.RefundResponse, error) {
 	s.ensureInit()
-
+	tradeNo, orderID := strings.TrimSpace(req.TradeNo), strings.TrimSpace(req.OrderID)
+	currency := s.currency()
+	amount, err := payment.AmountToMinorUnit(req.Amount, currency)
+	if tradeNo == "" || err != nil || amount <= 0 {
+		return nil, fmt.Errorf("stripe query refund: missing payment intent or invalid amount")
+	}
+	matches := func(r *stripe.Refund) bool {
+		return r != nil && r.ID != "" && r.PaymentIntent != nil && r.PaymentIntent.ID == tradeNo &&
+			r.Amount == amount && strings.EqualFold(string(r.Currency), currency) &&
+			(r.Metadata["orderId"] == "" || r.Metadata["orderId"] == orderID)
+	}
 	var r *stripe.Refund
-	var err error
 	if refundID := strings.TrimSpace(req.RefundID); refundID != "" {
 		r, err = s.sc.V1Refunds.Retrieve(ctx, refundID, nil)
 		if err != nil {
 			return nil, fmt.Errorf("stripe query refund: %w", err)
 		}
-	} else {
-		tradeNo := strings.TrimSpace(req.TradeNo)
-		if tradeNo == "" {
-			return nil, fmt.Errorf("stripe query refund: missing payment intent id")
+		if !matches(r) || r.ID != refundID {
+			return nil, fmt.Errorf("stripe query refund: refund does not match original payment")
 		}
-		params := &stripe.RefundListParams{PaymentIntent: stripe.String(tradeNo)}
-		params.Limit = stripe.Int64(1)
+	} else {
+		if orderID == "" || req.RequestedAt.IsZero() || req.RequestedAt.After(time.Now()) {
+			return nil, fmt.Errorf("stripe query refund: missing order or invalid dispatch time")
+		}
+		// The dispatch deadline is one minute; Stripe timestamps use seconds.
+		start := req.RequestedAt.Unix()
+		end := min(req.RequestedAt.Add(time.Minute).Unix(), time.Now().Unix())
+		params := &stripe.RefundListParams{
+			PaymentIntent: stripe.String(tradeNo),
+			CreatedRange:  &stripe.RangeQueryParams{GreaterThanOrEqual: start, LesserThanOrEqual: end},
+		}
+		params.Limit = stripe.Int64(100)
 		list := s.sc.V1Refunds.List(ctx, params)
 		if list.Err() != nil {
 			return nil, fmt.Errorf("stripe query refund: %w", list.Err())
 		}
-		refunds := list.Data()
-		if len(refunds) == 0 {
-			return nil, fmt.Errorf("stripe query refund: no refund found")
+		if list.Meta().HasMore {
+			return nil, fmt.Errorf("stripe query refund: incomplete candidate list")
 		}
-		r = refunds[0]
+		for _, candidate := range list.Data() {
+			if !matches(candidate) || candidate.Metadata["orderId"] != orderID ||
+				candidate.Created < start || candidate.Created > end {
+				continue
+			}
+			if r != nil {
+				return nil, fmt.Errorf("stripe query refund: ambiguous matching refunds")
+			}
+			r = candidate
+		}
+		if r == nil {
+			return nil, fmt.Errorf("stripe query refund: no verified match")
+		}
 	}
 
 	return &payment.RefundResponse{RefundID: r.ID, Status: stripeRefundProviderStatus(r.Status)}, nil

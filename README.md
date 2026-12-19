@@ -6,20 +6,20 @@
 
 多平台 AI 网关 · 混合分组 · 实时请求 · 额度与计费
 
-**[下载 v0.2.30-q4](https://github.com/qiuqing005/sub2api-ai-mod/releases/tag/v0.2.30-q4)** · [完整功能清单](docs/FORK-FEATURES.md) · [移植与参考项目](docs/FORK-SOURCES.md)
+**[下载 v0.2.30-q5](https://github.com/qiuqing005/sub2api-ai-mod/releases/tag/v0.2.30-q5)** · [完整功能清单](docs/FORK-FEATURES.md) · [移植与参考项目](docs/FORK-SOURCES.md)
 
 </div>
 
 基于 [Wei-Shaw/sub2api](https://github.com/Wei-Shaw/sub2api) `v0.2.30` 的社区二改版，使用 AI 辅助开发。
 
-## v0.2.30-q4 更新
+## v0.2.30-q5 更新
 
-- **使用记录**：重排顶部汇总，拖动表头保存列序，合并费用与 Token 明细，模型名附带思考强度。
-- **计时与诊断**：首字、TPS 恢复转发计时，收包和全链路可见首字单列；标明 Rust 扫描回退原因。
-- **实时监控**：折叠时每秒更新在途数。资源快照可调刷新间隔，新增容器内存与缓存盘占用。
-- **缓存写入**：修复部分响应的时长明细、兼容字段和全局统计漏计，避免重复计入未命中量。
+- **计费与退款**：修复订阅退款扣时、断连对账、视频重试结算、倍率和缓存计费。
+- **网关**：修复并行工具串参、断流误报成功、残缺历史、OAuth 状态覆盖和会话误释放。
+- **资源**：修复分段转发、图片任务内存预算、压缩重试和审计取消时的资源释放。
+- **面板**：修复跨页批量编辑、切换账号串写、使用记录筛选、导出和清理范围。
 
-从 `v0.2.30-q3` 升级无新增数据库迁移，不重算历史记录。
+从 `v0.2.30-q4` 升级无新增数据库迁移。旧版含模型筛选或日期范围不明确的清理任务需重新确认；退款证据不足时请人工对账。
 
 ## 内存和 CPU 占用优化
 
@@ -101,13 +101,13 @@ q6 使用 Linux AMD64 混合构建，开启 JSON 分段转发、Zstd 分段压�
 
 | `uname -m` | 安装包 |
 | --- | --- |
-| `x86_64` | [Linux AMD64 · Intel / AMD](https://github.com/qiuqing005/sub2api-ai-mod/releases/download/v0.2.30-q4/sub2api_0.2.30-q4_linux_amd64.tar.gz) |
-| `aarch64` | [Linux ARM64](https://github.com/qiuqing005/sub2api-ai-mod/releases/download/v0.2.30-q4/sub2api_0.2.30-q4_linux_arm64.tar.gz) |
+| `x86_64` | [Linux AMD64 · Intel / AMD](https://github.com/qiuqing005/sub2api-ai-mod/releases/download/v0.2.30-q5/sub2api_0.2.30-q5_linux_amd64.tar.gz) |
+| `aarch64` | [Linux ARM64](https://github.com/qiuqing005/sub2api-ai-mod/releases/download/v0.2.30-q5/sub2api_0.2.30-q5_linux_arm64.tar.gz) |
 
 安装包已内嵌管理界面，另需 **PostgreSQL 和 Redis**。在空目录解压对应架构的安装包并启动。以下以 AMD64 为例。
 
 ```bash
-tar -xzf sub2api_0.2.30-q4_linux_amd64.tar.gz
+tar -xzf sub2api_0.2.30-q5_linux_amd64.tar.gz
 SERVER_HOST=127.0.0.1 SERVER_PORT=8080 ./sub2api
 ```
 
@@ -117,15 +117,15 @@ SERVER_HOST=127.0.0.1 SERVER_PORT=8080 ./sub2api
 <summary>用 Docker 构建二改版</summary>
 
 ```bash
-git clone --branch v0.2.30-q4 --depth 1 https://github.com/qiuqing005/sub2api-ai-mod.git
+git clone --branch v0.2.30-q5 --depth 1 https://github.com/qiuqing005/sub2api-ai-mod.git
 cd sub2api-ai-mod
-docker build -t sub2api-ai-mod:0.2.30-q4 .
+docker build -t sub2api-ai-mod:0.2.30-q5 .
 cd deploy
 cp -n .env.example .env
 ```
 
 1. 在 `.env` 中设置 `POSTGRES_PASSWORD`、`ADMIN_EMAIL` 和 `ADMIN_PASSWORD`。分别运行 `openssl rand -hex 32` 生成 `JWT_SECRET` 和 `TOTP_ENCRYPTION_KEY`，并妥善保存。
-2. 在 `docker-compose.yml` 中把 `services.sub2api.image` 从 `weishaw/sub2api:latest` 改为 `sub2api-ai-mod:0.2.30-q4`。仅本机访问时，在 `.env` 中设置 `BIND_HOST=127.0.0.1`。
+2. 在 `docker-compose.yml` 中把 `services.sub2api.image` 从 `weishaw/sub2api:latest` 改为 `sub2api-ai-mod:0.2.30-q5`。仅本机访问时，在 `.env` 中设置 `BIND_HOST=127.0.0.1`。
 3. 运行 `docker compose up -d`。首次启动会自动初始化 PostgreSQL、Redis 和管理员账号。
 
 </details>

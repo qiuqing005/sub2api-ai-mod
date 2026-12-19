@@ -8,6 +8,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/Wei-Shaw/sub2api/internal/util/logredact"
 )
 
 const (
@@ -103,8 +105,9 @@ func (p *AntigravityTokenProvider) GetAccessToken(ctx context.Context, account *
 		defer cancel()
 		result, err := p.refreshAPI.RefreshIfNeeded(refreshCtx, account, p.executor, antigravityTokenRefreshSkew)
 		if err != nil {
-			// 标记账号临时不可调度，避免后续请求继续命中
-			p.markTempUnschedulable(account, err)
+			if result != nil && result.Account != nil && ctx.Err() == nil && !isSharedProviderRefreshError(err) {
+				p.markTempUnschedulable(result.Account, err)
+			}
 			if p.refreshPolicy.OnRefreshError == ProviderRefreshErrorReturn {
 				return "", err
 			}
@@ -196,9 +199,13 @@ func (p *AntigravityTokenProvider) markTempUnschedulable(account *Account, refre
 	}
 	now := time.Now()
 	until := now.Add(tokenRefreshTempUnschedDuration)
-	reason := "token refresh failed on request path: " + refreshErr.Error()
-	bgCtx := context.Background()
-	if err := p.accountRepo.SetTempUnschedulable(bgCtx, account.ID, until, reason); err != nil {
+	reason := "token refresh failed on request path: " + logredact.RedactText(refreshErr.Error())
+	bgCtx, cancel := context.WithTimeout(context.Background(), defaultTokenRefreshCleanupTimeout)
+	defer cancel()
+	if err := persistOAuthRefreshFailure(bgCtx, p.accountRepo, account, &until, reason); err != nil {
+		if errors.Is(err, errRefreshSkipped) {
+			return
+		}
 		slog.Warn("antigravity_token_provider.set_temp_unschedulable_failed",
 			"account_id", account.ID,
 			"error", err,

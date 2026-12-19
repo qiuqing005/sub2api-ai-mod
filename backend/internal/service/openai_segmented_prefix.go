@@ -4,11 +4,14 @@ package service
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"encoding/json/jsontext"
 	jsonv2 "encoding/json/v2"
 	"time"
 	"unicode/utf8"
+
+	"github.com/Wei-Shaw/sub2api/internal/pkg/httputil"
 )
 
 const segmentCodecAvailable = true
@@ -27,15 +30,24 @@ func (e *prefixEnvelope) Write(p []byte) (int, error) {
 // encoder for key ordering, numbers, the prefix and all small fields. Only
 // replace null tokens at offsets reported by our typed marshaler, never by
 // searching for markers in untrusted input.
-func (v *openAIRequestView) segmentCacheableBody(decoded map[string]any) *segmentedOpenAIBody {
+func (v *openAIRequestView) segmentCacheableBodyWithBudget(ctx context.Context, decoded map[string]any) (*segmentedOpenAIBody, error) {
 	model, _ := decoded["model"].(string)
 	items, _ := decoded["input"].([]any)
 	if !v.canSegmentEdits(true) || model == "" || len(items) < 2 || decoded["instructions"] != "" {
-		return nil
+		return nil, nil
 	}
 	first, _ := items[0].(map[string]any)
 	if first["role"] != "developer" {
-		return nil
+		return nil, nil
+	}
+	// Function arguments are not borrowed slots. A value larger than the
+	// envelope would be buffered in full by jsontext before Write rejects it.
+	for _, raw := range items {
+		item, _ := raw.(map[string]any)
+		args, _ := item["arguments"].(string)
+		if len(args) > segmentMaxEnvelope {
+			return nil, nil
+		}
 	}
 	type slot struct {
 		end  int
@@ -52,23 +64,31 @@ func (v *openAIRequestView) segmentCacheableBody(decoded map[string]any) *segmen
 	var envelope prefixEnvelope
 	err := jsonv2.MarshalWrite(&envelope, decoded, json.DefaultOptionsV1(), jsontext.EscapeForHTML(false), jsonv2.WithMarshalers(record))
 	if err != nil || len(slots) == 0 {
-		return nil
+		return nil, nil
 	}
 	b := &segmentedOpenAIBody{source: v.body, model: model, owned: len(envelope.data) - 4*len(slots)}
 	start := 0
 	for _, s := range slots {
 		if s.end < start+4 || s.end > len(envelope.data) || string(envelope.data[s.end-4:s.end]) != "null" {
-			return nil
+			return nil, nil
 		}
 		b.parts = append(b.parts, envelope.data[start:s.end-4])
-		if !b.appendHistoryWire(s.text) {
-			return nil
+		if err := b.appendHistoryWire(ctx, s.text); err != nil {
+			if err == errSegmentWireChanged {
+				return nil, nil
+			}
+			return nil, err
 		}
 		start = s.end
 	}
 	b.parts = append(b.parts, envelope.data[start:])
 	v.Model, v.HasInstructions, v.InstructionsRaw = model, true, `""`
 	v.patches = nil
+	return b, nil
+}
+
+func (v *openAIRequestView) segmentCacheableBody(decoded map[string]any) *segmentedOpenAIBody {
+	b, _ := v.segmentCacheableBodyWithBudget(context.Background(), decoded)
 	return b
 }
 
@@ -76,27 +96,33 @@ func (v *openAIRequestView) segmentCacheableBody(decoded map[string]any) *segmen
 // use the existing block encoder instead of allocating a reader per escape.
 const maxSparseHistoryEdits = 128
 
-func (b *segmentedOpenAIBody) appendHistoryWire(t borrowedHistoryText) bool {
+func (b *segmentedOpenAIBody) appendHistoryWire(ctx context.Context, t borrowedHistoryText) error {
 	q := t.quoted
 	if bytes.Contains(q, []byte("\u2028")) || bytes.Contains(q, []byte("\u2029")) {
-		return false
+		return errSegmentWireChanged
 	}
 	if !bytes.Contains(q, []byte(`\u`)) && !bytes.Contains(q, []byte(`\/`)) {
 		b.parts = append(b.parts, q)
-		return true
+		return nil
 	}
 	if len(q) > segmentMaxEnvelope && b.sparseEdits < maxSparseHistoryEdits {
 		if b.appendSparseHistory(q) {
-			return true
+			return nil
 		}
+	}
+	// The block encoder owns a contiguous value even if escapes shrink it.
+	// Its attempt scope is discarded on any later envelope/slot miss.
+	if err := httputil.ReserveRequestBodyMemory(ctx, int64(len(q))); err != nil {
+		return err
 	}
 	wire := t.cacheableWire(len(b.source))
 	if wire == nil {
-		return false
+		return errSegmentWireChanged
 	}
 	b.parts = append(b.parts, wire)
 	b.owned += len(wire)
-	return true
+	b.denseCapacity += cap(wire)
+	return nil
 }
 
 // Only strict, validated JSON strings reach here. Consume escaped backslashes

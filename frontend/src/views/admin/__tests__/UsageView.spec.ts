@@ -303,6 +303,62 @@ describe('admin UsageView native compaction filter', () => {
     vi.useRealTimers()
   })
 
+  it('removes old records on a failed filter and retries the selected user', async () => {
+    list.mockResolvedValueOnce({ items: [{ id: 7 }], total: 1, pages: 1 })
+    getStats.mockResolvedValueOnce({ total_requests: 1, endpoints: [{ endpoint: 'old' }] })
+    getModelStats.mockResolvedValueOnce({ models: [{ model: 'old' }] })
+    getSnapshotV2.mockResolvedValueOnce({ trend: [{ date: 'old' }], groups: [{ name: 'old' }] })
+    const wrapper = mountRouteFilteredUsageView()
+    await wrapper.get('[data-testid="usage-chart-toggle"]').trigger('click')
+    await flushPromises()
+    const state = wrapper.vm as any
+    expect(state.pagination.total).toBe(1)
+    expect(state.completeRows).toEqual([{ id: 7 }])
+    expect(state.trendData).toHaveLength(1)
+    list.mockRejectedValueOnce(new Error('offline'))
+    getStats.mockReturnValueOnce(new Promise(() => {}))
+    getModelStats.mockReturnValueOnce(new Promise(() => {}))
+    getSnapshotV2.mockRejectedValueOnce(new Error('offline'))
+    state.filters.user_id = 42
+    state.applyFilters()
+    await flushPromises()
+    expect(state.usageLogs).toEqual([])
+    expect(state.pagination.total).toBe(0)
+    expect(state.logsCurrent).toBe(false)
+    expect(state.completeRows).toBeUndefined()
+    expect(state.usageStats).toBeNull()
+    expect(state.inboundEndpointStats).toEqual([])
+    expect(state.requestedModelStats).toEqual([])
+    expect(state.trendData).toEqual([])
+    expect(state.groupStats).toEqual([])
+    list.mockResolvedValueOnce({ items: [{ id: 8 }], total: 1, pages: 1 })
+    await wrapper.get('[data-testid="usage-retry"]').trigger('click')
+    await flushPromises()
+    expect(list).toHaveBeenLastCalledWith(expect.objectContaining({ user_id: 42 }), expect.anything())
+    expect(state.usageLogs).toEqual([{ id: 8 }])
+    expect(wrapper.find('[data-testid="usage-retry"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('does not let an obsolete failure clear a newer successful list', async () => {
+    let fail!: (error: Error) => void
+    list.mockReturnValueOnce(new Promise((_, reject) => { fail = reject }))
+      .mockResolvedValueOnce({ items: [{ id: 8 }], total: 1, pages: 1 })
+    const wrapper = mountRouteFilteredUsageView()
+    await flushPromises()
+    const state = wrapper.vm as any
+    state.filters.user_id = 42
+    state.applyFilters()
+    await flushPromises()
+    fail(new Error('obsolete request'))
+    await flushPromises()
+    expect(state.usageLogs).toEqual([{ id: 8 }])
+    expect(state.logsCurrent).toBe(true)
+    expect(state.pagination.total).toBe(1)
+    expect(wrapper.find('[data-testid="usage-retry"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
   it('propagates the filter to list/stats/model/snapshot requests and clears it on reset', async () => {
     const wrapper = mountRouteFilteredUsageView()
     await wrapper.get('[data-testid="usage-chart-toggle"]').trigger('click')
@@ -693,6 +749,31 @@ describe('admin UsageView errors tab filter forwarding', () => {
 
   afterEach(() => {
     vi.useRealTimers()
+  })
+
+  it('retries only the filtered error list and drops its count when filters change on another tab', async () => {
+    const wrapper = mountRouteFilteredUsageView()
+    await flushPromises()
+    const state = wrapper.vm as any
+    listErrorLogs.mockRejectedValueOnce(new Error('offline'))
+    state.switchTab('errors')
+    await flushPromises()
+    expect(state.errRows).toEqual([])
+    expect(state.errTotal).toBe(0)
+    list.mockClear()
+    listErrorLogs.mockResolvedValueOnce({ items: [{ id: 3 }], total: 1 })
+    await wrapper.get('[data-testid="usage-retry"]').trigger('click')
+    await flushPromises()
+    expect(list).not.toHaveBeenCalled()
+    expect(state.errTotal).toBe(1)
+    expect(wrapper.find('[data-testid="usage-retry"]').exists()).toBe(false)
+    state.switchTab('usage')
+    state.filters.user_id = 84
+    state.applyFilters()
+    await flushPromises()
+    expect(state.errRows).toEqual([])
+    expect(state.errTotal).toBe(0)
+    wrapper.unmount()
   })
 
   it('forwards model/account_id/group_id to listErrorLogs on the errors tab', async () => {

@@ -110,6 +110,7 @@ vi.mock('vue-i18n', async () => {
   return {
     ...actual,
     useI18n: () => ({
+      locale: { value: 'en' },
       t: (key: string) => messages[key] ?? key,
     }),
   }
@@ -151,11 +152,13 @@ const usageLog = {
   native_compaction_v2: false,
 }
 
-function mountUsageView() {
+function mountUsageView(attachTo?: HTMLElement) {
   return mount(UsageView, {
+    attachTo,
     global: {
       stubs: {
         AppLayout: simpleStub,
+        InflightUsagePanel: true,
         Pagination: true,
         Select: true,
         DateRangePicker: true,
@@ -218,6 +221,49 @@ describe('user UsageView', () => {
     getAvailable.mockResolvedValue([{ id: 1, name: 'default' }])
   })
 
+  it('clears rows and pagination when the new date range fails and allows retry', async () => {
+    const wrapper = mountUsageView(document.body)
+    await flushPromises()
+    const state = wrapper.vm as any
+    expect(state.pagination.total).toBe(1)
+    const table = wrapper.getComponent(UsageTable)
+    expect(table.isVisible()).toBe(true)
+    table.vm.$emit('sort', 'actual_cost', 'asc')
+    await flushPromises()
+    query.mockRejectedValueOnce(new Error('offline'))
+    wrapper.getComponent(DateRangePicker).vm.$emit('change', { startDate: '2026-04-01', endDate: '2026-04-08', preset: null })
+    await flushPromises()
+    expect(showError).toHaveBeenCalledWith('Failed to load')
+    expect(state.usageLogs).toEqual([])
+    expect(state.pagination.total).toBe(0)
+    expect(wrapper.get('[role="alert"]').text()).toContain('Failed to load')
+    expect(table.isVisible()).toBe(false)
+    await wrapper.get('[data-testid="usage-retry"]').trigger('click')
+    await flushPromises()
+    expect(query).toHaveBeenLastCalledWith(expect.objectContaining({
+      start_date: '2026-04-01', sort_by: 'actual_cost', sort_order: 'asc'
+    }), expect.anything())
+    expect(state.usageLogs).toHaveLength(1)
+    expect(table.isVisible()).toBe(true)
+    expect(wrapper.find('[data-testid="usage-retry"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('ignores an obsolete list failure after the new query succeeds', async () => {
+    let fail!: (error: Error) => void
+    query.mockReturnValueOnce(new Promise((_, reject) => { fail = reject }))
+    const wrapper = mountUsageView()
+    await flushPromises()
+    wrapper.getComponent(DateRangePicker).vm.$emit('change', { startDate: '2026-04-01', endDate: '2026-04-08', preset: null })
+    await flushPromises()
+    fail(new Error('obsolete'))
+    await flushPromises()
+    expect(showError).not.toHaveBeenCalled()
+    expect((wrapper.vm as any).usageLogs).toHaveLength(1)
+    expect(wrapper.find('[data-testid="usage-retry"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
   it('invalidates the summary when the key changes and recovers on refresh', async () => {
     const wrapper = mountUsageView()
     await flushPromises()
@@ -241,6 +287,31 @@ describe('user UsageView', () => {
     await wrapper.findAll('button').find((button) => button.text() === 'Refresh')!.trigger('click')
     await flushPromises()
     expect(cards().props('stats').total_actual_cost).toBe(0)
+    wrapper.unmount()
+  })
+
+  it('retries only failed error records and retains the selected retry filter', async () => {
+    listMyErrorRequests.mockResolvedValueOnce({ items: [{ id: 4 }], total: 1 })
+    const wrapper = mountUsageView(document.body)
+    await flushPromises()
+    await wrapper.findAll('button').find(b => b.text() === 'Error records')!.trigger('click')
+    await flushPromises()
+    const table = wrapper.getComponent({ name: 'UserErrorRequestsTable' })
+    expect(table.props('total')).toBe(1)
+    expect(table.isVisible()).toBe(true)
+    listMyErrorRequests.mockRejectedValueOnce(new Error('offline'))
+    const select = wrapper.get('[data-testid="retry-filter"]').getComponent(Select)
+    select.vm.$emit('update:modelValue', false)
+    select.vm.$emit('change', false)
+    await flushPromises()
+    expect(table.props()).toMatchObject({ rows: [], total: 0, loading: false })
+    expect(table.isVisible()).toBe(false)
+    query.mockClear()
+    await wrapper.get('[data-testid="usage-retry"]').trigger('click')
+    await flushPromises()
+    expect(listMyErrorRequests).toHaveBeenLastCalledWith(expect.objectContaining({ has_retries: false, page: 1 }))
+    expect(query).not.toHaveBeenCalled()
+    expect(table.isVisible()).toBe(true)
     wrapper.unmount()
   })
 
@@ -541,25 +612,30 @@ describe('user UsageView', () => {
     clickSpy.mockRestore()
   })
 
-  it('keeps the initial filters, sort, and filename while exporting multiple pages', async () => {
-    const pageResponse = { items: [usageLog], total: 1001, pages: 2 }
-    query.mockResolvedValue(pageResponse)
+  it('uses the export total and keeps the initial filters, sort, and filename during a pending list query', async () => {
     const wrapper = mountUsageView()
     await flushPromises()
+    expect((wrapper.vm as any).pagination.total).toBe(1)
 
     const datePicker = wrapper.findComponent(DateRangePicker)
+    query.mockReturnValueOnce(new Promise(() => {}))
     datePicker.vm.$emit('change', { startDate: '2026-03-01', endDate: '2026-03-08', preset: null })
     await flushPromises()
+    expect((wrapper.vm as any).loading).toBe(true)
 
+    const rows = Array.from({ length: 1500 }, (_, index) => ({ ...usageLog, id: index + 1 }))
+    const pageResponse = { items: rows.slice(0, 1000), total: rows.length, pages: 2 }
     let resolveFirstPage!: (value: typeof pageResponse) => void
     const firstPage = new Promise<typeof pageResponse>((resolve) => { resolveFirstPage = resolve })
     query.mockClear()
-    query.mockImplementation((params, options) =>
-      !options && params.page === 1 ? firstPage : Promise.resolve(pageResponse)
-    )
+    query.mockImplementation((params, options) => {
+      if (options) return Promise.resolve({ items: [usageLog], total: 1, pages: 1 })
+      return params.page === 1 ? firstPage : Promise.resolve({ ...pageResponse, items: rows.slice(1000) })
+    })
     const originalCreateObjectURL = window.URL.createObjectURL
     const originalRevokeObjectURL = window.URL.revokeObjectURL
-    window.URL.createObjectURL = vi.fn(() => 'blob:usage-export')
+    let csv!: Blob
+    window.URL.createObjectURL = vi.fn(blob => { csv = blob as Blob; return 'blob:usage-export' })
     window.URL.revokeObjectURL = vi.fn()
     let filename = ''
     const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function () {
@@ -596,10 +672,57 @@ describe('user UsageView', () => {
       expect.soft(filename).toBe('usage_2026-03-01_to_2026-03-08.csv')
       expect(showSuccess).toHaveBeenCalledWith('Export success')
       expect(showError).not.toHaveBeenCalled()
+      const contents = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader()
+        reader.onload = () => resolve(reader.result as string)
+        reader.onerror = () => reject(reader.error)
+        reader.readAsText(csv)
+      })
+      expect(contents.trimEnd().split('\n')).toHaveLength(1501)
     } finally {
       window.URL.createObjectURL = originalCreateObjectURL
       window.URL.revokeObjectURL = originalRevokeObjectURL
       clickSpy.mockRestore()
+      wrapper.unmount()
+    }
+  })
+
+  it.each([
+    { reason: 'a missing row', ids: [3], format: 'csv' },
+    { reason: 'a duplicate ID across full pages', ids: [2, 3], format: 'csv' },
+    { reason: 'a duplicate ID across full pages', ids: [2, 3], format: 'xlsx' }
+  ])('queries even when the displayed total is zero and refuses $format exports with $reason', async ({ ids, format }) => {
+    query.mockResolvedValueOnce({ items: [], total: 0, pages: 0 })
+    const wrapper = mountUsageView()
+    await flushPromises()
+    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {})
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const originalCreate = window.URL.createObjectURL
+    const originalRevoke = window.URL.revokeObjectURL
+    window.URL.createObjectURL = vi.fn(() => 'blob:usage')
+    window.URL.revokeObjectURL = vi.fn()
+    try {
+      query.mockClear()
+      const pageInfo = { total: 4, page_size: 2, pages: 2 }
+      query.mockResolvedValueOnce({ ...pageInfo, page: 1, items: [usageLog, { ...usageLog, id: 2 }] })
+        .mockResolvedValueOnce({ ...pageInfo, page: 2, items: ids.map(id => ({ ...usageLog, id })) })
+      await (wrapper.vm as any).exportToCSV(format)
+      expect(query.mock.calls.map(([params]) => params.page)).toEqual([1, 2])
+      expect(showError).toHaveBeenCalledWith('Export failed')
+      expect(showSuccess).not.toHaveBeenCalled()
+      expect(window.URL.createObjectURL).not.toHaveBeenCalled()
+      expect(click).not.toHaveBeenCalled()
+      expect((wrapper.vm as any).exporting).toBe(false)
+      query.mockResolvedValueOnce({ items: [], total: 0, pages: 1 })
+      await (wrapper.vm as any).exportToCSV()
+      expect(showWarning).toHaveBeenCalledWith('No data')
+      expect(showError).toHaveBeenCalledTimes(1)
+      expect(click).not.toHaveBeenCalled()
+    } finally {
+      click.mockRestore()
+      log.mockRestore()
+      window.URL.createObjectURL = originalCreate
+      window.URL.revokeObjectURL = originalRevoke
       wrapper.unmount()
     }
   })
