@@ -80,10 +80,20 @@ type unexpectedEOFReader struct{}
 func (unexpectedEOFReader) Read([]byte) (int, error) { return 0, io.ErrUnexpectedEOF }
 
 type preContentFailoverScenario struct {
-	accounts    []service.Account
-	respond     func(call int) (*http.Response, error)
-	passthrough *service.ErrorPassthroughService
-	requestBody string
+	chat           bool
+	accounts       []service.Account
+	respond        func(call int) (*http.Response, error)
+	passthrough    *service.ErrorPassthroughService
+	requestBody    string
+	targetPlatform string
+}
+
+type preContentFailoverAccountRepo struct {
+	*grokCredentialHandlerRepo
+}
+
+func (r *preContentFailoverAccountRepo) ListModelAvailabilityCandidates(context.Context, *int64, []string, bool) ([]service.Account, error) {
+	return r.accounts, nil
 }
 
 func preContentAccounts(count int) []service.Account {
@@ -115,7 +125,7 @@ func serveMessagesScenario(t *testing.T, sc preContentFailoverScenario) (*httpte
 	t.Helper()
 	gin.SetMode(gin.TestMode)
 	groupID := int64(9101)
-	repo := &grokCredentialHandlerRepo{accounts: sc.accounts, missingOnGet: map[int64]bool{}}
+	repo := &preContentFailoverAccountRepo{&grokCredentialHandlerRepo{accounts: sc.accounts, missingOnGet: map[int64]bool{}}}
 	upstream := &preContentFailoverUpstream{respond: sc.respond}
 	cfg := &config.Config{RunMode: config.RunModeSimple}
 	cfg.Gateway.MaxAccountSwitches = 3
@@ -138,24 +148,66 @@ func serveMessagesScenario(t *testing.T, sc preContentFailoverScenario) (*httpte
 		User:  &service.User{ID: 9103, Status: service.StatusActive},
 		Group: &service.Group{ID: groupID, Platform: service.PlatformOpenAI, Status: service.StatusActive, AllowMessagesDispatch: true},
 	}
+	if sc.targetPlatform != "" {
+		apiKey.Group.Platform = service.PlatformComposite
+	}
 	router := gin.New()
 	router.Use(func(c *gin.Context) {
 		c.Set(string(middleware.ContextKeyAPIKey), apiKey)
 		c.Set(string(middleware.ContextKeyUser), middleware.AuthSubject{UserID: apiKey.User.ID, Concurrency: 1})
 		service.BindErrorPassthroughService(c, sc.passthrough)
+		if sc.targetPlatform != "" {
+			ctx := service.WithCompositeRouteDecision(c.Request.Context(), service.CompositeRouteDecision{
+				Matched: true, TargetPlatform: sc.targetPlatform,
+			})
+			c.Request = c.Request.WithContext(ctx)
+		}
 		c.Next()
 	})
-	router.POST("/v1/messages", h.Messages)
+	path, handler := "/v1/messages", h.Messages
+	if sc.chat {
+		path, handler = "/v1/chat/completions", h.ChatCompletions
+	}
+	router.POST(path, handler)
 
 	rec := httptest.NewRecorder()
 	requestBody := sc.requestBody
 	if requestBody == "" {
 		requestBody = `{"model":"gpt-5.4","max_tokens":32,"messages":[{"role":"user","content":"hello"}],"stream":true}`
 	}
-	req := httptest.NewRequest(http.MethodPost, "/v1/messages", bytes.NewBufferString(requestBody))
+	req := httptest.NewRequest(http.MethodPost, path, bytes.NewBufferString(requestBody))
 	req.Header.Set("Content-Type", "application/json")
 	router.ServeHTTP(rec, req)
 	return rec, upstream
+}
+
+func TestCompositeMessagesNoAvailableAccountsUsesConfiguredResponse(t *testing.T) {
+	status := http.StatusTooManyRequests
+	message := "当前模型暂无可用的上游账号。"
+	rules := []*model.ErrorPassthroughRule{{
+		Enabled: true, Keywords: []string{"composite_no_available_accounts"},
+		Platforms: []string{service.PlatformZhipu}, MatchMode: model.MatchModeAll,
+		ResponseCode: &status, CustomMessage: &message,
+	}}
+	responses := service.NewErrorPassthroughService(&errorPassthroughRepoStub{rules: rules}, nil)
+	for _, tt := range []struct {
+		name, platform, message string
+		status                  int
+	}{
+		{name: "matched target", platform: service.PlatformZhipu, message: message, status: status},
+		{name: "different target", platform: service.PlatformDeepseek, message: "Service temporarily unavailable", status: http.StatusServiceUnavailable},
+		{name: "ordinary group", message: "Service temporarily unavailable", status: http.StatusServiceUnavailable},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			rec, upstream := serveMessagesScenario(t, preContentFailoverScenario{
+				targetPlatform: tt.platform, passthrough: responses,
+				requestBody: `{"model":"glm-5.3","max_tokens":32,"messages":[{"role":"user","content":"hello"}]}`,
+			})
+			require.Zero(t, upstream.calls())
+			require.Equal(t, tt.status, rec.Code, rec.Body.String())
+			require.Equal(t, tt.message, gjson.GetBytes(rec.Body.Bytes(), "error.message").String())
+		})
+	}
 }
 
 // requireEndsWithSSEError checks that a response already committed as SSE ends
@@ -177,6 +229,56 @@ func TestOpenAIMessagesFailsOverAfterKeepaliveOnlyWrite(t *testing.T) {
 	require.Equal(t, 2, upstream.calls(), "body: %q", body)
 	require.Equal(t, 1, strings.Count(body, "event: message_start"), "body: %q", body)
 	require.Contains(t, body, "answer from second account")
+}
+
+func TestOpenAIChatKeepaliveRetryBoundary(t *testing.T) {
+	for _, tc := range []struct {
+		name, beforeFailure string
+		accounts, calls     int
+	}{
+		{"heartbeat only", "", 2, 2},
+		{"exhausted", "", 1, 1},
+		{"text", `data: {"type":"response.output_text.delta","delta":"partial"}` + "\n\n", 2, 1},
+		{"tool", `data: {"type":"response.output_item.added","output_index":0,"item":{"id":"fc_1","type":"function_call","call_id":"call_1","name":"read"}}` + "\n\n" +
+			`data: {"type":"response.function_call_arguments.delta","item_id":"fc_1","output_index":0,"delta":"{}"}` + "\n\n", 2, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec, upstream := serveMessagesScenario(t, preContentFailoverScenario{
+				chat: true, accounts: preContentAccounts(tc.accounts),
+				respond: func(call int) (*http.Response, error) {
+					if call != 1 {
+						return preContentSSEResponse(io.NopCloser(strings.NewReader(preContentHandlerSuccess))), nil
+					}
+					pr, pw := io.Pipe()
+					go func() {
+						defer pw.Close()
+						time.Sleep(1300 * time.Millisecond)
+						_, _ = io.WriteString(pw, tc.beforeFailure+preContentHandlerFailed)
+					}()
+					return preContentSSEResponse(pr), nil
+				},
+			})
+			body := rec.Body.String()
+			require.Equal(t, tc.calls, upstream.calls(), body)
+			require.True(t, strings.HasPrefix(body, ":\n\n"), body)
+			require.Contains(t, rec.Header().Get("Content-Type"), "text/event-stream")
+			if tc.calls == 2 {
+				require.NotEqual(t, upstream.hits[0], upstream.hits[1])
+				require.Equal(t, 1, strings.Count(body, "answer from second account"), body)
+				require.NotContains(t, body, `"error"`)
+				return
+			}
+			require.NotContains(t, body, "answer from second account")
+			require.Contains(t, body, `"error"`)
+			require.NotContains(t, body, "\n{", "an SSE stream cannot end in bare JSON")
+			if tc.name == "text" {
+				require.Contains(t, body, "partial")
+			}
+			if tc.name == "tool" {
+				require.Contains(t, body, `"arguments":"{}"`)
+			}
+		})
+	}
 }
 
 func TestOpenAIMessagesKeepaliveThenFailoverExhaustedEndsWithSSEError(t *testing.T) {

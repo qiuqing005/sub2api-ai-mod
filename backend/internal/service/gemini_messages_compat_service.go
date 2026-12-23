@@ -1069,7 +1069,7 @@ func (s *GeminiMessagesCompatService) Forward(ctx context.Context, c *gin.Contex
 			claudeResp, usageObj2 := convertGeminiToClaudeMessage(collected, originalModel, collectedBytes, false)
 			c.JSON(http.StatusOK, claudeResp)
 			usage = usageObj2
-			if usageObj != nil && (usageObj.InputTokens > 0 || usageObj.OutputTokens > 0) {
+			if usageObj != nil && stats.output.HasUsage {
 				usage = usageObj
 			}
 		} else {
@@ -1104,6 +1104,7 @@ func (s *GeminiMessagesCompatService) Forward(ctx context.Context, c *gin.Contex
 		ClientDisconnect:              clientDisconnect,
 		ImageEndpoint:                 imageCount > 0,
 		ImageCount:                    imageCount,
+		geminiImageOutputObserved:     observedGeminiImageOutputs(c) > 0,
 		ImageSize:                     imageSize,
 		ImageInputSize:                imageInputSize,
 		UpstreamPriceMultiplier:       VertexUpstreamPriceMultiplier(account, mappedModel, ""),
@@ -1648,6 +1649,7 @@ func (s *GeminiMessagesCompatService) ForwardNative(ctx context.Context, c *gin.
 		ClientDisconnect:              clientDisconnect,
 		ImageEndpoint:                 imageCount > 0,
 		ImageCount:                    imageCount,
+		geminiImageOutputObserved:     observedGeminiImageOutputs(c) > 0,
 		ImageSize:                     imageSize,
 		ImageInputSize:                imageInputSize,
 		UpstreamPriceMultiplier:       VertexUpstreamPriceMultiplier(account, mappedModel, cachedContentLocation),
@@ -2195,7 +2197,7 @@ func (s *GeminiMessagesCompatService) handleNonStreamingResponse(c *gin.Context,
 	observer.ObserveGemini(unwrappedBody)
 	observeGeminiImageOutputs(c, unwrappedBody)
 	var output antigravity.GeminiOutput
-	output.Observe(string(body))
+	observeGeminiOutput(&output, string(body))
 	if err := s.checkGeminiCompatOutput(c, &output, nil); err != nil {
 		return nil, err
 	}
@@ -2348,7 +2350,7 @@ func (s *GeminiMessagesCompatService) handleStreamingResponse(c *gin.Context, re
 			continue
 		}
 
-		output.Observe(payload)
+		observeGeminiOutput(&output, payload)
 		usage = *geminiOutputUsage(&output)
 		unwrappedBytes, err := unwrapGeminiResponse([]byte(payload))
 		if err != nil {
@@ -2755,7 +2757,7 @@ readStream:
 					}
 				default:
 					// Observe the outer envelope even when OAuth unwrapping fails.
-					stats.output.Observe(payload)
+					observeGeminiOutput(&stats.output, payload)
 					var parsed map[string]any
 					var rawBytes []byte
 					if isOAuth {
@@ -2796,7 +2798,7 @@ readStream:
 	}
 
 	if stats.dataEvents == 0 && !stats.fallback.Truncated() {
-		stats.output.Observe(string(stats.fallback.Bytes()))
+		observeGeminiOutput(&stats.output, string(stats.fallback.Bytes()))
 	}
 	result := mergeCollectedPartsToResponse(pickGeminiCollectResult(last, lastWithParts), collectedParts)
 	metadata.apply(result)
@@ -2952,7 +2954,7 @@ func (s *GeminiMessagesCompatService) handleNativeNonStreamingResponse(c *gin.Co
 	}
 
 	var output antigravity.GeminiOutput
-	output.Observe(string(respBody))
+	observeGeminiOutput(&output, string(respBody))
 	if isOAuth {
 		unwrappedBody, uwErr := unwrapGeminiResponse(respBody)
 		if uwErr == nil {
@@ -3052,7 +3054,7 @@ func (s *GeminiMessagesCompatService) handleNativeStreamingResponse(c *gin.Conte
 					}
 
 					stats.dataEvents++
-					stats.output.Observe(payload)
+					observeGeminiOutput(&stats.output, payload)
 					if sig, ok := detectGeminiResponseSignalInBody(rawBytes); ok && sig.Kind > best.Kind {
 						best = sig
 					}
@@ -3101,7 +3103,7 @@ func (s *GeminiMessagesCompatService) handleNativeStreamingResponse(c *gin.Conte
 	}
 
 	if stats.dataEvents == 0 && !stats.fallback.Truncated() {
-		stats.output.Observe(string(stats.fallback.Bytes()))
+		observeGeminiOutput(&stats.output, string(stats.fallback.Bytes()))
 		usage = geminiOutputUsage(&stats.output)
 	}
 	s.finalizeGeminiSSESignal(c, account, true, upstreamRequestID, best, &stats)
@@ -3247,13 +3249,103 @@ func isValidBase64(data string) bool {
 	return err == nil
 }
 
+// Compatible upstreams can mix protobuf field names with the JSON names.
+// A canonical counter of zero is authoritative, even if both names are present.
+func geminiUsageField(obj gjson.Result, name, alias string) gjson.Result {
+	if field := obj.Get(name); field.Type != gjson.Null {
+		return field
+	}
+	return obj.Get(alias)
+}
+
 func extractGeminiUsage(data []byte) *ClaudeUsage {
 	var output antigravity.GeminiOutput
-	output.Observe(string(data))
+	observeGeminiUsage(&output, string(data))
 	if !output.HasUsage {
 		return nil
 	}
 	return geminiOutputUsage(&output)
+}
+
+// GeminiOutput already merges ordinary cumulative counters. For compatible
+// providers, replay only metadata with nullable aliases or image breakdowns
+// from the preceding snapshot, keeping billing and empty-stream checks in sync.
+func observeGeminiOutput(output *antigravity.GeminiOutput, payload string) {
+	previous, hadUsage := output.Usage, output.HasUsage
+	output.Observe(payload)
+	if !strings.Contains(payload, "usage") || (!strings.Contains(payload, "null") &&
+		!strings.Contains(payload, "candidatesTokensDetails") && !strings.Contains(payload, "candidates_tokens_details")) {
+		return
+	}
+	output.Usage, output.HasUsage = previous, hadUsage
+	observeGeminiUsage(output, payload)
+}
+
+// The Gemini-to-Claude processor can emit its terminal event before the
+// upstream sends the last usage correction. Keep observing through EOF.
+func observeGeminiSSEUsage(output *antigravity.GeminiOutput, line string) {
+	if !strings.Contains(line, "usage") {
+		return
+	}
+	if data, ok := extractAnthropicSSEDataLine(strings.TrimSpace(line)); ok {
+		observeGeminiUsage(output, data)
+	}
+}
+
+func observeGeminiUsage(output *antigravity.GeminiOutput, payload string) {
+	if !gjson.Valid(payload) {
+		return
+	}
+	frame := gjson.Parse(payload)
+	observe := func(v gjson.Result) {
+		mergeGeminiUsageMetadata(output, geminiUsageField(v, "usageMetadata", "usage_metadata"))
+		if inner := v.Get("response"); inner.IsObject() {
+			mergeGeminiUsageMetadata(output, geminiUsageField(inner, "usageMetadata", "usage_metadata"))
+		}
+	}
+	if frame.IsArray() {
+		frame.ForEach(func(_, item gjson.Result) bool {
+			observe(item)
+			return true
+		})
+	} else {
+		observe(frame)
+	}
+}
+
+// A missing counter preserves its previous value. An explicit zero replaces it.
+func mergeGeminiUsageMetadata(output *antigravity.GeminiOutput, usage gjson.Result) {
+	if !usage.IsObject() {
+		return
+	}
+	update := func(dst *int, name, alias string) {
+		if n := geminiUsageField(usage, name, alias); n.Type == gjson.Number || n.Type == gjson.String {
+			*dst = int(n.Int())
+			output.HasUsage = true
+		}
+	}
+	u := &output.Usage
+	update(&u.PromptTokenCount, "promptTokenCount", "prompt_token_count")
+	update(&u.CandidatesTokenCount, "candidatesTokenCount", "candidates_token_count")
+	update(&u.CachedContentTokenCount, "cachedContentTokenCount", "cached_content_token_count")
+	update(&u.ThoughtsTokenCount, "thoughtsTokenCount", "thoughts_token_count")
+	update(&u.TotalTokenCount, "totalTokenCount", "total_token_count")
+
+	// 从 candidatesTokensDetails 提取 IMAGE 模态 token 数
+	candidateDetails := geminiUsageField(usage, "candidatesTokensDetails", "candidates_tokens_details")
+	if candidateDetails.IsArray() {
+		candidateDetails.ForEach(func(_, detail gjson.Result) bool {
+			if strings.EqualFold(strings.TrimSpace(detail.Get("modality").String()), "IMAGE") {
+				n := geminiUsageField(detail, "tokenCount", "token_count")
+				if n.Type == gjson.Number || n.Type == gjson.String {
+					u.CandidatesTokensDetails = []antigravity.GeminiTokenDetail{{Modality: "IMAGE", TokenCount: int(n.Int())}}
+					output.HasUsage = true
+					return false
+				}
+			}
+			return true
+		})
+	}
 }
 
 func asInt(v any) (int, bool) {
@@ -4579,20 +4671,81 @@ func convertClaudeGenerationConfig(req map[string]any) map[string]any {
 }
 
 func (s *GeminiMessagesCompatService) extractImageInputSize(body []byte) string {
-	var req struct {
-		GenerationConfig *struct {
-			ImageConfig *struct {
-				ImageSize string `json:"imageSize"`
-			} `json:"imageConfig"`
-		} `json:"generationConfig"`
-	}
-	if err := json.Unmarshal(body, &req); err != nil {
+	return extractGeminiImageInputSize(body)
+}
+
+// extractGeminiImageInputSize extracts image resolution/size from Gemini generateContent
+// and Interactions request bodies (supporting camelCase, snake_case, top-level image_config,
+// and Interactions response_format object/array).
+func extractGeminiImageInputSize(body []byte) string {
+	if len(body) == 0 || !gjson.ValidBytes(body) {
 		return ""
 	}
-
-	if req.GenerationConfig != nil && req.GenerationConfig.ImageConfig != nil {
-		return strings.TrimSpace(req.GenerationConfig.ImageConfig.ImageSize)
+	root := gjson.ParseBytes(body)
+	extractFromImageConfig := func(img gjson.Result) string {
+		if !img.IsObject() {
+			return ""
+		}
+		for _, sizeKey := range []string{"imageSize", "image_size", "resolution"} {
+			if val := strings.TrimSpace(img.Get(sizeKey).String()); val != "" {
+				return val
+			}
+		}
+		return ""
 	}
-
+	extractFromResponseFormat := func(rf gjson.Result) string {
+		if rf.IsObject() {
+			return extractFromImageConfig(rf)
+		}
+		if rf.IsArray() {
+			fallback := ""
+			found := ""
+			rf.ForEach(func(_, item gjson.Result) bool {
+				val := extractFromImageConfig(item)
+				if val == "" {
+					return true
+				}
+				if strings.EqualFold(strings.TrimSpace(item.Get("type").String()), "image") {
+					found = val
+					return false
+				}
+				if fallback == "" {
+					fallback = val
+				}
+				return true
+			})
+			if found != "" {
+				return found
+			}
+			return fallback
+		}
+		return ""
+	}
+	for _, genKey := range []string{"generationConfig", "generation_config"} {
+		gen := root.Get(genKey)
+		if !gen.IsObject() {
+			continue
+		}
+		for _, imgKey := range []string{"imageConfig", "image_config"} {
+			if val := extractFromImageConfig(gen.Get(imgKey)); val != "" {
+				return val
+			}
+		}
+		for _, rfKey := range []string{"responseFormat", "response_format"} {
+			if val := extractFromResponseFormat(gen.Get(rfKey)); val != "" {
+				return val
+			}
+		}
+	}
+	for _, imgKey := range []string{"imageConfig", "image_config"} {
+		if val := extractFromImageConfig(root.Get(imgKey)); val != "" {
+			return val
+		}
+	}
+	for _, rfKey := range []string{"responseFormat", "response_format"} {
+		if val := extractFromResponseFormat(root.Get(rfKey)); val != "" {
+			return val
+		}
+	}
 	return ""
 }

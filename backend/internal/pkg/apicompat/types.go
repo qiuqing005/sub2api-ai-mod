@@ -120,8 +120,8 @@ func (b AnthropicContentBlock) MarshalJSON() ([]byte, error) {
 // AnthropicImageSource describes the source data for an image content block.
 type AnthropicImageSource struct {
 	Type      string `json:"type"` // "base64" or "url"
-	MediaType string `json:"media_type"`
-	Data      string `json:"data"`
+	MediaType string `json:"media_type,omitempty"`
+	Data      string `json:"data,omitempty"`
 	URL       string `json:"url,omitempty"`
 }
 
@@ -577,6 +577,9 @@ func (t *ResponsesTool) UnmarshalJSON(data []byte) error {
 // 整数和浮点。部分 OpenAI 兼容上游把 created_at 写成 1790892388.0，
 // 裸 int64 会让整帧 Unmarshal 失败。
 type unixSeconds int64
+
+// UnixSeconds allows generated gateway events to use the same timestamp codec.
+type UnixSeconds = unixSeconds
 
 func (u *unixSeconds) UnmarshalJSON(data []byte) error {
 	data = bytes.TrimSpace(data)

@@ -15,6 +15,8 @@ func TestResponsesToAnthropicRequest_OutputBudget(t *testing.T) {
 	}{
 		{"claude-opus-5-5", 128000},
 		{"claude-sonnet-5-5", 128000},
+		{"claude-opus-5-6", 128000},
+		{"anthropic/claude-sonnet-5.6", 128000},
 		{"anthropic/claude-opus-5.5", 128000},
 		{"models/claude-sonnet-5-5", 128000},
 		{"claude-opus-5-5-thinking", 128000},

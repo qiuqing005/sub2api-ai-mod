@@ -706,9 +706,14 @@ readLoop:
 		}
 		imageCounter.AddSSEData(message)
 
-		if eventType == "error" || eventType == "response.failed" {
+		switch eventType {
+		case "error", "response.failed":
 			providerFailed = openAIExplicitProviderFailure(message)
-			markOpenAICyberPolicyEvent(c, message, http.StatusOK, usage)
+			if !markOpenAICyberPolicyEvent(c, message, http.StatusOK, usage) {
+				MarkOpenAIUpstreamSafetyEvent(c, http.StatusOK, message, "")
+			}
+		case "response.incomplete":
+			MarkOpenAIUpstreamSafetyEvent(c, http.StatusOK, message, "")
 		}
 
 		if eventType == "error" {

@@ -660,6 +660,7 @@
 import { ref, computed, onMounted, onBeforeUnmount } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useAuthStore, useAppStore } from '@/stores'
+import { buildApiUrl, buildGatewayUrl } from '@/api/url'
 import {
   performUpdate,
   restartService,
@@ -878,7 +879,7 @@ async function handleRollback() {
 
   try {
     const result = await rollbackAPI(selectedRollbackVersion.value)
-    pendingVersion.value = selectedRollbackVersion.value
+    pendingVersion.value = result.version || selectedRollbackVersion.value
     successKind.value = 'rollback'
     updateSuccess.value = true
     needRestart.value = result.need_restart
@@ -893,61 +894,105 @@ async function handleRollback() {
   }
 }
 
+let stopRestartPolling: (() => void) | undefined
+
 async function handleRestart() {
   if (restarting.value || !supervised.value || !needRestart.value) return
 
   restartFailed.value = false
   restarting.value = true
   restartCountdown.value = 8
+  let previousBootId: string | undefined
 
   try {
-    await restartService()
-    // Service will restart, page will reload automatically or show disconnected
-  } catch (error) {
-    // Expected - connection will be lost during restart
+    const res = await restartService()
+    previousBootId = res?.boot_id
+  } catch {
+    // Expected if unsupervised process exits immediately
     console.log('Service restarting...')
   }
 
-  // Start countdown
-  const countdownInterval = setInterval(() => {
-    restartCountdown.value--
-    if (restartCountdown.value <= 0) {
-      clearInterval(countdownInterval)
-      // Try to check if service is back before reload
-      checkServiceAndReload()
-    }
+  // The component may have unmounted while the restart request was in flight.
+  if (!restarting.value) return
+
+  // The retiring worker can still serve /health during a rolling restart.
+  // Older servers have no boot ID, so keep their initial 8 second delay.
+  const initialDelay = previousBootId ? 600 : 8000
+  const interval = previousBootId ? 500 : 1000
+  const healthUrl = buildGatewayUrl('/health')
+  const sameVersionRestart = !!pendingVersion.value && pendingVersion.value === currentVersion.value
+  const countdown = setInterval(() => {
+    restartCountdown.value = Math.max(previousBootId ? 1 : 0, restartCountdown.value - 1)
   }, 1000)
-}
+  let nextProbe: ReturnType<typeof setTimeout>
+  let probe: AbortController | undefined
 
-async function checkServiceAndReload() {
-  const maxRetries = 5
-  const retryDelay = 1000
+  function reload() {
+    if (!restarting.value) return
+    stopRestartPolling?.()
+    restartCountdown.value = 0
+    window.location.reload()
+  }
 
-  for (let i = 0; i < maxRetries; i++) {
+  function unconfirmed() {
+    stopRestartPolling?.()
+    restartCountdown.value = 0
+    restartFailed.value = true
+  }
+
+  // A proxy may hide /health. Give the configured API one last bounded check.
+  let deadline = setTimeout(() => {
+    clearTimeout(nextProbe)
+    probe?.abort()
+    deadline = setTimeout(unconfirmed, 2500)
+    void poll(true)
+  }, initialDelay + (previousBootId ? 30000 : 5000))
+  stopRestartPolling = () => {
+    restarting.value = false
+    clearInterval(countdown)
+    clearTimeout(nextProbe)
+    clearTimeout(deadline)
+    probe?.abort()
+    stopRestartPolling = undefined
+  }
+
+  async function poll(finalCheck = false) {
+    const controller = new AbortController()
+    probe = controller
+    const timeout = setTimeout(() => controller.abort(), 2500)
     try {
-      const response = await fetch(`/api/v1/settings/public?restart=${Date.now()}`, {
-        method: 'GET',
-        cache: 'no-store',
-        signal: AbortSignal.timeout(4000)
-      })
-      if (response.ok) {
-        const version = (await response.json())?.data?.version
-        if (version && (pendingVersion.value ? version === pendingVersion.value : version !== currentVersion.value)) {
-          window.location.reload()
+      const options = { cache: 'no-store', signal: controller.signal } as const
+      // Undoing an unstarted upgrade leaves the version unchanged. Only a
+      // different worker can prove the restart; a version-only probe cannot.
+      let ready = finalCheck && !sameVersionRestart
+      if (!finalCheck) {
+        const response = await fetch(healthUrl, options)
+        const bootId = response.headers.get('x-sub2api-boot-id')
+        // A rollback can restore a server without a boot ID.
+        ready = response.ok && (!sameVersionRestart || (!!previousBootId && !!bootId)) &&
+          (!previousBootId || bootId !== previousBootId) &&
+          (await response.json())?.status === 'ok'
+      }
+      if (ready && !controller.signal.aborted) {
+        const response = await fetch(buildApiUrl(`/settings/public?restart=${Date.now()}`), options)
+        const version = response.ok && (await response.json())?.data?.version
+        if (!controller.signal.aborted && version &&
+          (pendingVersion.value ? version === pendingVersion.value : version !== currentVersion.value)) {
+          reload()
           return
         }
       }
     } catch {
-      // Service not ready yet
+      // Disconnects, probe timeouts and non-JSON proxy responses are transient.
+    } finally {
+      clearTimeout(timeout)
     }
-
-    if (i < maxRetries - 1) {
-      await new Promise((resolve) => setTimeout(resolve, retryDelay))
-    }
+    if (!restarting.value || probe !== controller) return
+    if (finalCheck) unconfirmed()
+    else nextProbe = setTimeout(poll, interval)
   }
 
-  restarting.value = false
-  restartFailed.value = true
+  nextProbe = setTimeout(poll, initialDelay)
 }
 
 function handleClickOutside(event: MouseEvent) {
@@ -967,6 +1012,8 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  restarting.value = false
+  stopRestartPolling?.()
   document.removeEventListener('click', handleClickOutside)
 })
 </script>

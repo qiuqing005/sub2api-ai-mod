@@ -64,7 +64,21 @@ func TestMixedCatalogOwnersAndPinnedInput(t *testing.T) {
 		require.Equal(t, want[i], m.Owner)
 	}
 	before := slices.Clone(catalog[service.PlatformOpenAI])
-	_, err = supplementPinnedMixedModels([]byte(`{"data":[{"id":"native","source":"pinned"}]}`), catalog, nil)
+	body, err := supplementPinnedMixedModels([]byte(`{"data":[{"id":"native","source":"pinned"}]}`), catalog, nil,
+		func(id string) bool { return id == "only" })
 	require.NoError(t, err)
 	require.Equal(t, before, catalog[service.PlatformOpenAI])
+	var got struct {
+		Data []struct {
+			ID     string `json:"id"`
+			Source string `json:"source"`
+			Owner  string `json:"owned_by"`
+		} `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(body, &got))
+	require.Len(t, got.Data, 2)
+	require.Equal(t, "native", got.Data[0].ID)
+	require.Equal(t, "pinned", got.Data[0].Source)
+	require.Equal(t, "only", got.Data[1].ID)
+	require.Equal(t, service.PlatformAnthropic, got.Data[1].Owner)
 }

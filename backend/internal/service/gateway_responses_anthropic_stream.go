@@ -135,6 +135,7 @@ func (s *GatewayService) consumeResponsesAnthropicStream(
 		payload.Reset()
 		var frames [2][]byte
 		frames[0] = streamEventBytes(rawPayload)
+		MarkClaudeRefusalPayload(c, "", frames[0], nil)
 		n := 1
 		if restorer != nil {
 			n = restorer.restoreInto(frames[0], &frames)

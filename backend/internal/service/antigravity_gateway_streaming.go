@@ -294,7 +294,7 @@ func (s *AntigravityGatewayService) handleGeminiStreamingResponse(c *gin.Context
 					continue
 				}
 
-				output.Observe(payload)
+				observeGeminiOutput(&output, payload)
 				usage = geminiOutputUsage(&output)
 				// 解包 v1internal 响应
 				inner, parseErr := s.unwrapV1InternalResponse([]byte(payload))
@@ -479,7 +479,7 @@ func (s *AntigravityGatewayService) handleGeminiStreamToNonStreaming(c *gin.Cont
 				continue
 			}
 
-			output.Observe(payload)
+			observeGeminiOutput(&output, payload)
 			metadata.observe(parsed)
 			if firstTokenMs == nil && (output.Visible || output.Thought) {
 				ms := int(time.Since(startTime).Milliseconds())
@@ -655,6 +655,7 @@ func (s *AntigravityGatewayService) WriteMappedClaudeError(c *gin.Context, accou
 
 func (s *AntigravityGatewayService) writeMappedClaudeError(c *gin.Context, account *Account, upstreamStatus int, upstreamRequestID string, body []byte) error {
 	MarkResponseCommitted(c)
+	MarkClaudeSafeguardError(c, claudeAccountPlatform(account), upstreamStatus, body, nil)
 	upstreamMsg := strings.TrimSpace(extractUpstreamErrorMessage(body))
 	upstreamMsg = sanitizeUpstreamErrorMessage(upstreamMsg)
 	logBody, maxBytes := s.getLogConfig()
@@ -878,7 +879,7 @@ func (s *AntigravityGatewayService) collectClaudeStreamResponse(c *gin.Context, 
 				continue
 			}
 
-			output.Observe(payload)
+			observeGeminiOutput(&output, payload)
 			metadata.observe(parsed)
 			last = parsed
 
@@ -974,6 +975,9 @@ func (s *AntigravityGatewayService) handleClaudeStreamToNonStreaming(c *gin.Cont
 
 		return streamRes, s.writeClaudeError(c, http.StatusBadGateway, errType, errMsg)
 	}
+	if isClaudeModelName(originalModel) {
+		MarkClaudeRefusalPayload(c, PlatformAntigravity, claudeResp, streamRes.usage)
+	}
 	c.Data(http.StatusOK, "application/json", claudeResp)
 	return streamRes, nil
 }
@@ -1014,18 +1018,29 @@ func streamGeminiSSEAsClaude(c *gin.Context, resp *http.Response, startTime time
 	scanner.Buffer(scanBuf[:0], maxLineSize)
 	scanner.Split(newBoundedSSESplit(cfg, maxLineSize, nil))
 
-	// 辅助函数：转换 antigravity.ClaudeUsage 到 service.ClaudeUsage
+	var counters antigravity.GeminiOutput
+	claudeModel := isClaudeModelName(originalModel)
+	observeRefusal := func(events []byte) {
+		if !claudeModel || !bytes.Contains(events, claudeRefusalMarkerBytes) {
+			return
+		}
+		for _, line := range strings.Split(string(events), "\n") {
+			if data, ok := extractAnthropicSSEDataLine(line); ok {
+				MarkClaudeRefusalPayload(c, PlatformAntigravity, streamEventBytes(strings.TrimSpace(data)), nil)
+			}
+		}
+	}
 	convertUsage := func(agUsage *antigravity.ClaudeUsage) *ClaudeUsage {
-		if agUsage == nil {
-			return &ClaudeUsage{}
+		usage := &ClaudeUsage{}
+		if counters.HasUsage {
+			usage = geminiOutputUsage(&counters)
+		} else {
+			mergeAntigravityCompatUsage(usage, agUsage)
 		}
-		return &ClaudeUsage{
-			InputTokens:              agUsage.InputTokens,
-			OutputTokens:             agUsage.OutputTokens,
-			CacheCreationInputTokens: agUsage.CacheCreationInputTokens,
-			CacheReadInputTokens:     agUsage.CacheReadInputTokens,
-			ImageOutputTokens:        agUsage.ImageOutputTokens,
+		if claudeModel {
+			UpdateOpsCyberPolicyUsage(c, usage.InputTokens+usage.CacheCreationInputTokens+usage.CacheReadInputTokens, usage.OutputTokens)
 		}
+		return usage
 	}
 
 	type scanEvent struct {
@@ -1124,6 +1139,7 @@ func streamGeminiSSEAsClaude(c *gin.Context, resp *http.Response, startTime time
 				// 上游完成，发送结束事件
 				finalEvents, agUsage := processor.Finish()
 				if len(finalEvents) > 0 {
+					observeRefusal(finalEvents)
 					cw.Write(finalEvents)
 				} else if !processor.MessageStartSent() && !cw.Disconnected() {
 					if !c.Writer.Written() && !IsResponseCommitted(c) {
@@ -1149,10 +1165,12 @@ func streamGeminiSSEAsClaude(c *gin.Context, resp *http.Response, startTime time
 
 			lastDataAt = time.Now()
 			observeLine(ev.line)
+			observeGeminiSSEUsage(&counters, ev.line)
 
 			// 处理 SSE 行，转换为 Claude 格式
 			claudeEvents := processor.ProcessLine(strings.TrimRight(ev.line, "\r\n"))
 			if len(claudeEvents) > 0 {
+				observeRefusal(claudeEvents)
 				output := processor.Output()
 				if firstTokenMs == nil && (output.Visible || output.Thought) {
 					ms := int(time.Since(startTime).Milliseconds())
@@ -1192,20 +1210,11 @@ func streamGeminiSSEAsClaude(c *gin.Context, resp *http.Response, startTime time
 }
 
 func (s *AntigravityGatewayService) extractImageInputSize(body []byte) string {
-	var req antigravity.GeminiRequest
-	if err := json.Unmarshal(body, &req); err != nil {
-		return ""
-	}
-
-	if req.GenerationConfig != nil && req.GenerationConfig.ImageConfig != nil {
-		return strings.TrimSpace(req.GenerationConfig.ImageConfig.ImageSize)
-	}
-
-	return ""
+	return extractGeminiImageInputSize(body)
 }
 
 // isImageGenerationModel 判断模型是否为图片生成模型
-// 支持的模型：gemini-3.1-flash-image, gemini-3.1-flash-lite-image, gemini-3-pro-image, gemini-2.5-flash-image 等
+// 支持的模型：gemini-3.1-flash-image, gemini-3.1-flash-lite-image, gemini-3-pro-image, gemini-2.5-flash-image, gemini-nano-banana-3 等
 func isImageGenerationModel(model string) bool {
 	modelLower := strings.ToLower(model)
 	// 移除 models/ 前缀
@@ -1222,5 +1231,7 @@ func isImageGenerationModel(model string) bool {
 		strings.HasPrefix(modelLower, "gemini-3-pro-image-") ||
 		modelLower == "gemini-2.5-flash-image" ||
 		modelLower == "gemini-2.5-flash-image-preview" ||
-		strings.HasPrefix(modelLower, "gemini-2.5-flash-image-")
+		strings.HasPrefix(modelLower, "gemini-2.5-flash-image-") ||
+		modelLower == "gemini-nano-banana-3" ||
+		strings.HasPrefix(modelLower, "gemini-nano-banana-3-")
 }

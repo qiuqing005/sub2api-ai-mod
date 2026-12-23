@@ -8,6 +8,35 @@ import (
 	"github.com/tidwall/gjson"
 )
 
+func TestClaude56CachePrefixAndToolHistory(t *testing.T) {
+	for _, model := range []string{"claude-opus-5-6", "claude-sonnet-5-6"} {
+		req := &ResponsesRequest{
+			Model: model, Stream: true, Instructions: "root",
+			Reasoning: &ResponsesReasoning{Effort: "xhigh"},
+			Input: json.RawMessage(`[
+				{"role":"user","content":"look"},
+				{"type":"function_call","call_id":"call_A","name":"view","arguments":"{}"},
+				{"type":"function_call_output","call_id":"call_A","output":[{"type":"input_image","image_url":"https://example.test/result.png"}]},
+				{"role":"developer","content":"change"},
+				{"role":"user","content":"continue"}
+			]`),
+		}
+		prefix := &ClaudeCachePrefix{MidSystem: true}
+		out, err := ResponsesToAnthropicRequestWithPrefix(req, prefix)
+		require.NoError(t, err)
+		require.True(t, prefix.UsedSystem)
+		require.Equal(t, "adaptive", out.Thinking.Type)
+		require.Equal(t, "xhigh", out.OutputConfig.Effort)
+		require.Equal(t, 128000, out.MaxTokens)
+		raw, err := json.Marshal(out.Messages)
+		require.NoError(t, err)
+		require.JSONEq(t, `["user","assistant","user","system","user"]`, gjson.GetBytes(raw, "#.role").Raw)
+		require.NotEmpty(t, gjson.GetBytes(raw, "1.content.0.id").String())
+		require.Equal(t, gjson.GetBytes(raw, "1.content.0.id").String(), gjson.GetBytes(raw, "2.content.0.tool_use_id").String())
+		require.Equal(t, "https://example.test/result.png", gjson.GetBytes(raw, "2.content.0.content.0.source.url").String())
+	}
+}
+
 func TestClaudeCachePrefixSystemOrder(t *testing.T) {
 	for _, tc := range []struct {
 		name, input, top, roles, mid string

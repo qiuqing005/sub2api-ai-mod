@@ -53,6 +53,7 @@ type Group struct {
 	ImagePrice1K                 *float64
 	ImagePrice2K                 *float64
 	ImagePrice4K                 *float64
+	ImagePrice8K                 *float64
 	BatchImageDiscountMultiplier float64
 	BatchImageHoldMultiplier     float64
 	VideoRateIndependent         bool
@@ -184,6 +185,8 @@ func (g *Group) GetImagePrice(imageSize string) *float64 {
 		return g.ImagePrice2K
 	case "4K":
 		return g.ImagePrice4K
+	case "8K":
+		return g.ImagePrice8K
 	default:
 		// 未知尺寸默认按 2K 计费
 		return g.ImagePrice2K
@@ -373,6 +376,7 @@ func (g *Group) EffectiveRateMultiplierAtWithUserOverride(baseRate float64, now 
 
 // computePeakAwareMultipliers keeps user-specific group rates ahead of a
 // temporary group override while preserving the existing peak-rate behavior.
+// Per-image charges and independent image tokens use image; shared image tokens use text.
 func computePeakAwareMultipliers(apiKey *APIKey, base float64, now time.Time, userRateOverride ...bool) (text, image float64) {
 	hasUserOverride := len(userRateOverride) > 0 && userRateOverride[0]
 	text, image, _ = computeUsageMultipliers(apiKey, base, now, hasUserOverride)

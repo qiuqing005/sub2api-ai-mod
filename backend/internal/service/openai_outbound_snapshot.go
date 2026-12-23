@@ -1,5 +1,7 @@
 package service
 
+import "maps"
+
 // Snapshot only mutable outbound configuration; unrelated scheduling state is
 // never changed here. Delayed WS prewarm and quota calls must not retain maps
 // that a token refresh or an administrator update can replace in place.
@@ -8,7 +10,7 @@ func snapshotOpenAIOutboundAccount(account *Account) *Account {
 	if snapshot == nil {
 		return nil
 	}
-	snapshot.Extra = shallowCopyMap(account.Extra)
+	snapshot.Extra = maps.Clone(account.Extra)
 	if account.Proxy != nil {
 		proxy := *account.Proxy
 		snapshot.Proxy = &proxy

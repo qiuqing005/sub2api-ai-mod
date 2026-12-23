@@ -46,12 +46,32 @@ func (s *GatewayService) shouldRetryUpstreamError(account *Account, statusCode i
 
 // shouldFailoverUpstreamError determines whether an upstream error should trigger account failover.
 func (s *GatewayService) shouldFailoverUpstreamError(statusCode int) bool {
+	return gatewayShouldFailoverUpstreamError(statusCode)
+}
+
+func gatewayShouldFailoverUpstreamError(statusCode int) bool {
 	switch statusCode {
 	case 401, 403, 429, 529:
 		return true
 	default:
 		return statusCode >= 500
 	}
+}
+
+// A safeguard may be reported as a 403. Inspect it before the account
+// retry policy, preserving the same bounded error body for either handler.
+func (s *GatewayService) isClaudeForbiddenSafeguard(resp *http.Response) bool {
+	if resp == nil || resp.StatusCode != http.StatusForbidden || resp.Body == nil {
+		return false
+	}
+	body, err := s.readUpstreamErrorBody(resp)
+	_ = resp.Body.Close()
+	resp.Body = io.NopCloser(bytes.NewReader(body))
+	if err != nil {
+		return false
+	}
+	hit, _, _ := DetectClaudeSafeguardError(resp.StatusCode, body)
+	return hit
 }
 
 // rotatedClaudeAccessToken recovers a token rotated while this request was in
@@ -480,6 +500,9 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 		if err := s.checkClaudeUpstreamSizeError(c, account, resp, upstreamReq, wireBody); err != nil {
 			return nil, err
 		}
+		if s.isClaudeForbiddenSafeguard(resp) {
+			return s.handleErrorResponse(ctx, resp, c, account, reqModel)
+		}
 		if resp.StatusCode == http.StatusUnauthorized && !retriedRotatedToken &&
 			attempt < maxRetryAttempts && time.Since(retryStart) < maxRetryElapsed {
 			if rotatedToken := s.rotatedClaudeAccessToken(ctx, account, token); rotatedToken != "" {
@@ -496,6 +519,10 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 			if readErr == nil {
 				_ = resp.Body.Close()
 
+				if hit, _, _ := DetectClaudeSafeguardError(resp.StatusCode, respBody); hit {
+					resp.Body = io.NopCloser(bytes.NewReader(respBody))
+					return s.handleErrorResponse(ctx, resp, c, account, reqModel)
+				}
 				if s.shouldRectifySignatureError(ctx, account, respBody, reqModel) {
 					appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
 						ProxyID:            opsUpstreamProxyID(account),
@@ -862,7 +889,7 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 			_ = resp.Body.Close()
 			resp.Body = io.NopCloser(bytes.NewReader(respBody))
 
-			if s.shouldFailoverOn400(respBody) {
+			if hit, _, _ := DetectClaudeSafeguardError(resp.StatusCode, respBody); !hit && s.shouldFailoverOn400(respBody) {
 				upstreamMsg := strings.TrimSpace(extractUpstreamErrorMessage(respBody))
 				upstreamMsg = sanitizeUpstreamErrorMessage(upstreamMsg)
 				upstreamDetail := ""
@@ -925,6 +952,31 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 		if err != nil {
 			var sseErr *sseStreamErrorEventError
 			if errors.As(err, &sseErr) {
+				partialUsage := sseErr.ObservedUsage
+				if streamResult != nil && streamResult.usage != nil {
+					partialUsage = streamResult.usage
+				}
+				if partialUsage == nil {
+					partialUsage = &ClaudeUsage{}
+				}
+				parseSSEUsagePassthrough(sseErr.RawData, partialUsage, reqModel)
+				if MarkClaudeSafeguardError(c, claudeAccountPlatform(account), http.StatusOK, []byte(sseErr.RawData), partialUsage) {
+					mark := GetOpsCyberPolicy(c)
+					msg := ""
+					if mark != nil {
+						msg = mark.Message
+					}
+					if msg == "" {
+						msg = "Request blocked by upstream safeguards"
+					}
+					setOpsUpstreamError(c, http.StatusBadRequest, msg, truncateString(sseErr.RawData, 2048))
+					MarkResponseCommitted(c)
+					writeGatewayErrorResponse(c, http.StatusBadRequest, "invalid_request_error", msg)
+					if partial := partialStreamUsageResult(c, resp, streamResult, originalModel, mappedModel, startTime, err); partial != nil {
+						return partial, fmt.Errorf("claude safeguard: %s", msg)
+					}
+					return nil, fmt.Errorf("claude safeguard: %s", msg)
+				}
 				committed := c.Writer.Size() != writerSizeBeforeStream
 				failure := s.sseStreamErrorEventFailover(ctx, c, account, resp, sseErr.RawData, reqModel, committed)
 				if streamResult != nil && streamResult.failedDelivery != nil && (committed || streamResult.clientDisconnect) {
@@ -940,6 +992,9 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 			return nil, err
 		}
 		usage = streamResult.usage
+		if usage != nil {
+			UpdateOpsCyberPolicyUsage(c, usage.InputTokens+usage.CacheCreationInputTokens+usage.CacheReadInputTokens, usage.OutputTokens)
+		}
 		firstTokenMs = streamResult.firstTokenMs
 		clientDisconnect = streamResult.clientDisconnect
 	} else {

@@ -162,6 +162,7 @@ func (s *OpenAIGatewayService) BuildGroupConfiguredCodexModelsManifest(
 		group.ModelAllowlist.Models,
 		group.ModelAllowlistEnabled(),
 		nil,
+		s.channelService.modelListingFilter(ctx, group.ID),
 		false,
 	)
 	if err != nil {
@@ -238,6 +239,7 @@ func (s *OpenAIGatewayService) MergeGroupConfiguredCodexModels(
 		group.ModelAllowlist.Models,
 		group.ModelAllowlistEnabled(),
 		descriptors,
+		s.channelService.modelListingFilter(ctx, group.ID),
 		group.CodexModelsManifestConfig.KeepHiddenAutoModes,
 	)
 	if err != nil {
@@ -546,7 +548,7 @@ func newConfiguredCodexModelDescriptor(modelID string) configuredCodexModelDescr
 	}
 
 	if isClaudeCodexModel(modelID) {
-		if claude.IsOpus55(modelID) || claude.IsSonnet55(modelID) || claude.IsHaiku55(modelID) || claude.IsFable52(modelID) || claude.IsMythos52(modelID) {
+		if claude.PreservesThinkingSignatures(modelID) {
 			descriptor.ContextWindow = 1_000_000
 			descriptor.MaxContextWindow = 1_000_000
 		}
@@ -1262,7 +1264,7 @@ func groupCodexModelSupportsImageInput(
 		}
 	}
 	switch platform {
-	case PlatformOpenAI, PlatformGrok, PlatformDeepseek, PlatformOpenCodeGo, PlatformCommandCode, PlatformOllamaCloud,
+	case PlatformOpenAI, PlatformGrok, PlatformDeepseek, PlatformMiniMax, PlatformOpenCodeGo, PlatformCommandCode, PlatformOllamaCloud,
 		PlatformAnthropic:
 	default:
 		return false
@@ -1448,12 +1450,40 @@ func isClaudeCodexImageInputFallbackModel(modelID string) bool {
 	return strings.HasPrefix(normalized, "claude-")
 }
 
+// The MiniMax Codex catalog declares text and image input. Infer this only
+// for documented models on the actual official route. Relays can declare
+// their own capabilities through metadata or image_input_models.
+// https://platform.minimax.io/docs/m-plan/codex
+func officialMiniMaxCodexImageInput(account *Account, upstreamModel string) bool {
+	if account.Type != AccountTypeAPIKey || (account.Platform != PlatformMiniMax && account.Platform != PlatformOpenAI) {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(upstreamModel)) {
+	case "minimax-m3", "minimax-m3.1-flash", "minimax-m4", "minimax-m4-highspeed":
+	default:
+		return false
+	}
+	baseURL := account.GetOpenAIBaseURL()
+	if account.IsMiniMax() && account.IsAdaptiveAPIProtocol() {
+		baseURL = account.GetCNProtocolBaseURL(APIProtocolResponses)
+	}
+	parsed, err := url.Parse(baseURL)
+	if err != nil || parsed.Scheme != "https" || parsed.User != nil {
+		return false
+	}
+	switch strings.ToLower(parsed.Hostname()) {
+	case "api.minimaxi.com", "api.minimax.cn", "api.minimax.io", "api-us.minimax.io":
+		return true
+	}
+	return false
+}
+
 func accountCodexModelSupportsImageInput(account *Account, upstreamModel string) bool {
 	if account == nil {
 		return false
 	}
 	switch account.Platform {
-	case PlatformOpenAI, PlatformDeepseek, PlatformOpenCodeGo, PlatformCommandCode, PlatformOllamaCloud:
+	case PlatformOpenAI, PlatformDeepseek, PlatformMiniMax, PlatformOpenCodeGo, PlatformCommandCode, PlatformOllamaCloud:
 		if accountDeclaresImageInputModel(account, upstreamModel) {
 			return true
 		}
@@ -1469,6 +1499,9 @@ func accountCodexModelSupportsImageInput(account *Account, upstreamModel string)
 				return stringSliceContains(modalities, "image")
 			}
 		}
+		if officialMiniMaxCodexImageInput(account, upstreamModel) {
+			return true
+		}
 		if account.IsCommandCode() {
 			// Only infer capabilities for the provider's own endpoints when a
 			// synced model has no input modalities.
@@ -1476,6 +1509,9 @@ func accountCodexModelSupportsImageInput(account *Account, upstreamModel string)
 			return model == "deepseek-v4.1-flash" &&
 				strings.TrimRight(account.GetOpenAIBaseURL(), "/") == DefaultCommandCodeBaseURL &&
 				strings.TrimRight(account.GetCNProtocolBaseURL(APIProtocolResponses), "/") == DefaultCommandCodeBaseURL
+		}
+		if account.IsMiniMax() {
+			return false
 		}
 		if strings.EqualFold(strings.TrimSpace(upstreamModel), "deepseek-v4-flash-vision-exp") {
 			return account.Type == AccountTypeAPIKey
@@ -1569,6 +1605,7 @@ func mergeConfiguredCodexModelsManifest(
 	selectedModels []string,
 	filterBySelection bool,
 	configuredDescriptors map[string]json.RawMessage,
+	channelFilter ChannelModelFilter,
 	keepHiddenAutoModes bool,
 ) ([]byte, bool, error) {
 	var envelope map[string]json.RawMessage
@@ -1589,6 +1626,9 @@ func mergeConfiguredCodexModelsManifest(
 	}
 	// 白名单条目匹配统一走 GroupModelAllowlist.Allows（通配条目按前缀展开）。
 	allowlist := GroupModelAllowlist{Enabled: filterBySelection, Models: selectedModels}
+	allowed := func(id string) bool {
+		return (!filterBySelection || allowlist.Allows(id)) && (channelFilter == nil || channelFilter(id))
+	}
 	seen := make(map[string]struct{}, len(upstreamModels)+len(configuredModels))
 	merged := make([]json.RawMessage, 0, len(upstreamModels)+len(configuredModels))
 	changed := false
@@ -1597,7 +1637,7 @@ func mergeConfiguredCodexModelsManifest(
 			Slug string `json:"slug"`
 		}
 		if err := json.Unmarshal(rawModel, &descriptor); err != nil || strings.TrimSpace(descriptor.Slug) == "" {
-			if filterBySelection {
+			if filterBySelection || channelFilter != nil {
 				changed = true
 				continue
 			}
@@ -1609,7 +1649,7 @@ func mergeConfiguredCodexModelsManifest(
 			changed = true
 			continue
 		}
-		if filterBySelection && !allowlist.Allows(descriptor.Slug) {
+		if !allowed(descriptor.Slug) {
 			changed = true
 			continue
 		}
@@ -1643,7 +1683,7 @@ func mergeConfiguredCodexModelsManifest(
 		if isCodexDedicatedMediaModel(modelID) {
 			continue
 		}
-		if filterBySelection && !allowlist.Allows(modelID) {
+		if !allowed(modelID) {
 			continue
 		}
 		if strings.HasPrefix(modelID, codexAutoModelPrefix) {

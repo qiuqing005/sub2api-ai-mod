@@ -100,6 +100,41 @@ func TestGatewayModels_MixedGroupAllowlistAndRetrieval(t *testing.T) {
 	}
 }
 
+func TestGatewayModels_MixedChannelRestriction(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	const groupID int64 = 14
+	group := &service.Group{ID: groupID, Platform: service.PlatformOpenAI,
+		ModelAllowlist: service.GroupModelAllowlist{Enabled: true, Models: []string{"grok-4.7", "kimi-k3"}}}
+	channels := service.NewChannelService(&poolAttemptFakeChannelRepo{
+		channels: []service.Channel{{
+			ID: 1, Status: service.StatusActive, GroupIDs: []int64{groupID}, RestrictModels: true,
+			BillingModelSource: service.BillingModelSourceRequested,
+			ModelPricing:       []service.ChannelModelPricing{{Platform: group.Platform, Models: []string{"grok-4.7", "gpt-5.6-sol"}}},
+		}},
+		platforms: map[int64]string{groupID: group.Platform},
+	}, nil, nil, nil, nil)
+	h := newGatewayModelsHandlerWithChannel(&gatewayModelsAccountRepoStub{byGroup: map[int64][]service.Account{
+		groupID: mixedModelAccountsForTest(),
+	}}, channels)
+	get := func(id string) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodGet, "/v1/models/"+id, nil)
+		c.Set(string(middleware2.ContextKeyAPIKey), &service.APIKey{Group: group})
+		c.Params = gin.Params{{Key: "model", Value: id}}
+		h.Models(c)
+		return rec
+	}
+	rec := get("")
+	require.Equal(t, http.StatusOK, rec.Code)
+	var list gatewayModelsResponseForTest
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &list))
+	require.Equal(t, []string{"grok-4.7"}, modelIDsForTest(list.Data))
+	require.True(t, list.Data[0].SupportsReasoningEffort)
+	require.Equal(t, http.StatusNotFound, get("kimi-k3").Code)
+	require.Equal(t, http.StatusNotFound, get("gpt-5.6-sol").Code)
+}
+
 func TestGatewayCodexModels_MixedOrdinaryGroupUsesAllPlatforms(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	const groupID int64 = 14

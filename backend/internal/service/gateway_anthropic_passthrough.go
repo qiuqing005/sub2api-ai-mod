@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/util/responseheaders"
 	"github.com/tidwall/gjson"
@@ -123,6 +124,9 @@ func (s *GatewayService) forwardAnthropicAPIKeyPassthroughWithInput(
 
 		if err := s.checkClaudeUpstreamSizeError(c, account, resp, upstreamReq, wireBody); err != nil {
 			return nil, err
+		}
+		if s.isClaudeForbiddenSafeguard(resp) {
+			return s.handleErrorResponse(ctx, resp, c, account, input.RequestModel)
 		}
 
 		// 透传分支禁止 400 请求体降级重试（该重试会改写请求体）
@@ -306,9 +310,9 @@ func (s *GatewayService) buildUpstreamRequestAnthropicAPIKeyPassthrough(
 ) (*http.Request, []byte, error) {
 	body = stripDeferredToolCacheControl(body)
 	// 透传路径只替换认证，但这两条是上游硬约束，不规整就是必然 400：
-	//   - cache_control 的 ttl 顺序（1h 不得跟在 5m 后面）
+	//   - cache_control 的合法位置、数量和 ttl 顺序
 	//   - Claude 5.x 不接受 thinking.type="enabled"
-	body = normalizeCacheControlTTLOrder(body)
+	body = enforceCacheControlLimit(body)
 	body = sanitizeAnthropicThinkingForModel(body, gjson.GetBytes(body, "model").String())
 	// 与 buildUpstreamRequest 同源的 base 协议化：CN/多协议账号按协议 base 拼
 	// /v1/messages（无 ?beta=true）；classic anthropic 保持
@@ -409,7 +413,9 @@ type anthropicStreamRelay struct {
 	responseHeaderFilter *responseheaders.CompiledHeaderFilter
 }
 
-func (s anthropicStreamRelay) forward(ctx context.Context, resp *http.Response, c *gin.Context, account *Account, startTime time.Time, model, clientModel string) (*streamingResult, error) {
+func (s anthropicStreamRelay) forward(ctx context.Context, resp *http.Response, c *gin.Context, account *Account, startTime time.Time, model, clientModel string, aliases ...string) (*streamingResult, error) {
+	requestedModel, _ := ctx.Value(ctxkey.Model).(string)
+	policyModels := append([]string{model, clientModel, requestedModel}, aliases...)
 	observer := upstreamResponseModelObserverFromContext(c)
 	if observer == nil {
 		observer = beginUpstreamResponseModelObservation(c)
@@ -418,34 +424,69 @@ func (s anthropicStreamRelay) forward(ctx context.Context, resp *http.Response, 
 		s.rateLimitService.UpdateSessionWindow(ctx, account, resp.Header)
 	}
 
-	writeAnthropicPassthroughResponseHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
-
-	contentType := strings.TrimSpace(resp.Header.Get("Content-Type"))
-	if contentType == "" {
-		contentType = "text/event-stream"
-	}
-	c.Header("Content-Type", contentType)
-	if c.Writer.Header().Get("Cache-Control") == "" {
-		c.Header("Cache-Control", "no-cache")
-	}
-	if c.Writer.Header().Get("Connection") == "" {
-		c.Header("Connection", "keep-alive")
-	}
-	c.Header("X-Accel-Buffering", "no")
-	if v := resp.Header.Get("x-request-id"); v != "" {
-		c.Header("x-request-id", v)
-	}
-
 	w := c.Writer
 	flusher, ok := w.(http.Flusher)
 	if !ok {
 		return nil, errors.New("streaming not supported")
 	}
 
+	writerSizeBeforeStream := w.Size()
+	headersWritten := false
+	streamCommitted := false
+	commitHeaders := func() {
+		if headersWritten {
+			return
+		}
+		headersWritten = true
+		writeAnthropicPassthroughResponseHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
+
+		contentType := strings.TrimSpace(resp.Header.Get("Content-Type"))
+		if contentType == "" {
+			contentType = "text/event-stream"
+		}
+		c.Header("Content-Type", contentType)
+		if c.Writer.Header().Get("Cache-Control") == "" {
+			c.Header("Cache-Control", "no-cache")
+		}
+		if c.Writer.Header().Get("Connection") == "" {
+			c.Header("Connection", "keep-alive")
+		}
+		c.Header("X-Accel-Buffering", "no")
+		if v := resp.Header.Get("x-request-id"); v != "" {
+			c.Header("x-request-id", v)
+		}
+	}
+	isClientUncommitted := func() bool {
+		return !streamCommitted && w.Size() == writerSizeBeforeStream
+	}
+
 	usage := &ClaudeUsage{}
+	defer func() {
+		UpdateOpsCyberPolicyUsage(c, usage.InputTokens+usage.CacheCreationInputTokens+usage.CacheReadInputTokens, usage.OutputTokens)
+	}()
 	var firstTokenMs *int
 	clientDisconnected := false
 	sawTerminalEvent := false
+	sawInBandError := false
+	sawNonPingData := false
+
+	writeLineToClient := func(rawLine string) {
+		if clientDisconnected {
+			return
+		}
+		commitHeaders()
+		streamCommitted = true
+		restored := reverseToolNamesIfPresentString(c, rawLine)
+		if n, err := io.WriteString(w, restored); err != nil || n != len(restored) {
+			clientDisconnected = true
+			logger.LegacyPrintf("service.gateway", "[Anthropic passthrough] Client disconnected during streaming, continue draining upstream for usage: account=%d", account.ID)
+			return
+		}
+		if n, err := io.WriteString(w, "\n"); err != nil || n != 1 {
+			clientDisconnected = true
+			logger.LegacyPrintf("service.gateway", "[Anthropic passthrough] Client disconnected during streaming, continue draining upstream for usage: account=%d", account.ID)
+		}
+	}
 
 	scanner := bufio.NewScanner(resp.Body)
 	maxLineSize := defaultMaxLineSize
@@ -534,15 +575,95 @@ func (s anthropicStreamRelay) forward(ctx context.Context, resp *http.Response, 
 	}
 	inPartialEvent := false
 	var delivered anthropicDeliveryMeter
-	var frameData, frameEvent string
+	var frameData string
 	var multipleData bool
-	failedFrame := func() bool {
-		return !sawTerminalEvent && !multipleData && (frameEvent == "error" || gjson.Get(frameData, "type").Str == "error") &&
-			anthropicProviderFailed(frameData)
+	flushEvent := func() {
+		if flushResponsesWriter(c) != nil || ctx.Err() != nil {
+			clientDisconnected = true
+		}
+		lastDataAt = time.Now()
+		resetKeepaliveTimer()
 	}
-	failedResult := func() *streamingResult {
-		return &streamingResult{usage: usage, firstTokenMs: firstTokenMs, clientDisconnect: clientDisconnected,
-			failedDelivery: delivered.failure(usage, frameData)}
+
+	var pendingEventLines []string
+	currentEventName := ""
+	currentEventIsError := false
+	currentEventHasErrorData := false
+	currentEventErrorData := ""
+	currentEventIsPing := false
+	resetCurrentEvent := func() {
+		frameData, multipleData = "", false
+		clear(pendingEventLines)
+		pendingEventLines = pendingEventLines[:0]
+		currentEventName = ""
+		currentEventIsError = false
+		currentEventHasErrorData = false
+		currentEventErrorData = ""
+		currentEventIsPing = false
+		inPartialEvent = false
+	}
+
+	// A policy rejection is not an account failure. A provider failure may
+	// retry only before commitment; afterwards settle only proven delivery.
+	finalizeInBandError := func(readErr error) (*streamingResult, error) {
+		sawInBandError = true
+		data := strings.TrimSpace(currentEventErrorData)
+		rawBody := []byte(data)
+		// A clean EOF may omit the SSE separator, but never complete partial JSON
+		// or turn a transport failure into proof of delivery.
+		if readErr == io.EOF && currentEventHasErrorData && gjson.ValidBytes(rawBody) && gjson.ParseBytes(rawBody).IsObject() {
+			readErr = nil
+		}
+		parseSSEUsagePassthrough(data, usage, model)
+		policyHit := MarkClaudeSafeguardErrorForAccount(c, account, http.StatusOK, rawBody, usage, policyModels...)
+		if !policyHit {
+			policyHit = MarkOpenAIUpstreamSafetyEvent(c, http.StatusOK, rawBody, resp.Header.Get("x-request-id"))
+		}
+		if !policyHit {
+			semanticStatus := anthropicPassthroughStreamErrorStatus(rawBody)
+			canFailover := gatewayShouldFailoverUpstreamError(semanticStatus)
+			allowAccountPolicy := canFailover || semanticStatus == http.StatusPaymentRequired
+			shouldDisable := s.applyAnthropicPassthroughStreamErrorSideEffects(ctx, c, account, semanticStatus, rawBody, model, allowAccountPolicy)
+
+			if allowAccountPolicy {
+				s.recordAnthropicPassthroughStreamErrorOps(c, account, resp, semanticStatus, rawBody)
+			}
+
+			if isClientUncommitted() && canFailover {
+				return nil, &UpstreamFailoverError{
+					StatusCode:             semanticStatus,
+					ResponseBody:           rawBody,
+					RetryableOnSameAccount: !shouldDisable && account != nil && account.IsPoolMode() && account.IsPoolModeRetryableStatus(semanticStatus),
+				}
+			}
+		} else if mark := GetOpsCyberPolicy(c); mark != nil {
+			setOpsUpstreamError(c, http.StatusBadRequest, mark.Message, truncateString(mark.Body, 2048))
+		}
+
+		for _, pending := range pendingEventLines {
+			writeLineToClient(pending)
+		}
+		if readErr == nil && !clientDisconnected {
+			writeLineToClient("")
+		}
+		if !clientDisconnected && streamCommitted {
+			flushEvent()
+		}
+		if c != nil && streamCommitted {
+			MarkResponseCommitted(c)
+		}
+		if !policyHit && !sawTerminalEvent && anthropicProviderFailed(data) {
+			result := &streamingResult{usage: usage, firstTokenMs: firstTokenMs, clientDisconnect: clientDisconnected,
+				failedDelivery: delivered.failure(usage, data)}
+			if readErr != nil {
+				return result, fmt.Errorf("incomplete upstream error frame: %w", readErr)
+			}
+			if clientDisconnected {
+				return result, io.ErrClosedPipe
+			}
+			return result, fmt.Errorf("stream usage incomplete: missing terminal event: %w", ErrUpstreamStreamErrorDelivered)
+		}
+		return nil, nil
 	}
 
 	for {
@@ -552,10 +673,18 @@ func (s anthropicStreamRelay) forward(ctx context.Context, resp *http.Response, 
 				queueBudget.release(len(ev.line))
 			}
 			if !ok {
-				if failedFrame() {
-					return failedResult(), errors.New("incomplete upstream error frame")
+				if currentEventIsError {
+					if result, err := finalizeInBandError(io.EOF); err != nil {
+						return result, err
+					}
+					resetCurrentEvent()
+				} else if len(pendingEventLines) > 0 && (!isClientUncommitted() || (!currentEventIsPing && !sseLinesOnlyComments(pendingEventLines))) {
+					for _, pending := range pendingEventLines {
+						writeLineToClient(pending)
+					}
+					resetCurrentEvent()
 				}
-				if !clientDisconnected {
+				if !clientDisconnected && streamCommitted {
 					// 兜底补刷，确保最后一个未以空行结尾的事件也能及时送达客户端。
 					flusher.Flush()
 				}
@@ -566,13 +695,28 @@ func (s anthropicStreamRelay) forward(ctx context.Context, resp *http.Response, 
 							return &streamingResult{usage: usage, firstTokenMs: firstTokenMs, clientDisconnect: true}, fmt.Errorf("stream usage incomplete after timeout")
 						}
 					}
+					if !sawInBandError && !clientDisconnected && !sawNonPingData && !usage.hasObservedTokens() {
+						emptyBody := []byte(anthropicEmptyStreamErrorJSON)
+						shouldDisable := s.applyAnthropicPassthroughStreamTempUnsched(ctx, c, account, http.StatusBadGateway, emptyBody, model)
+						s.recordAnthropicPassthroughStreamErrorOps(c, account, resp, http.StatusBadGateway, emptyBody)
+						if isClientUncommitted() {
+							return nil, &UpstreamFailoverError{
+								StatusCode:             http.StatusBadGateway,
+								ResponseBody:           emptyBody,
+								RetryableOnSameAccount: !shouldDisable && account != nil && account.IsPoolMode() && account.IsPoolModeRetryableStatus(http.StatusBadGateway),
+							}
+						}
+					}
 					return &streamingResult{usage: usage, firstTokenMs: firstTokenMs, clientDisconnect: clientDisconnected}, fmt.Errorf("stream usage incomplete: missing terminal event")
 				}
 				return &streamingResult{usage: usage, firstTokenMs: firstTokenMs, clientDisconnect: clientDisconnected}, nil
 			}
 			if ev.err != nil {
-				if failedFrame() {
-					return failedResult(), fmt.Errorf("incomplete upstream error frame: %w", ev.err)
+				if currentEventIsError && currentEventHasErrorData {
+					if result, err := finalizeInBandError(ev.err); err != nil {
+						return result, err
+					}
+					resetCurrentEvent()
 				}
 				if sawTerminalEvent {
 					return &streamingResult{usage: usage, firstTokenMs: firstTokenMs, clientDisconnect: clientDisconnected}, nil
@@ -591,61 +735,27 @@ func (s anthropicStreamRelay) forward(ctx context.Context, resp *http.Response, 
 			}
 
 			line := ev.line
-			if data, ok := extractAnthropicSSEDataLine(line); ok {
-				multipleData = multipleData || frameData != ""
-				frameData = data
-				trimmed := strings.TrimSpace(data)
-				observer.ObserveAnthropic([]byte(trimmed))
-				if anthropicStreamEventIsTerminal("", trimmed) {
-					sawTerminalEvent = true
-				}
-				if firstTokenMs == nil && trimmed != "" && trimmed != "[DONE]" {
-					ms := int(time.Since(startTime).Milliseconds())
-					firstTokenMs = &ms
-				}
-				parseSSEUsagePassthrough(data, usage, model)
-			} else {
-				trimmed := strings.TrimSpace(line)
-				if event, ok := strings.CutPrefix(trimmed, "event:"); ok {
-					frameEvent = strings.TrimSpace(event)
-				}
-				if strings.HasPrefix(trimmed, "event:") && anthropicStreamEventIsTerminal(strings.TrimSpace(strings.TrimPrefix(trimmed, "event:")), "") {
-					sawTerminalEvent = true
-				}
-			}
-
-			if data, ok := extractAnthropicSSEDataLine(line); ok && clientModel != "" && gjson.Get(data, "type").String() == "message_start" && gjson.Get(data, "message.model").Exists() {
-				if rewritten, err := sjson.Set(data, "message.model", clientModel); err == nil {
-					line = "data: " + rewritten
-				}
-			}
-
-			if !clientDisconnected {
-				restored := reverseToolNamesIfPresentString(c, line)
-				if n, err := io.WriteString(w, restored); err != nil || n != len(restored) {
-					clientDisconnected = true
-					logger.LegacyPrintf("service.gateway", "[Anthropic passthrough] Client disconnected during streaming, continue draining upstream for usage: account=%d", account.ID)
-				} else if n, err := io.WriteString(w, "\n"); err != nil || n != 1 {
-					clientDisconnected = true
-					logger.LegacyPrintf("service.gateway", "[Anthropic passthrough] Client disconnected during streaming, continue draining upstream for usage: account=%d", account.ID)
-				} else if line == "" {
-					// 按 SSE 事件边界刷出，减少每行 flush 带来的 syscall 开销。
-					if flushResponsesWriter(c) != nil || ctx.Err() != nil {
-						clientDisconnected = true
-					}
-					lastDataAt = time.Now()
-					resetKeepaliveTimer()
-					inPartialEvent = false
-				} else {
-					inPartialEvent = true
-				}
-			}
 			if line == "" {
-				if failedFrame() {
-					if clientDisconnected {
-						return failedResult(), io.ErrClosedPipe
+				if currentEventIsError {
+					if result, err := finalizeInBandError(nil); err != nil {
+						return result, err
 					}
-					return failedResult(), ErrUpstreamStreamErrorDelivered
+					resetCurrentEvent()
+					continue
+				}
+				if isClientUncommitted() && (len(pendingEventLines) == 0 || currentEventIsPing || sseLinesOnlyComments(pendingEventLines)) {
+					// 首条有效内容到达前的上游 ping / 注释 / 前导空行不提交响应头，保留切号窗口。
+					resetCurrentEvent()
+					continue
+				}
+				for _, pending := range pendingEventLines {
+					writeLineToClient(pending)
+				}
+				if !clientDisconnected {
+					writeLineToClient("")
+					if !clientDisconnected {
+						flushEvent()
+					}
 				}
 				if !clientDisconnected {
 					if multipleData {
@@ -654,16 +764,105 @@ func (s anthropicStreamRelay) forward(ctx context.Context, resp *http.Response, 
 						delivered.delivered(frameData)
 					}
 				}
-				frameData, frameEvent, multipleData = "", "", false
+				resetCurrentEvent()
+				continue
 			}
+
+			if data, ok := extractAnthropicSSEDataLine(line); ok {
+				multipleData = multipleData || frameData != ""
+				frameData = data
+				trimmed := strings.TrimSpace(data)
+				dataType := ""
+				if trimmed != "" && trimmed != "[DONE]" && strings.HasPrefix(trimmed, "{") {
+					dataType = strings.TrimSpace(gjson.Get(trimmed, "type").String())
+				}
+				if currentEventIsError || strings.EqualFold(dataType, "error") {
+					currentEventIsError = true
+					currentEventHasErrorData = true
+					currentEventIsPing = false
+					if trimmed != "" && len(currentEventErrorData) < tempUnschedBodyMaxBytes {
+						if currentEventErrorData == "" {
+							currentEventErrorData = trimmed
+						} else {
+							currentEventErrorData += "\n" + trimmed
+						}
+					}
+					pendingEventLines = append(pendingEventLines, line)
+					inPartialEvent = true
+					continue
+				}
+				isPingEvent := strings.EqualFold(dataType, "ping") || (dataType == "" && currentEventIsPing)
+				if isClientUncommitted() && isPingEvent {
+					currentEventIsPing = true
+					pendingEventLines = append(pendingEventLines, line)
+					inPartialEvent = true
+					continue
+				}
+
+				if !isPingEvent {
+					currentEventIsPing = false
+					sawNonPingData = true
+				}
+				payload := []byte(trimmed)
+				observer.ObserveAnthropic(payload)
+				parseSSEUsagePassthrough(data, usage, model)
+				MarkNativeAnthropicRefusalOrSafety(c, claudeAccountPlatform(account), payload, usage, policyModels...)
+				if anthropicStreamEventIsTerminal("", trimmed) {
+					sawTerminalEvent = true
+				}
+				if firstTokenMs == nil && !isPingEvent && trimmed != "" && trimmed != "[DONE]" {
+					ms := int(time.Since(startTime).Milliseconds())
+					firstTokenMs = &ms
+				}
+
+				if clientModel != "" && dataType == "message_start" && gjson.Get(data, "message.model").Exists() {
+					if rewritten, err := sjson.Set(data, "message.model", clientModel); err == nil {
+						line = "data: " + rewritten
+					}
+				}
+
+				for _, pending := range pendingEventLines {
+					writeLineToClient(pending)
+				}
+				clear(pendingEventLines)
+				pendingEventLines = pendingEventLines[:0]
+				writeLineToClient(line)
+				inPartialEvent = true
+				continue
+			}
+
+			trimmed := strings.TrimSpace(line)
+			if strings.HasPrefix(trimmed, "event:") {
+				currentEventName = strings.TrimSpace(strings.TrimPrefix(trimmed, "event:"))
+				currentEventIsPing = strings.EqualFold(currentEventName, "ping")
+				currentEventIsError = currentEventHasErrorData || strings.EqualFold(currentEventName, "error")
+				if anthropicStreamEventIsTerminal(currentEventName, "") {
+					sawTerminalEvent = true
+				}
+				pendingEventLines = append(pendingEventLines, line)
+				inPartialEvent = true
+				continue
+			}
+
+			if isClientUncommitted() || currentEventIsError || len(pendingEventLines) > 0 {
+				pendingEventLines = append(pendingEventLines, line)
+				inPartialEvent = true
+				continue
+			}
+
+			writeLineToClient(line)
+			inPartialEvent = true
 
 		case <-intervalCh:
 			lastRead := time.Unix(0, atomic.LoadInt64(&lastReadAt))
 			if time.Since(lastRead) < streamInterval {
 				continue
 			}
-			if failedFrame() {
-				return failedResult(), errors.New("incomplete upstream error frame: stream data interval timeout")
+			if currentEventHasErrorData {
+				if result, err := finalizeInBandError(errors.New("stream data interval timeout")); err != nil {
+					return result, err
+				}
+				return &streamingResult{usage: usage, firstTokenMs: firstTokenMs, clientDisconnect: clientDisconnected}, errors.New("stream data interval timeout")
 			}
 			if clientDisconnected {
 				return &streamingResult{usage: usage, firstTokenMs: firstTokenMs, clientDisconnect: true}, fmt.Errorf("stream usage incomplete after timeout")
@@ -686,6 +885,8 @@ func (s anthropicStreamRelay) forward(ctx context.Context, resp *http.Response, 
 				resetKeepaliveTimer()
 				continue
 			}
+			commitHeaders()
+			streamCommitted = true
 			if _, err := fmt.Fprint(w, "event: ping\ndata: {\"type\": \"ping\"}\n\n"); err != nil {
 				clientDisconnected = true
 				logger.LegacyPrintf("service.gateway", "[Anthropic passthrough] Client disconnected during keepalive ping, continue draining upstream for usage: account=%d", account.ID)
@@ -696,6 +897,169 @@ func (s anthropicStreamRelay) forward(ctx context.Context, resp *http.Response, 
 			resetKeepaliveTimer()
 		}
 	}
+}
+
+const anthropicEmptyStreamErrorJSON = `{"type":"error","error":{"type":"upstream_error","message":"Upstream stream ended without a response"}}`
+
+var anthropicStreamErrorStatusPaths = []string{
+	"error.status_code",
+	"error.status",
+	"status_code",
+	"status",
+}
+
+// anthropicPassthroughStreamErrorStatus 从 Anthropic 带内 SSE error JSON 提取语义 HTTP 状态码：
+// 优先使用载荷显式携带的 4xx/5xx 状态码，否则按 error.type / error.code 归类，默认 502。
+func anthropicPassthroughStreamErrorStatus(payload []byte) int {
+	if len(payload) > 0 {
+		for _, path := range anthropicStreamErrorStatusPaths {
+			if status := int(gjson.GetBytes(payload, path).Int()); status >= 400 && status <= 599 {
+				return status
+			}
+		}
+		errType := strings.ToLower(strings.TrimSpace(gjson.GetBytes(payload, "error.type").String()))
+		errCode := strings.ToLower(strings.TrimSpace(gjson.GetBytes(payload, "error.code").String()))
+		switch errType {
+		case "overloaded_error":
+			return 529
+		case "rate_limit_error":
+			return http.StatusTooManyRequests
+		case "authentication_error":
+			return http.StatusUnauthorized
+		case "permission_error":
+			return http.StatusForbidden
+		case "billing_error":
+			return http.StatusPaymentRequired
+		case "not_found_error":
+			return http.StatusNotFound
+		case "request_too_large":
+			return http.StatusRequestEntityTooLarge
+		case "invalid_request_error":
+			return http.StatusBadRequest
+		}
+		switch errCode {
+		case "gateway_concurrency_limit", "rate_limit_exceeded":
+			return http.StatusTooManyRequests
+		case "overloaded", "overloaded_error":
+			return 529
+		}
+	}
+	return http.StatusBadGateway
+}
+
+func sseLinesOnlyComments(lines []string) bool {
+	if len(lines) == 0 {
+		return false
+	}
+	for _, line := range lines {
+		if !strings.HasPrefix(strings.TrimSpace(line), ":") {
+			return false
+		}
+	}
+	return true
+}
+
+func anthropicPassthroughAccountStateContext(ctx context.Context, c *gin.Context) (context.Context, context.CancelFunc) {
+	baseCtx := ctx
+	if baseCtx == nil && c != nil && c.Request != nil {
+		baseCtx = c.Request.Context()
+	}
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	return context.WithTimeout(context.WithoutCancel(baseCtx), 5*time.Second)
+}
+
+// applyAnthropicPassthroughStreamErrorSideEffects 对带内 SSE 错误执行账号侧错误策略：
+// 满足 failover 条件的状态码走 HandleUpstreamError（兼容池模式下的临时不可调度规则及模型级作用域），
+// 其余状态码仅评估显式配置的临时不可调度规则。
+func (s anthropicStreamRelay) applyAnthropicPassthroughStreamErrorSideEffects(
+	ctx context.Context,
+	c *gin.Context,
+	account *Account,
+	statusCode int,
+	payload []byte,
+	model string,
+	allowAccountPolicy bool,
+) bool {
+	if s.rateLimitService == nil || s.rateLimitService.accountRepo == nil || account == nil {
+		return false
+	}
+	if !allowAccountPolicy {
+		return s.applyAnthropicPassthroughStreamTempUnsched(ctx, c, account, statusCode, payload, model)
+	}
+	stateCtx, cancel := anthropicPassthroughAccountStateContext(ctx, c)
+	defer cancel()
+	// 传入空响应头，避免将外层 HTTP 200 的正常头当作错误限流头解析。
+	return s.rateLimitService.HandleUpstreamError(stateCtx, account, statusCode, http.Header{}, payload, model)
+}
+
+// applyAnthropicPassthroughStreamTempUnsched 仅评估账号显式配置的临时不可调度规则，
+// 遵循 ShouldHandleErrorCode 与 tempUnschedRulesApply 门控，不触发默认永久停用。
+func (s anthropicStreamRelay) applyAnthropicPassthroughStreamTempUnsched(
+	ctx context.Context,
+	c *gin.Context,
+	account *Account,
+	statusCode int,
+	payload []byte,
+	model string,
+) bool {
+	if s.rateLimitService == nil || s.rateLimitService.accountRepo == nil || account == nil || !account.IsTempUnschedulableEnabled() {
+		return false
+	}
+	if !account.ShouldHandleErrorCode(statusCode) || !tempUnschedRulesApply(account, statusCode, payload, model) {
+		return false
+	}
+	stateCtx, cancel := anthropicPassthroughAccountStateContext(ctx, c)
+	defer cancel()
+	stateCtx = withTempUnschedulableModel(stateCtx, []string{model})
+	return s.rateLimitService.tryTempUnschedulable(stateCtx, account, statusCode, payload, model)
+}
+
+func (s anthropicStreamRelay) recordAnthropicPassthroughStreamErrorOps(
+	c *gin.Context,
+	account *Account,
+	resp *http.Response,
+	semanticStatus int,
+	rawBody []byte,
+) {
+	upstreamMsg := sanitizeUpstreamErrorMessage(strings.TrimSpace(extractUpstreamErrorMessage(rawBody)))
+	upstreamDetail := ""
+	if s.cfg != nil && s.cfg.Gateway.LogUpstreamErrorBody {
+		maxBytes := s.cfg.Gateway.LogUpstreamErrorBodyMaxBytes
+		if maxBytes <= 0 {
+			maxBytes = 2048
+		}
+		upstreamDetail = truncateString(string(rawBody), maxBytes)
+	}
+	reqID := ""
+	if resp != nil {
+		reqID = resp.Header.Get("x-request-id")
+	}
+	var accountID int64
+	var accountName, platform string
+	if account != nil {
+		accountID = account.ID
+		accountName = account.Name
+		platform = account.Platform
+	}
+	appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
+		ProxyID:            opsUpstreamProxyID(account),
+		ProxyName:          opsUpstreamProxyName(account),
+		Platform:           platform,
+		AccountID:          accountID,
+		AccountName:        accountName,
+		UpstreamStatusCode: semanticStatus,
+		UpstreamRequestID:  reqID,
+		Passthrough:        true,
+		Kind:               "stream_error",
+		Message:            upstreamMsg,
+		Detail:             upstreamDetail,
+	})
+	logger.LegacyPrintf("service.gateway",
+		"[Anthropic passthrough] SSE error event in stream: Account=%d(%s) Status=%d RequestID=%s Body=%s",
+		accountID, accountName, semanticStatus, reqID, truncateString(string(rawBody), 1000),
+	)
 }
 
 func extractAnthropicSSEDataLine(line string) (string, bool) {
@@ -769,6 +1133,14 @@ func parseSSEUsagePassthrough(data string, usage *ClaudeUsage, models ...string)
 		}
 		if !usageNode.Exists() {
 			return
+		}
+		if parsed.Get("type").Str == "error" || parsed.Get("error").IsObject() {
+			if n, ok := reportedCount(usageNode.Get("input_tokens")); ok {
+				usage.InputTokens = n
+			}
+			if n, ok := reportedCount(usageNode.Get("output_tokens")); ok {
+				usage.OutputTokens = n
+			}
 		}
 		mergeRawAnthropicCacheCreationUsage(usageNode, usage)
 	}
@@ -936,6 +1308,7 @@ func (s *GatewayService) handleNonStreamingResponseAnthropicAPIKeyPassthrough(
 	}
 
 	usage := parseClaudeUsageFromResponseBody(body)
+	MarkClaudeRefusalPayload(c, claudeAccountPlatform(account), body, usage)
 	if IsForceCacheBilling(ctx) && usage.InputTokens > 0 {
 		body, err = classifyAnthropicResponseInputAsCacheRead(body, usage)
 		if err != nil {

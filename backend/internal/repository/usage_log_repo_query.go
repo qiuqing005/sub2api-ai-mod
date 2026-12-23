@@ -231,10 +231,8 @@ func (r *usageLogRepository) listUsageLogPage(ctx context.Context, whereClause s
 		return nil, nil, err
 	}
 	if fast {
-		total = int64(offset) + int64(len(logs))
-		if len(logs) == limit {
-			logs = logs[:limit-1]
-		}
+		logs, result := trimUsageLogLookahead(logs, params)
+		return logs, result, nil
 	}
 	return logs, paginationResultFromTotal(total, params), nil
 }
@@ -286,6 +284,17 @@ func usageLatencyKeys(key, where string) string {
 		return ""
 	}
 	return "SELECT id, " + metric + " AS sort_value FROM usage_logs " + where
+}
+
+func trimUsageLogLookahead(logs []service.UsageLog, params pagination.PaginationParams) ([]service.UsageLog, *pagination.PaginationResult) {
+	limit := params.Limit()
+	// Include the extra row in the known minimum, but never send it on this page.
+	result := paginationResultFromTotal(int64(params.Offset())+int64(len(logs)), params)
+	if len(logs) > limit {
+		result.TotalIsLowerBound = true
+		logs = logs[:limit]
+	}
+	return logs, result
 }
 
 func usageLogOrderBy(params pagination.PaginationParams) string {

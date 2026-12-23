@@ -116,7 +116,7 @@ func hardSessionFailure(e *UpstreamFailoverError) bool {
 	if e.IsCredentialFailure() {
 		switch e.Reason {
 		case "", GrokCredentialReasonMissing, GrokCredentialReasonRevoked, AntigravityCredentialRejectedReason,
-			OpenAIUpstreamAccessStateReason, TypeSafeCredentialRejectedReason, vertexServiceAccountNotFoundReason:
+			OpenAIUpstreamAccessStateReason, SystemOneCredentialRejectedReason, vertexServiceAccountNotFoundReason:
 			return e.Scope == GatewayFailureScopeAccount
 		}
 		return false

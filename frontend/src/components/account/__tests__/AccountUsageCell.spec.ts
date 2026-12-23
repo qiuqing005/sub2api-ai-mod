@@ -936,6 +936,36 @@ describe('AccountUsageCell', () => {
       OpenAIQuotaResetCell: { template: '<div><slot name="pre-actions" /></div>' }
     }
 
+    it.each([false, true])('keeps CPR refresh available when the OAuth reset cell is hidden (snapshot=%s)', async (cached) => {
+      const account = makeAccount({ id: cached ? 8121 : 8120, platform: 'openai', type: 'cpr' })
+      getUsage.mockResolvedValueOnce(cached ? snapshot() : { ...snapshot(), seven_day: null })
+        .mockResolvedValueOnce(snapshot())
+      const wrapper = mount(AccountUsageCell, {
+        props: { account },
+        global: { stubs: { ...stubs, OpenAIQuotaResetCell: { template: '<div v-if="false" />' } } }
+      })
+      await flushPromises()
+      expect(wrapper.find('.usage-bar').exists()).toBe(cached)
+      await wrapper.get('button').trigger('click')
+      await flushPromises()
+      expect(getUsage).toHaveBeenLastCalledWith(account.id, 'active', true)
+      wrapper.unmount()
+    })
+
+    it.each([false, true])('forwards OAuth quota errors to the account row (snapshot=%s)', async (cached) => {
+      const account = makeAccount({ id: cached ? 8131 : 8130, platform: 'openai', type: 'oauth' })
+      getUsage.mockResolvedValueOnce(cached ? snapshot() : { ...snapshot(), seven_day: null })
+      const wrapper = mount(AccountUsageCell, {
+        props: { account },
+        global: { stubs: { ...stubs, OpenAIQuotaResetCell: true } }
+      })
+      await flushPromises()
+      const failure = { id: account.id, message: 'quota unavailable' }
+      wrapper.getComponent({ name: 'OpenAIQuotaResetCell' }).vm.$emit('account-error', failure)
+      expect(wrapper.emitted('account-error')).toEqual([[failure]])
+      wrapper.unmount()
+    })
+
     it('marks a degraded HTTP 200 response as failed without hiding the last observation', async () => {
       getUsage.mockResolvedValue({
         ...snapshot(),

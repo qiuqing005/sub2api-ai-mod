@@ -200,7 +200,11 @@
             </svg>
             {{ t('admin.accounts.usageWindow.activeQuery') }}
           </button>
-          <OpenAIQuotaResetCell :account="account" @account-updated="handleQuotaResetAccountUpdated" />
+          <OpenAIQuotaResetCell
+            :account="account"
+            @account-updated="handleQuotaResetAccountUpdated"
+            @account-error="emit('account-error', $event)"
+          />
         </div>
       </div>
       <div v-else-if="loading" class="space-y-1.5">
@@ -242,7 +246,11 @@
             </svg>
             {{ t('admin.accounts.usageWindow.activeQuery') }}
           </button>
-          <OpenAIQuotaResetCell :account="account" @account-updated="handleQuotaResetAccountUpdated" />
+          <OpenAIQuotaResetCell
+            :account="account"
+            @account-updated="handleQuotaResetAccountUpdated"
+            @account-error="emit('account-error', $event)"
+          />
         </div>
       </div>
     </template>
@@ -815,6 +823,7 @@ const props = withDefaults(
 
 const emit = defineEmits<{
   'account-updated': [account: Account]
+  'account-error': [failure: { id: number; message: string }]
   'usage-loaded': [usage: AccountUsageInfo]
 }>()
 

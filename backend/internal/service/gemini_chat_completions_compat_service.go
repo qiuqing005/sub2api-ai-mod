@@ -507,7 +507,7 @@ func (s *GeminiMessagesCompatService) handleOpenAINonStreamingResponseFromGemini
 		return nil, err
 	}
 	var output antigravity.GeminiOutput
-	output.Observe(string(respBody))
+	observeGeminiOutput(&output, string(respBody))
 	if err := s.checkGeminiCompatOutput(c, &output, &opts); err != nil {
 		return nil, err
 	}
@@ -778,7 +778,7 @@ func (s *GeminiMessagesCompatService) handleOpenAIStreamingResponseFromGemini(
 				payload := strings.TrimSpace(strings.TrimPrefix(trimmed, "data:"))
 				if payload != "" && payload != "[DONE]" {
 					previousCandidates := output.Usage.CandidatesTokenCount
-					output.Observe(payload)
+					observeGeminiOutput(&output, payload)
 					usage = *geminiOutputUsage(&output)
 					if output.Error {
 						return failStream()

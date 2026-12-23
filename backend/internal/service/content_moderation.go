@@ -33,12 +33,14 @@ const (
 	contentModerationAPIKeysModeAppend  = "append"
 	contentModerationAPIKeysModeReplace = "replace"
 
-	ContentModerationActionAllow        = "allow"
-	ContentModerationActionBlock        = "block"
-	ContentModerationActionHashBlock    = "hash_block"
-	ContentModerationActionKeywordBlock = "keyword_block"
-	ContentModerationActionError        = "error"
-	ContentModerationActionCyberPolicy  = "cyber_policy" // cyber_policy 硬阻断的风控日志 action（封号计数排除按此值过滤）
+	ContentModerationActionAllow           = "allow"
+	ContentModerationActionBlock           = "block"
+	ContentModerationActionHashBlock       = "hash_block"
+	ContentModerationActionKeywordBlock    = "keyword_block"
+	ContentModerationActionError           = "error"
+	ContentModerationActionCyberPolicy     = "cyber_policy"     // cyber_policy 硬阻断的风控日志 action（封号计数排除按此值过滤）
+	ContentModerationActionClaudeSafeguard = "claude_safeguard" // Claude Safeguard / refusal 风控日志 action（与 cyber_policy 同口径处置）
+	ContentModerationActionOpenAISafety    = "openai_safety"    // 普通 OpenAI 模型非 cyber 上游安全拒绝留证 action
 
 	contentModerationKeywordCategory = "keyword"
 
@@ -64,6 +66,7 @@ const (
 	maxModerationInputRunes             = 12000
 	maxContentModerationAuditInputRunes = 65_536
 	maxModerationExcerptRunes           = 240
+	maxFlaggedModerationExcerptRunes    = 4000
 
 	defaultContentModerationWorkerCount          = 4
 	maxContentModerationWorkerCount              = 32
@@ -2522,6 +2525,10 @@ func (s *ContentModerationService) buildLog(input ContentModerationCheckInput, c
 		mode = ContentModerationModeRiskControlLogOnly
 		action = ContentModerationActionAllow
 	}
+	excerptLimit := maxModerationExcerptRunes
+	if flagged {
+		excerptLimit = maxFlaggedModerationExcerptRunes
+	}
 	return &ContentModerationLog{
 		RequestID:              input.RequestID,
 		UserID:                 userID,
@@ -2541,7 +2548,7 @@ func (s *ContentModerationService) buildLog(input ContentModerationCheckInput, c
 		HighestScore:           highestScore,
 		CategoryScores:         cloneFloatMap(scores),
 		ThresholdSnapshot:      cloneFloatMap(cfg.Thresholds),
-		InputExcerpt:           trimRunes(redactContentModerationSecrets(content.ExcerptText()), maxModerationExcerptRunes),
+		InputExcerpt:           trimRunes(redactContentModerationSecrets(content.ExcerptText()), excerptLimit),
 		InputRaw:               auditInput.Text,
 		InputRawTruncated:      auditInput.Truncated,
 		InputRawOriginalLength: auditInput.OriginalLength,
@@ -3756,9 +3763,13 @@ func maskSecretTail(secret string) string {
 	return strings.Repeat("*", 8) + secret[len(secret)-4:]
 }
 
-// CyberPolicyRecordInput 是一次 cyber_policy 硬阻断的风控记录入参。
+// CyberPolicyRecordInput 是一次 cyber_policy / claude_safeguard 硬阻断或安全拒答的风控记录入参。
 type CyberPolicyRecordInput struct {
 	LogOnly                bool
+	Provider               string
+	Action                 string
+	Category               string
+	Prompt                 string
 	RequestID              string
 	UserID                 int64
 	UserEmail              string
@@ -3768,8 +3779,8 @@ type CyberPolicyRecordInput struct {
 	GroupName              string
 	Endpoint               string
 	Model                  string
-	UpstreamMessage        string // accepted for call-site compatibility; never persisted
-	UpstreamBody           string // accepted for call-site compatibility; never persisted
+	UpstreamMessage        string
+	UpstreamBody           string
 	UpstreamStatus         int
 	UpstreamInTok          int
 	UpstreamOutTok         int
@@ -3785,8 +3796,8 @@ type CyberPolicyRecordInput struct {
 	AfterProcess func(context.Context) error
 }
 
-// RecordCyberPolicyEvent 把一次 cyber_policy 硬阻断写入风控中心日志、计入违规计数、
-// 并给用户发邮件。当前请求已由 gateway 透传给用户；本方法仅做事后记录/通知/计数。
+// RecordCyberPolicyEvent 把一次 cyber_policy / claude_safeguard 事件写入风控中心日志、
+// 计入违规计数、并给用户发邮件。当前请求已由 gateway 透传给用户；本方法仅做事后记录/通知/计数。
 // 受 risk_control_enabled 总开关和内容审核 group/model scope 约束，
 // 不受内容审核 Enabled/Mode/sample 约束。
 func (s *ContentModerationService) RecordCyberPolicyEvent(ctx context.Context, in CyberPolicyRecordInput) error {
@@ -3829,17 +3840,32 @@ func (s *ContentModerationService) recordCyberPolicyEvent(ctx context.Context, i
 	if in.APIKeyID > 0 {
 		apiKeyID = &in.APIKeyID
 	}
-	// Never persist upstream message/body here. Providers may echo arbitrary
-	// request content in either field; the reviewed prompt belongs exclusively
-	// in InputRaw and is fetched through the administrator-only detail route.
+	provider := strings.TrimSpace(in.Provider)
+	if provider == "" {
+		provider = "openai"
+	}
+	action := strings.TrimSpace(in.Action)
+	if action == "" {
+		action = ContentModerationActionCyberPolicy
+	}
+	category := trimRunes(strings.TrimSpace(in.Category), maxModerationCategoryRunes)
+	if category == "" {
+		category = action
+	}
+	// Cyber providers can echo arbitrary request data. Keep raw evidence on
+	// the admin-only detail route, not in the shared error and email fields.
 	errBody := CyberPolicyStoredMessage
-	if in.UpstreamStatus > 0 {
+	excerpt := ""
+	if action == ContentModerationActionClaudeSafeguard {
+		errBody = strings.TrimSpace(in.UpstreamMessage + "\n" + in.UpstreamBody)
+		excerpt = trimRunes(redactContentModerationSecrets(strings.TrimSpace(in.Prompt)), maxFlaggedModerationExcerptRunes)
+	} else if in.UpstreamStatus > 0 {
 		errBody = fmt.Sprintf("%s (status=%d)", errBody, in.UpstreamStatus)
 	}
 	if in.UpstreamInTok > 0 || in.UpstreamOutTok > 0 {
 		errBody = fmt.Sprintf("%s\nupstream_usage=in:%d,out:%d", errBody, in.UpstreamInTok, in.UpstreamOutTok)
 	}
-	auditInput := contentModerationRawInput(ContentModerationActionCyberPolicy, ContentModerationAuditInput{
+	auditInput := contentModerationRawInput(action, ContentModerationAuditInput{
 		Text:             in.RawInput,
 		Truncated:        in.RawInputTruncated,
 		OriginalLength:   in.RawInputOriginalLength,
@@ -3855,19 +3881,20 @@ func (s *ContentModerationService) recordCyberPolicyEvent(ctx context.Context, i
 		GroupID:                cloneInt64Ptr(in.GroupID),
 		GroupName:              in.GroupName,
 		Endpoint:               in.Endpoint,
-		Provider:               "openai",
+		Provider:               provider,
 		Model:                  in.Model,
 		Mode:                   "post_upstream",
-		Action:                 ContentModerationActionCyberPolicy,
+		Action:                 action,
 		Flagged:                true,
-		HighestCategory:        "cyber_policy",
+		HighestCategory:        category,
 		HighestScore:           1.0,
+		InputExcerpt:           excerpt,
 		InputRaw:               auditInput.Text,
 		InputRawTruncated:      auditInput.Truncated,
 		InputRawOriginalLength: auditInput.OriginalLength,
 		InputConversation:      auditInput.ConversationJSON,
 		InputRawFull:           auditInput.FullText,
-		Error:                  trimRunes(redactContentModerationSecrets(errBody), maxModerationExcerptRunes*4),
+		Error:                  trimRunes(redactContentModerationSecrets(errBody), maxFlaggedModerationExcerptRunes),
 		CreatedAt:              time.Now(),
 	}
 	if !in.OccurredAt.IsZero() {

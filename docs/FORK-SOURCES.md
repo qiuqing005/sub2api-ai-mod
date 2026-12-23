@@ -1,6 +1,6 @@
 # 移植与参考项目清单
 
-本分支基于 [Wei-Shaw/sub2api](https://github.com/Wei-Shaw/sub2api) `v0.2.30`，沿用官方 TPS 和 OpenAI 七天额度估算。[查看本分支功能](FORK-FEATURES.md)
+本分支在 `v0.2.30-q5` 上依次合并 [Wei-Shaw/sub2api](https://github.com/Wei-Shaw/sub2api) `v0.2.31`、`v0.2.32`，沿用官方 TPS 和 OpenAI 七天额度估算。[查看本分支功能](FORK-FEATURES.md)
 
 | 来源项目 | 移植与适配 | 参考与改写 |
 | --- | --- | --- |

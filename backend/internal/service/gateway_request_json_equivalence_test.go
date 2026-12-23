@@ -22,13 +22,20 @@ func legacyEnforceCacheControlLimit(body []byte) []byte {
 func legacyNormalizeCacheControlTTLOrder(body []byte) []byte {
 	var paths []string
 	for _, section := range []string{"tools", "system"} {
-		for i := range gjson.GetBytes(body, section).Array() {
+		for i, item := range gjson.GetBytes(body, section).Array() {
+			// Illegal thinking breakpoints are removed before TTL normalization.
+			if section == "system" && item.Get("type").String() == "thinking" {
+				continue
+			}
 			paths = append(paths, fmt.Sprintf("%s.%d.cache_control", section, i))
 		}
 	}
 	for i, msg := range gjson.GetBytes(body, "messages").Array() {
 		if content := msg.Get("content"); content.IsArray() {
-			for j := range content.Array() {
+			for j, item := range content.Array() {
+				if item.Get("type").String() == "thinking" {
+					continue
+				}
 				paths = append(paths, fmt.Sprintf("messages.%d.content.%d.cache_control", i, j))
 			}
 		}
@@ -127,6 +134,14 @@ func TestNormalizeCacheControlTTLOrderMatchesLegacy(t *testing.T) {
 		require.Equal(t, string(want), string(got), name)
 		require.Equal(t, string(before), string(body), "%s: input must not be mutated", name)
 	}
+}
+
+func TestIllegalThinkingBreakpointCannotPromoteEarlierCacheTTL(t *testing.T) {
+	body := []byte(`{"system":[{"type":"text","text":"prefix","cache_control":{"type":"ephemeral","ttl":"5m"}}],"messages":[{"role":"assistant","content":[{"type":"thinking","thinking":"x","cache_control":{"type":"ephemeral","ttl":"1h"}}]}]}`)
+	got := enforceCacheControlLimit(body)
+	require.Equal(t, "5m", gjson.GetBytes(got, "system.0.cache_control.ttl").String())
+	require.False(t, gjson.GetBytes(got, "messages.0.content.0.cache_control").Exists())
+	require.Equal(t, "x", gjson.GetBytes(got, "messages.0.content.0.thinking").String())
 }
 
 func TestForceEphemeralCacheControlTTLDoesNotMutateInput(t *testing.T) {
@@ -379,7 +394,7 @@ func toolBodiesForEquivalence() []string {
 
 func TestToolHelpersMatchLegacy(t *testing.T) {
 	headers := []string{"", "fine-grained-tool-streaming-2025-05-14", "a,fine-grained-tool-streaming-2025-05-14,b"}
-	models := []string{"claude-sonnet-5-5", "claude-haiku-5-5@20260101", "claude-opus-5-5"}
+	models := []string{"claude-sonnet-5-5", "claude-haiku-5-5@20260101", "claude-opus-5-5", "claude-opus-5-6", "claude-sonnet-5-6@20261221"}
 	for _, raw := range toolBodiesForEquivalence() {
 		body := []byte(raw)
 

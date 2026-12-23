@@ -48,7 +48,8 @@ func (h *GatewayHandler) pinnedOpenAIModels(c *gin.Context, group *service.Group
 	}
 	setOpsSelectedAccount(c, account.ID, account.Platform)
 	if mixed {
-		response.Body, err = supplementPinnedMixedModels(response.Body, catalog, group)
+		filter := h.gatewayService.ChannelModelFilter(c.Request.Context(), &group.ID)
+		response.Body, err = supplementPinnedMixedModels(response.Body, catalog, group, filter)
 		if err != nil {
 			writeOpenAIModelsError(c, http.StatusInternalServerError, "api_error", "Failed to build group models")
 			return

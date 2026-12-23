@@ -141,15 +141,45 @@ describe('VersionBadge fork releases', () => {
     mocks.fetchVersion.mockResolvedValueOnce({ pending_restart: true, pending_version: '0.2.29-q4' })
     const wrapper = await openBadge()
     vi.useFakeTimers()
-    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({
-      ok: true, json: async () => ({ data: { version: '0.2.29-q5' } })
-    }))
+    const fetchService = vi.fn((url: string) => Promise.resolve(url.endsWith('/health')
+      ? new Response('{"status":"ok"}')
+      : new Response('{"data":{"version":"0.2.29-q5"}}')))
+    vi.stubGlobal('fetch', fetchService)
     try {
       await wrapper.get('input[type="checkbox"]').setValue(true)
       await button(wrapper, 'version.restartNow').trigger('click')
       await vi.advanceTimersByTimeAsync(14000)
       expect(mocks.restartService).toHaveBeenCalledTimes(1)
+      expect(fetchService).toHaveBeenCalledWith(expect.stringContaining('/settings/public?restart='), expect.anything())
       expect(wrapper.text()).toContain('version.restartUnconfirmed')
+    } finally {
+      vi.unstubAllGlobals()
+      vi.useRealTimers()
+    }
+  })
+
+  it.each([true, false])('requires a new worker for an immediate restore with unchanged version (replaced=%s)', async (replaced) => {
+    mocks.fetchVersion.mockResolvedValueOnce({ pending_restart: true, pending_version: store.currentVersion })
+    mocks.restartService.mockResolvedValueOnce({ boot_id: 'old' })
+    const wrapper = await openBadge()
+    vi.useFakeTimers()
+    const reload = vi.fn()
+    let boot = 'old'
+    vi.stubGlobal('window', Object.create(window, {
+      location: { value: { origin: window.location.origin, reload } }
+    }))
+    vi.stubGlobal('fetch', async (url: string) => url.endsWith('/health')
+      ? new Response('{"status":"ok"}', { headers: { 'X-Sub2API-Boot-ID': boot } })
+      : new Response(JSON.stringify({ data: { version: store.currentVersion } })))
+    try {
+      await wrapper.get('input[type="checkbox"]').setValue(true)
+      await button(wrapper, 'version.restartNow').trigger('click')
+      await vi.advanceTimersByTimeAsync(1100)
+      expect(reload).not.toHaveBeenCalled()
+      boot = replaced ? 'new' : 'old'
+      await vi.advanceTimersByTimeAsync(34000)
+      expect(reload).toHaveBeenCalledTimes(replaced ? 1 : 0)
+      if (!replaced) expect(wrapper.text()).toContain('version.restartUnconfirmed')
     } finally {
       vi.unstubAllGlobals()
       vi.useRealTimers()

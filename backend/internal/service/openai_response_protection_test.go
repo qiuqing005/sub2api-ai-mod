@@ -111,8 +111,36 @@ func TestResponseProtectionUnavailableAfterOutputIsNotReplayed(t *testing.T) {
 	}
 }
 
-func TestNonRetryableForwardedStreamFailureIsRecordedUpstream(t *testing.T) {
+func TestForwardedStreamValidationFailureIsRequestScoped(t *testing.T) {
 	failure := `{"type":"response.failed","response":{"id":"resp_bad","status":"failed","error":{"code":"invalid_value","type":"invalid_request_error","message":"bad parameter"}}}`
+	for _, passthrough := range []bool{false, true} {
+		for _, prelude := range []string{"", "data: {\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}\n\n"} {
+			name := map[bool]string{false: "native", true: "passthrough"}[passthrough]
+			if prelude != "" {
+				name += "/after_output"
+			}
+			t.Run(name, func(t *testing.T) {
+				rec, c, err := runResponseProtectionStream(t, prelude+"event: response.failed\ndata: "+failure+"\n\n", passthrough)
+				require.Error(t, err)
+				var retry *UpstreamFailoverError
+				require.False(t, errors.As(err, &retry))
+				require.Contains(t, rec.Body.String(), "bad parameter")
+				require.True(t, IsOpsRequestScopedError(c))
+				diagnostic, ok := GetOpsStreamError(c)
+				require.True(t, ok)
+				require.Equal(t, http.StatusBadRequest, diagnostic.IntendedStatus)
+				require.Equal(t, "invalid_value", diagnostic.Code)
+				require.Equal(t, "bad parameter", diagnostic.Message)
+				require.True(t, diagnostic.RequestScoped)
+				require.False(t, diagnostic.CountTowardsSLA)
+				require.Zero(t, opsUpstreamEventCountForTest(c))
+			})
+		}
+	}
+}
+
+func TestNonRetryableForwardedStreamFailureIsRecordedUpstream(t *testing.T) {
+	failure := `{"type":"response.failed","response":{"id":"resp_bad","status":"failed","error":{"code":"upstream_policy_block","message":"request is not allowed by upstream gateway"}}}`
 	for _, passthrough := range []bool{false, true} {
 		t.Run(map[bool]string{false: "native", true: "passthrough"}[passthrough], func(t *testing.T) {
 			stream := "event: response.failed\ndata: " + failure + "\n\n"
@@ -120,7 +148,8 @@ func TestNonRetryableForwardedStreamFailureIsRecordedUpstream(t *testing.T) {
 			require.Error(t, err)
 			var retry *UpstreamFailoverError
 			require.False(t, errors.As(err, &retry))
-			require.Contains(t, rec.Body.String(), "bad parameter")
+			require.Contains(t, rec.Body.String(), "not allowed by upstream gateway")
+			require.False(t, IsOpsRequestScopedError(c))
 			require.Equal(t, http.StatusBadGateway, opsUpstreamStatusForTest(c))
 			require.Equal(t, 1, opsUpstreamEventCountForTest(c))
 		})

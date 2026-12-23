@@ -156,7 +156,12 @@ func TestClaudeCachePrefixFallback(t *testing.T) {
 			require.NotContains(t, wire.Raw, "tool_addition")
 			require.Equal(t, "codex_app__read_thread", wire.Get("tools.1.name").String())
 			if tc.off {
-				require.Equal(t, "root\n\nleading\n\nlater\n\nafter call", wire.Get("system").String())
+				require.Equal(t, "root\n\nleading\n\nlater", wire.Get("system").String())
+				require.JSONEq(t, `["user","assistant","user"]`, wire.Get("messages.#.role").Raw)
+				require.Equal(t, "call_1", wire.Get("messages.1.content.0.id").String())
+				require.Equal(t, "call_1", wire.Get("messages.2.content.0.tool_use_id").String())
+				require.Equal(t, "done", wire.Get("messages.2.content.0.content").String())
+				require.Equal(t, "<system-reminder>\nafter call\n</system-reminder>", wire.Get("messages.2.content.1.text").String())
 			} else if !tc.mid {
 				require.JSONEq(t, `["  root  ","leading","later","after call"]`, wire.Get("system.#.text").Raw)
 				require.Equal(t, "5m", wire.Get("system.2.cache_control.ttl").String())

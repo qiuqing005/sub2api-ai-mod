@@ -64,6 +64,7 @@ func (r *codexProbeHandlerRepo) SetError(_ context.Context, _ int64, message str
 type codexProbeOfflineUpstream struct {
 	calls   int32
 	succeed bool
+	empty   bool
 }
 
 func (u *codexProbeOfflineUpstream) Do(*http.Request, string, int64, int) (*http.Response, error) {
@@ -71,10 +72,14 @@ func (u *codexProbeOfflineUpstream) Do(*http.Request, string, int64, int) (*http
 	if !u.succeed {
 		return nil, errors.New("offline: no real upstream in tests")
 	}
+	payload := `data: {"type":"response.completed","response":{"output":[{"type":"message","content":[{"type":"output_text","text":"pong"}]}]}}`
+	if u.empty {
+		payload = `data: {"type":"response.completed","response":{"output":[]}}`
+	}
 	return &http.Response{
 		StatusCode: http.StatusOK,
-		Header:     http.Header{"Content-Type": []string{"application/json"}},
-		Body:       io.NopCloser(strings.NewReader("data: {\"type\":\"response.completed\"}\n\n")),
+		Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+		Body:       io.NopCloser(strings.NewReader(payload + "\n\n")),
 	}, nil
 }
 
@@ -91,12 +96,14 @@ func TestAccountHandlerTestRecoveryFollowsProbeKind(t *testing.T) {
 	for _, tc := range []struct {
 		name                string
 		convergence         bool
+		empty               bool
 		wantModelsCalls     int32
 		wantResponsesCalls  int32
 		wantClearRateLimits int
 	}{
 		{name: "device/enabled", convergence: true, wantModelsCalls: 1, wantResponsesCalls: 0, wantClearRateLimits: 0},
 		{name: "device/disabled", convergence: false, wantModelsCalls: 0, wantResponsesCalls: 1, wantClearRateLimits: 1},
+		{name: "device/empty", empty: true, wantResponsesCalls: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var modelsCalls int32
@@ -126,7 +133,7 @@ func TestAccountHandlerTestRecoveryFollowsProbeKind(t *testing.T) {
 				},
 			}
 			repo := &codexProbeHandlerRepo{account: account}
-			upstream := &codexProbeOfflineUpstream{succeed: !tc.convergence}
+			upstream := &codexProbeOfflineUpstream{succeed: !tc.convergence, empty: tc.empty}
 			cfg := &config.Config{}
 			tests := service.NewAccountTestService(repo, nil, nil, nil, nil, upstream, cfg, nil)
 			tests.SetOpenAIGatewayService(&service.OpenAIGatewayService{})
@@ -142,10 +149,17 @@ func TestAccountHandlerTestRecoveryFollowsProbeKind(t *testing.T) {
 			c.Params = gin.Params{{Key: "id", Value: "9101"}}
 			handler.Test(c)
 
-			require.Contains(t, rec.Body.String(), `"type":"test_complete"`, "探针成功: %s", rec.Body.String())
-			require.Empty(t, c.Errors)
 			require.Equal(t, tc.wantModelsCalls, atomic.LoadInt32(&modelsCalls), "GET /models 次数")
 			require.Equal(t, tc.wantResponsesCalls, atomic.LoadInt32(&upstream.calls), "/responses 次数")
+			if tc.empty {
+				require.Contains(t, rec.Body.String(), "without text output")
+				require.NotContains(t, rec.Body.String(), `"type":"test_complete"`)
+				require.Zero(t, repo.clearErrorCalls)
+				require.Zero(t, repo.clearRateLimitCalls)
+				return
+			}
+			require.Contains(t, rec.Body.String(), `"type":"test_complete"`, "探针成功: %s", rec.Body.String())
+			require.Empty(t, c.Errors)
 			require.Equal(t, 1, repo.clearErrorCalls, "探针成功 → 清 StatusError")
 			require.Equal(t, tc.wantClearRateLimits, repo.clearRateLimitCalls, "限流窗口：双开凭据探针不清（GET /models 的 200 证明不了推理配额已恢复），非双开原探针清")
 			require.Empty(t, repo.setErrorMessages)

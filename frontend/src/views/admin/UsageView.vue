@@ -126,7 +126,15 @@
               @ipGeoBatchFailed="handleIpGeoBatchFailed"
             />
           </div>
-          <Pagination v-if="pagination.total > 0" :page="pagination.page" :total="pagination.total" :page-size="pagination.page_size" @update:page="handlePageChange" @update:pageSize="handlePageSizeChange" />
+          <Pagination
+            v-if="pagination.total > 0"
+            :page="pagination.page"
+            :total="pagination.total"
+            :total-is-lower-bound="pagination.totalIsLowerBound"
+            :page-size="pagination.page_size"
+            @update:page="handlePageChange"
+            @update:pageSize="handlePageSizeChange"
+          />
         </div>
         <div v-show="activeTab === 'errors' && !errListFailed" class="overflow-hidden rounded-b-2xl">
           <OpsErrorLogTable
@@ -315,7 +323,7 @@ const getGranularityForRange = (start: string, end: string): 'day' | 'hour' => {
 const defaultRange = getLast24HoursRangeDates()
 const startDate = ref(defaultRange.start); const endDate = ref(defaultRange.end)
 const filters = ref<AdminUsageQueryParams>({ user_id: undefined, model: undefined, group_id: undefined, request_type: undefined, native_compaction_v2: null, has_retries: null, billing_type: null, start_date: startDate.value, end_date: endDate.value })
-const pagination = reactive({ page: 1, page_size: getPersistedPageSize(), total: 0 })
+const pagination = reactive({ page: 1, page_size: getPersistedPageSize(), total: 0, totalIsLowerBound: false })
 const sortState = reactive({
   sort_by: 'created_at',
   sort_order: 'desc' as 'asc' | 'desc'
@@ -408,11 +416,12 @@ const buildUsageListParams = (
 const logsCurrent = ref(false)
 const logsFailed = ref(false)
 const completeRows = computed(() => logsCurrent.value && !endpointStatsLoading.value && pagination.page === 1
-  && pagination.total === usageLogs.value.length && usageStats.value?.total_requests === usageLogs.value.length
+  && !pagination.totalIsLowerBound && pagination.total === usageLogs.value.length && usageStats.value?.total_requests === usageLogs.value.length
   ? usageLogs.value : undefined)
 const clearLogs = () => {
   usageLogs.value = []
   pagination.total = 0
+  pagination.totalIsLowerBound = false
 }
 const loadLogs = async () => {
   logsCurrent.value = false
@@ -429,6 +438,7 @@ const loadLogs = async () => {
     if (!controller.signal.aborted) {
       usageLogs.value = res.items
       pagination.total = res.total
+      pagination.totalIsLowerBound = res.total_is_lower_bound === true
       logsCurrent.value = true
     }
   } catch (error: any) {

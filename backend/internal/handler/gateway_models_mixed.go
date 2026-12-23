@@ -56,7 +56,7 @@ func mixedModelListItems(catalog service.GroupModelCatalog, modelIDs []string) [
 
 // Supplement only foreign platforms: pinned OpenAI discovery still decides
 // exactly which OpenAI accounts and upstream metadata form the native catalogue.
-func supplementPinnedMixedModels(body []byte, catalog service.GroupModelCatalog, group *service.Group) ([]byte, error) {
+func supplementPinnedMixedModels(body []byte, catalog service.GroupModelCatalog, group *service.Group, filter service.ChannelModelFilter) ([]byte, error) {
 	var envelope map[string]json.RawMessage
 	if err := json.Unmarshal(body, &envelope); err != nil {
 		return nil, err
@@ -81,6 +81,8 @@ func supplementPinnedMixedModels(body []byte, catalog service.GroupModelCatalog,
 	if group.ModelAllowlistEnabled() {
 		modelIDs = group.ModelAllowlist.FilterForListing(modelIDs)
 	}
+	// Pinned discovery already filtered native entries; apply the same rule to additions.
+	modelIDs = filter.FilterIDs(modelIDs)
 	missing := make([]string, 0, len(modelIDs))
 	for _, id := range modelIDs {
 		if _, exists := seen[id]; exists {

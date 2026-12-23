@@ -1448,8 +1448,8 @@
         </AccountEditSection>
 
         <AccountEditSection section="tools" :changes="changes.tools">
-          <!-- Codex 视频读取桥接（仅 OpenAI OAuth） -->
-          <div v-if="allOpenAIOAuthOnly" class="border-t border-gray-200 pt-4 dark:border-dark-600">
+          <!-- Codex 视频读取桥接（OpenAI OAuth / API Key） -->
+          <div v-if="allOpenAIVideoReadCapable" class="border-t border-gray-200 pt-4 dark:border-dark-600">
             <div class="mb-3 flex items-center justify-between">
               <label
                 id="bulk-edit-codex-video-read-bridge-label"
@@ -1467,10 +1467,11 @@
             </div>
             <div :class="!enableCodexVideoReadBridge && 'pointer-events-none opacity-50'">
               <p class="mb-2 text-xs text-gray-500 dark:text-gray-400">
-                {{ t('admin.accounts.openai.codexVideoReadBridgeDesc') }}
+                {{ t(allOpenAIAPIKey ? 'admin.accounts.openai.codexVideoReadBridgeApiKeyDesc' : 'admin.accounts.openai.codexVideoReadBridgeDesc') }}
               </p>
               <Select
                 v-model="codexVideoReadBridgeMode"
+                :disabled="!enableCodexVideoReadBridge"
                 data-testid="bulk-codex-video-read-bridge-select"
                 :options="codexVideoReadBridgeModeOptions"
                 aria-labelledby="bulk-edit-codex-video-read-bridge-label"
@@ -1789,13 +1790,14 @@ const targetPreviewCount = computed(() => targetMode.value === 'filtered'
   ? props.target?.previewCount ?? 0 : targetAccountIds.value.length)
 const targetSelectedPlatforms = computed(() => props.target?.selectedPlatforms ?? props.selectedPlatforms)
 const targetSelectedTypes = computed(() => props.target?.selectedTypes ?? props.selectedTypes)
-const allTargetsOllama = computed(() => {
+const verifiedTargetPlatforms = computed(() => {
   const platforms = targetSelectedPlatforms.value
-  // A deduplicated preview cannot prove that every target is an Ollama account.
+  // A deduplicated preview alone cannot prove which platforms are in the batch.
   const complete = props.target?.metadataComplete ??
     (targetMode.value === 'selected' && platforms.length === targetAccountIds.value.length)
-  return complete && targetPreviewCount.value > 0 && platforms.length > 0 && platforms.every(p => p === 'ollama_cloud')
+  return complete && targetPreviewCount.value > 0 && platforms.length > 0 ? platforms : null
 })
+const allTargetsOllama = computed(() => verifiedTargetPlatforms.value?.every(p => p === 'ollama_cloud'))
 // Grok 快捷端点仅在所选账号全部为 grok 平台时展示（其他平台不显示）
 const allTargetsGrok = computed(
   () =>
@@ -1854,6 +1856,15 @@ const allOpenAIAPIKey = computed(() => {
     targetSelectedPlatforms.value[0] === 'openai' &&
     targetSelectedTypes.value.length > 0 &&
     targetSelectedTypes.value.every(t => t === 'apikey')
+  )
+})
+
+const allOpenAIVideoReadCapable = computed(() => {
+  return (
+    targetSelectedPlatforms.value.length === 1 &&
+    targetSelectedPlatforms.value[0] === 'openai' &&
+    targetSelectedTypes.value.length > 0 &&
+    targetSelectedTypes.value.every(t => t === 'oauth' || t === 'apikey')
   )
 })
 
@@ -2020,11 +2031,28 @@ watch(bulkCompression, () => { compression.value = undefined })
 type CodexVideoReadBridgeMode = 'inherit' | 'enabled' | 'disabled'
 const enableCodexVideoReadBridge = ref(false)
 const codexVideoReadBridgeMode = ref<CodexVideoReadBridgeMode>('inherit')
-const codexVideoReadBridgeModeOptions = computed(() => [
-  { value: 'inherit' as CodexVideoReadBridgeMode, label: t('admin.accounts.openai.codexVideoReadBridgeInherit') },
-  { value: 'enabled' as CodexVideoReadBridgeMode, label: t('admin.accounts.openai.codexVideoReadBridgeEnabled') },
-  { value: 'disabled' as CodexVideoReadBridgeMode, label: t('admin.accounts.openai.codexVideoReadBridgeDisabled') },
-])
+const codexVideoReadBridgeModeOptions = computed(() => {
+  if (allOpenAIAPIKey.value) {
+    return [
+      { value: 'disabled' as CodexVideoReadBridgeMode, label: t('admin.accounts.openai.codexVideoReadBridgeDisabled') },
+      { value: 'enabled' as CodexVideoReadBridgeMode, label: t('admin.accounts.openai.codexVideoReadBridgeEnabled') },
+    ]
+  }
+  return [
+    { value: 'inherit' as CodexVideoReadBridgeMode, label: t('admin.accounts.openai.codexVideoReadBridgeInherit') },
+    { value: 'enabled' as CodexVideoReadBridgeMode, label: t('admin.accounts.openai.codexVideoReadBridgeEnabled') },
+    { value: 'disabled' as CodexVideoReadBridgeMode, label: t('admin.accounts.openai.codexVideoReadBridgeDisabled') },
+  ]
+})
+watch(
+  allOpenAIAPIKey,
+  (isAPIKeyOnly) => {
+    if (isAPIKeyOnly && codexVideoReadBridgeMode.value === 'inherit') {
+      codexVideoReadBridgeMode.value = 'disabled'
+    }
+  },
+  { immediate: true }
+)
 const enableCodexFingerprintMode = ref(false)
 const codexFingerprintMode = ref<CodexFingerprintMode>('off')
 const codexFingerprintConvergence = ref<boolean>()
@@ -2049,7 +2077,8 @@ const changes = computed(() => ({
     enableUpstreamBillingAutoProbe.value, enableBalanceAlert.value && allBillingProbeCapable.value,
     enableRpmLimit.value, userMsgQueueMode.value !== null),
   proxy: countSelected(enableProxy.value, enableHeaderOverride.value, !!bulkCompression.value && compression.value !== undefined),
-  tools: countSelected(enableOpenAIFlattenNamespaces.value, enableCodexVideoReadBridge.value && allOpenAIOAuthOnly.value),
+  tools: countSelected(enableOpenAIFlattenNamespaces.value && allOpenAIOAuthOnly.value,
+    enableCodexVideoReadBridge.value && allOpenAIVideoReadCapable.value),
   images: Number(enableOpenAIImageSizeTiers.value && allOpenAIPassthroughCapable.value),
   environment: Object.keys(environmentPatch.value).length + Number(enableCodexFingerprintMode.value && canEditCodexStrategy.value),
   groups: Number(enableGroups.value)
@@ -2420,7 +2449,7 @@ const buildUpdatePayload = (): Record<string, unknown> | null => {
       credentials.model_mapping = modelMapping ?? {}
       credentialsChanged = true
     }
-    if (allTargetsOllama.value) {
+    if (verifiedTargetPlatforms.value?.every(p => p === 'ollama_cloud' || p === 'typesafe')) {
       ensureExtra().allowed_models = null
     }
   }
@@ -2484,11 +2513,13 @@ const buildUpdatePayload = (): Record<string, unknown> | null => {
     extra.codex_cli_only_allow_app_server = codexCLIOnlyAppServerEnabled.value
   }
 
-  if (enableCodexVideoReadBridge.value && allOpenAIOAuthOnly.value) {
+  if (enableCodexVideoReadBridge.value && allOpenAIVideoReadCapable.value) {
     const extra = ensureExtra()
-    // 批量更新走 JSONB 合并：inherit 时显式写 null 清除账号级覆盖并回退到渠道/全局策略。
+    // 批量更新走 JSONB 合并：inherit（或 API Key 关闭）时显式写 null 清除账号级覆盖。
     extra.codex_video_read_bridge_enabled = null
-    if (codexVideoReadBridgeMode.value === 'enabled') {
+    if (allOpenAIAPIKey.value) {
+      extra.codex_video_read_bridge = codexVideoReadBridgeMode.value === 'enabled' ? true : null
+    } else if (codexVideoReadBridgeMode.value === 'enabled') {
       extra.codex_video_read_bridge = true
     } else if (codexVideoReadBridgeMode.value === 'disabled') {
       extra.codex_video_read_bridge = false
@@ -2762,7 +2793,7 @@ watch(
       enableCodexCLIOnly.value = false
       enableCodexCLIOnlyAppServer.value = false
       enableCodexVideoReadBridge.value = false
-      codexVideoReadBridgeMode.value = 'inherit'
+      codexVideoReadBridgeMode.value = allOpenAIAPIKey.value ? 'disabled' : 'inherit'
       enableCodexFingerprintMode.value = false
       environment.value = {}
       codexFingerprintConvergence.value = undefined

@@ -4,6 +4,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"strings"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
@@ -24,7 +25,7 @@ func ResponsesToAnthropicRequestWithPrefix(req *ResponsesRequest, prefix *Claude
 	isSonnet55 := claude.IsSonnet55(req.Model)
 	isHaiku55 := claude.IsHaiku55(req.Model)
 	isFableOrMythos52 := claude.IsFable52(req.Model) || claude.IsMythos52(req.Model)
-	isAdaptiveModel := isOpus55 || isSonnet55 || isHaiku55 || isFableOrMythos52
+	isAdaptiveModel := claude.PreservesThinkingSignatures(req.Model)
 	tools := convertResponsesToAnthropicTools(req.Tools)
 	if prefix != nil {
 		prefix.prepare(req, tools)
@@ -57,10 +58,10 @@ func ResponsesToAnthropicRequestWithPrefix(req *ResponsesRequest, prefix *Claude
 	}
 	if out.MaxTokens == 0 {
 		// Anthropic requires max_tokens. Keep the legacy fallback for unknown
-		// and third-party models. Claude 5.5 uses the same 128K budget as the
+		// and third-party models. Claude 5.5/5.6 uses the same 128K budget as the
 		// native Claude path, including thinking as well as visible output.
 		out.MaxTokens = 8192
-		if isOpus55 || isSonnet55 {
+		if isOpus55 || isSonnet55 || claude.Claude56ModelID(req.Model) != "" {
 			out.MaxTokens = 128000
 		}
 	}
@@ -74,14 +75,17 @@ func ResponsesToAnthropicRequestWithPrefix(req *ResponsesRequest, prefix *Claude
 		out.ToolChoice = tc
 	}
 
-	// The 5.5 models and Fable/Mythos 5.2 reject manual thinking.
-	// Fable/Mythos 5.2 and Opus/Sonnet 5.5 additionally reject
+	// Claude 5.5/5.6 and Fable/Mythos 5.2 reject manual thinking.
+	// Fable/Mythos 5.2 and Opus/Sonnet 5.5/5.6 additionally reject
 	// forced tool use; Haiku 5.5 accepts it (starts with the tool call, no thinking
 	// block). Sonnet 5.5 supports between_tools to disable up-front thinking;
 	// Haiku 5.5 uses disabled (at high effort or below) instead.
 	// Resolve the upstream model before conversion: client aliases need not
 	// identify a Claude model.
 	if isAdaptiveModel {
+		if claude.Claude56ModelID(req.Model) != "" && (req.Temperature != nil || req.TopP != nil) {
+			return nil, fmt.Errorf("%s does not support temperature or top_p; omit both", req.Model)
+		}
 		var choice struct {
 			Type string `json:"type"`
 		}
@@ -268,20 +272,35 @@ func convertResponsesInputWithPrefix(instructions string, inputRaw json.RawMessa
 	if prefix != nil {
 		prefix.plan(items)
 	}
+	// Without a cache prefix plan, keep mid-turn instructions in place so
+	// the top-level system remains stable across turns.
+	seenModelOutput := false
 	for i, item := range items {
 		if prefix != nil {
 			messages = prefix.insert(messages, i)
 		}
 		before := len(messages)
+		if item.Role == "assistant" || item.Type == "function_call" || item.Type == "reasoning" {
+			seenModelOutput = true
+		}
 		switch {
 		case item.Role == "system" || item.Role == "developer":
 			if prefix != nil {
 				continue
 			}
 			text := extractTextFromContent(item.Content)
-			if text != "" {
-				systemParts = append(systemParts, text)
+			if text == "" {
+				continue
 			}
+			if !seenModelOutput {
+				systemParts = append(systemParts, text)
+				continue
+			}
+			content, _ := json.Marshal("<system-reminder>\n" + text + "\n</system-reminder>")
+			messages = append(messages, AnthropicMessage{
+				Role:    "user",
+				Content: content,
+			})
 
 		case item.Type == "function_call":
 			// function_call → assistant message with tool_use block
@@ -448,7 +467,7 @@ func responsesFunctionOutputToAnthropicContent(item ResponsesInputItem) json.Raw
 					blocks = append(blocks, AnthropicContentBlock{Type: "text", Text: part.Text})
 				}
 			case "input_image":
-				if source := dataURIToAnthropicImageSource(part.ImageURL); source != nil {
+				if source := responsesImageSource(part.ImageURL); source != nil {
 					blocks = append(blocks, AnthropicContentBlock{Type: "image", Source: source})
 				}
 			}
@@ -664,7 +683,7 @@ func convertResponsesUserToAnthropicContent(raw json.RawMessage) (json.RawMessag
 				})
 			}
 		case "input_image":
-			src := dataURIToAnthropicImageSource(p.ImageURL)
+			src := responsesImageSource(p.ImageURL)
 			if src != nil {
 				blocks = append(blocks, AnthropicContentBlock{
 					Type:   "image",
@@ -740,6 +759,20 @@ func fromResponsesCallIDToAnthropic(id string) string {
 		return "toolu_" + id
 	}
 	return id
+}
+
+// responsesImageSource preserves remote images as references. The gateway
+// never downloads them. Document parts still use the data-only converter.
+func responsesImageSource(raw string) *AnthropicImageSource {
+	raw = strings.TrimSpace(raw)
+	if strings.HasPrefix(raw, "data:") {
+		return dataURIToAnthropicImageSource(raw)
+	}
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Hostname() == "" || u.User != nil {
+		return nil
+	}
+	return &AnthropicImageSource{Type: "url", URL: raw}
 }
 
 // dataURIToAnthropicImageSource parses a data URI into an AnthropicImageSource.
