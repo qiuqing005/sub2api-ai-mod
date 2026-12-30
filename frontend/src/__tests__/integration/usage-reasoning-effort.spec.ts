@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils'
 import { defineComponent } from 'vue'
 
+import { extensionValues } from '@/composables/useAdminExtensions'
 import UserUsageView from '@/views/user/UsageView.vue'
 import AdminUsageView from '@/views/admin/UsageView.vue'
 
@@ -123,7 +124,11 @@ vi.mock('@/api/admin/ops', () => ({
 vi.mock('@/stores/auth', () => ({ useAuthStore: () => ({ user: { id: 27, role: 'admin' }, isAdmin: true }) }))
 vi.mock('@/stores/adminSettings', () => ({ useAdminSettingsStore: () => ({ opsMonitoringEnabled: false }) }))
 vi.mock('@/api/client', () => ({
-  apiClient: { get: vi.fn().mockResolvedValue({ data: { items: [] } }) },
+  apiClient: {
+    get: vi.fn(async (url: string) => ({
+      data: url === '/admin/settings/extensions' ? extensionValues({}, false) : { items: [] },
+    })),
+  },
 }))
 
 vi.mock('@/stores/app', () => ({
@@ -229,8 +234,8 @@ function reasoningCellText(wrapper: ReturnType<typeof mount>): string {
 
 enableAutoUnmount(afterEach)
 
-function modelCellText(wrapper: ReturnType<typeof mount>): string {
-  const cell = wrapper.findAll('td').find(td => td.text().includes('gpt-5.4'))
+function modelCellText(wrapper: ReturnType<typeof mount>, model = 'gpt-5.4'): string {
+  const cell = wrapper.findAll('td').find(td => td.text().includes(model))
   expect(cell).toBeDefined()
   return cell!.text()
 }
@@ -337,5 +342,43 @@ describe('usage reasoning effort page display', () => {
     expect(cell).toContain('gpt-5.4-(high)')
     expect(cell.match(/high/gi)).toHaveLength(1)
     expect(cell).not.toContain('↳')
+  })
+
+  it('displays Persistent reasoning effort and downgraded Persistent mapping', async () => {
+    userQuery.mockResolvedValue({
+      items: [{ ...userMappedLog, request_id: 'req-user-persistent', model: 'gpt-6.3-astra', reasoning_effort: 'persistent' }],
+      total: 1,
+      pages: 1,
+    })
+    const userWrapper = mount(UserUsageView, {
+      global: { stubs: sharedPageStubs },
+    })
+    await flushPromises()
+    expect(reasoningCellText(userWrapper)).toBe('Persistent')
+
+    adminList.mockResolvedValue({
+      items: [{ ...adminMappedLog, request_id: 'req-admin-persistent-capped', model: 'gpt-6.3-astra', reasoning_effort: 'persistent', upstream_reasoning_effort: 'high' }],
+      total: 1,
+      pages: 1,
+    })
+    const adminWrapper = mount(AdminUsageView, {
+      global: {
+        stubs: {
+          ...sharedPageStubs,
+          UsageFilters: adminFiltersStub,
+          UsageExportProgress: true,
+          UsageCleanupDialog: true,
+          UserBalanceHistoryModal: true,
+          UserTokenRanking: true,
+          OpsErrorLogTable: true,
+          OpsErrorDetailModal: true,
+        },
+      },
+    })
+    await flushPromises()
+    const adminCell = modelCellText(adminWrapper, 'gpt-6.3-astra')
+    expect(adminCell).toContain('gpt-6.3-astra-(persistent)')
+    expect(adminCell).toContain('High')
+    expect(adminCell).toContain('↳')
   })
 })

@@ -60,6 +60,13 @@ func TestParseOpenAIResponsesIngressFields(t *testing.T) {
 	dupParent := parseOpenAIResponsesIngressFields([]byte(`{"model":"gpt-6.2-astra","reasoning":{},"reasoning":{"effort":"xhigh"},"output_config":null,"output_config":{"effort":"low"}}`))
 	require.Equal(t, "xhigh", dupParent.ReasoningEffort)
 	require.Equal(t, "low", dupParent.OutputConfigEffort)
+
+	persistent := parseOpenAIResponsesIngressFields([]byte(`{"reasoning":{"experimental":{"persistent":null}},"reasoning":{"experimental":{"persistent":{}}}}`))
+	require.True(t, persistent.HasExperimentalPersistent)
+	escapedMarker := parseOpenAIResponsesIngressFields([]byte(`{"reasoning":{"experimental":{"\u0070ersistent":{}}}}`))
+	require.True(t, escapedMarker.HasExperimentalPersistent)
+	nonObject := parseOpenAIResponsesIngressFields([]byte(`{"reasoning":{"experimental":{"persistent":true}}}`))
+	require.False(t, nonObject.HasExperimentalPersistent)
 }
 
 func TestRequestMaxOutputTokensSinglePassPriority(t *testing.T) {

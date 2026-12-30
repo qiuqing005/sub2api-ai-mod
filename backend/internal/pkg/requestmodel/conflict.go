@@ -101,9 +101,10 @@ const conflictLinearScanLimit = 32
 var conflictHashSeed = maphash.MakeSeed()
 
 type scanFrame struct {
-	object  bool
-	fold    bool // 是否按大小写折叠比较本对象的成员名
-	wantKey bool // object：下一个字符串是成员名
+	topLevelMetadata bool
+	object           bool
+	fold             bool // 是否按大小写折叠比较本对象的成员名
+	wantKey          bool // object：下一个字符串是成员名
 	// 当前成员名在请求体中的原始范围（不含引号），用于路径与自由键判定。
 	keyStart, keyEnd int
 	keyEscaped       bool
@@ -176,20 +177,25 @@ func scanDuplicateMember(body []byte) (string, bool) {
 
 func (s *duplicateScanner) push(object bool) {
 	fold := true
+	topLevelMetadata := false
 	if n := len(s.stack); n > 0 {
 		parent := &s.stack[n-1]
 		fold = parent.fold
 		if fold && parent.object {
 			name := memberNameForLookup(&s.names, s.body[parent.keyStart:parent.keyEnd], parent.keyEscaped, true)
 			fold = !isFreeformMember(name, n > 1)
+			topLevelMetadata = n == 1 && object && string(name) == "metadata"
 		}
 	}
-	s.stack = append(s.stack, scanFrame{object: object, fold: fold, wantKey: object, hashStart: len(s.hashes)})
+	s.stack = append(s.stack, scanFrame{object: object, fold: fold, topLevelMetadata: topLevelMetadata, wantKey: object, hashStart: len(s.hashes)})
 }
 
 // repeated 登记 top 的当前成员名，返回它是否与本对象中更早的成员重名。
 func (s *duplicateScanner) repeated(top *scanFrame) bool {
-	name := memberNameForLookup(&s.runes, s.body[top.keyStart:top.keyEnd], top.keyEscaped, top.fold)
+	name := memberNameForLookup(&s.runes, s.body[top.keyStart:top.keyEnd], top.keyEscaped, top.fold && !top.topLevelMetadata)
+	if top.topLevelMetadata && bytes.EqualFold(name, []byte("user_id")) {
+		name = []byte("user_id")
+	}
 	sum := maphash.Bytes(conflictHashSeed, name)
 
 	if top.seen != nil {
@@ -238,9 +244,8 @@ func (s *duplicateScanner) path() string {
 // 参数、提示词模板变量、MCP 请求头、标签。这些子树内的成员名只做精确比较（成员名
 // 解码后不区分大小写地匹配本表）。它们都不在网关计费/策略读取、也不被结构体绑定
 // 的字段路径上；input / response 只在非顶层时算（顶层 input 是 Responses 的输入
-// 列表，顶层 response 是 realtime response.create 的参数）。metadata 不在表内：
-// Antigravity 把 metadata.user_id 绑定到结构体（大小写不敏感），而网关的粘性会话
-// 用 gjson 读它。
+// 列表，顶层 response 是 realtime response.create 的参数）。顶层 metadata 单独处理，自定义成员区分大小写，
+// user_id 仍折叠比较，以匹配 Antigravity 的结构体绑定。
 // The input has already been decoded and folded by memberNameForLookup.
 func isFreeformMember(name []byte, nested bool) bool {
 	switch string(name) {
@@ -399,22 +404,30 @@ func foldRune(r rune) rune {
 // name=，同一 part 会被读成两个不同的字段。filename* 是非 ASCII 文件名的合法写法，
 // 不在此列。
 func hasExtendedNameParam(disposition string) bool {
-	lower := strings.ToLower(disposition)
-	for i := 0; ; {
-		idx := strings.Index(lower[i:], "name*")
-		if idx < 0 {
-			return false
+	inQuotes := false
+	for i := 0; i < len(disposition); i++ {
+		switch disposition[i] {
+		case '\\':
+			if inQuotes {
+				i++
+			}
+		case '"':
+			inQuotes = !inQuotes
+		default:
+			if inQuotes || i+len("name*") > len(disposition) {
+				continue
+			}
+			if !strings.EqualFold(disposition[i:i+len("name*")], "name*") {
+				continue
+			}
+			// Match the whitespace rules of mime.ParseMediaType.
+			prefix := strings.TrimRightFunc(disposition[:i], unicode.IsSpace)
+			if prefix == "" || prefix[len(prefix)-1] == ';' {
+				return true
+			}
 		}
-		idx += i
-		start := idx
-		for start > 0 && (lower[start-1] == ' ' || lower[start-1] == '\t') {
-			start--
-		}
-		if start == 0 || lower[start-1] == ';' {
-			return true
-		}
-		i = idx + len("name*")
 	}
+	return false
 }
 
 // isRepeatableMultipartField 报告表单字段是否按列表语义合法重复：以 [] 结尾的

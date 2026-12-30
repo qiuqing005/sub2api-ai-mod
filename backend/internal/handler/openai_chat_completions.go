@@ -87,7 +87,7 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", "Model is not supported by this OpenAI-compatible endpoint for composite groups")
 		return
 	}
-	if cappedBody, changed, err := applyOpenAIReasoningEffortPolicyForRequest(c, apiKey, body); err != nil {
+	if cappedBody, changed, err := applyOpenAIChatCompletionsReasoningEffortPolicyForRequest(c, apiKey, body); err != nil {
 		respondOpenAIReasoningEffortPolicyError(c, err, h.errorResponse)
 		return
 	} else if changed {
@@ -351,6 +351,7 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 			if isPoolAttempt {
 				forwardCtx = attemptPolicy.AttemptCtx
 			}
+			forwardCtx = compositePoolReasoningEffortContext(forwardCtx, c, apiKey, account, body, false)
 			return h.gatewayService.ForwardAsChatCompletions(forwardCtx, c, account, forwardBody, promptCacheKey, "")
 		}()
 		var cyberBlockBodyChat []byte
@@ -362,7 +363,11 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 		}
 		h.recordCyberPolicyIfMarked(c, apiKey, account, subscription, reqModel, err != nil && result == nil, cyberBlockBodyChat, clientRequestedUsageFields(c, attemptPolicy.Mapping, reqModel, ""), service.HashUsageRequestPayload(body))
 		if service.GetOpsCyberPolicy(c) == nil && service.GetOpsOpenAISafety(c) != nil {
-			h.recordOpenAISafetyIfMarked(c, apiKey, account, reqModel, body)
+			if isUpstreamFailoverError(err) {
+				service.ClearOpsOpenAISafety(c)
+			} else {
+				h.recordOpenAISafetyIfMarked(c, apiKey, account, reqModel, body)
+			}
 		}
 
 		forwardDurationMs := time.Since(forwardStart).Milliseconds()
@@ -447,6 +452,7 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 						h.handleFailoverExhausted(c, failoverErr, true)
 						return
 					}
+					// 仅写出过心跳时仍可换号，但响应头已按 SSE 提交，后续错误须走流内错误。
 					if c.Writer.Written() {
 						streamStarted = true
 					}
@@ -472,10 +478,8 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 								zap.Duration("retry_budget_remaining", sameAccountRetryBudgetRemaining(failoverErr)),
 							}, failoverErr)
 							reqLog.Warn("openai_chat_completions.pool_mode_same_account_retry", retryFields...)
-							select {
-							case <-c.Request.Context().Done():
+							if !sleepWithOpsMetrics(c, c.Request.Context(), retryDelay) {
 								return
-							case <-time.After(retryDelay):
 							}
 							continue
 						}
@@ -488,7 +492,8 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 						return
 					}
 					switchCount++
-					if h.gatewayService.ShouldStopOpenAIOAuth429Failover(account, failoverErr.StatusCode, switchCount, &oauth429FailoverState) {
+					service.RecordOpsFailoverSwitch(c)
+					if h.gatewayService.ShouldStopOpenAIOAuth429Failover(account, failoverErr, switchCount, &oauth429FailoverState) {
 						h.handleFailoverExhausted(c, failoverErr, streamStarted)
 						return
 					}

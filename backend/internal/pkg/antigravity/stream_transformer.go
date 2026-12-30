@@ -38,8 +38,9 @@ type StreamingProcessor struct {
 	// dropTextSignatures 见 ResponseTransformOptions.DropTextSignatures。
 	dropTextSignatures bool
 
-	output     GeminiOutput
-	hasContent bool
+	output        GeminiOutput
+	overrideUsage *ClaudeUsage
+	hasContent    bool
 
 	promptBlocked bool
 	pendingFinish string
@@ -180,7 +181,7 @@ func (p *StreamingProcessor) ProcessLine(line string) []byte {
 // 若整个流未收到任何可解析的上游数据（messageStartSent == false），
 // 则不补发任何结束事件，防止客户端收到没有 message_start 的残缺流。
 func (p *StreamingProcessor) Finish() ([]byte, *ClaudeUsage) {
-	usage := p.output.ClaudeUsage()
+	usage := p.currentUsage()
 
 	if !p.messageStartSent {
 		return nil, &usage
@@ -215,7 +216,7 @@ func (p *StreamingProcessor) emitMessageStart(v1Resp *V1InternalResponse) []byte
 		return nil
 	}
 
-	usage := p.output.ClaudeUsage()
+	usage := p.currentUsage()
 
 	responseID := v1Resp.ResponseID
 	if responseID == "" {
@@ -568,7 +569,7 @@ func (p *StreamingProcessor) emitFinish(finishReason string) []byte {
 		stopReason = "refusal"
 	}
 
-	usage := p.output.ClaudeUsage()
+	usage := p.currentUsage()
 
 	var usageValue any = usage
 	if p.usageMapHook != nil {
@@ -597,6 +598,19 @@ func (p *StreamingProcessor) emitFinish(finishReason string) []byte {
 	}
 
 	return result.Bytes()
+}
+
+// OverrideUsage sets authoritative cumulative usage counters before Finish()
+// serializes the terminal message_delta event.
+func (p *StreamingProcessor) OverrideUsage(u ClaudeUsage) {
+	p.overrideUsage = &u
+}
+
+func (p *StreamingProcessor) currentUsage() ClaudeUsage {
+	if p.overrideUsage != nil {
+		return *p.overrideUsage
+	}
+	return p.output.ClaudeUsage()
 }
 
 // formatSSE 格式化 SSE 事件

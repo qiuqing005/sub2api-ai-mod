@@ -1,5 +1,6 @@
 import { computed, nextTick, type Ref } from 'vue'
 import { allModels, getModelsByPlatform, getPresetMappingsByPlatform } from '@/composables/useModelWhitelist'
+import type { NumericInputValue } from '@/utils/numberInput'
 
 type Mapping = { from: string; to: string }
 type Bridge = 'inherit' | 'enabled' | 'disabled'
@@ -98,9 +99,9 @@ interface TemplateEditor {
   mappings: Ref<Mapping[]>
   antigravity?: Ref<Mapping[]>
   proxy_id: Ref<number | null>
-  concurrency: Ref<number>
-  load_factor: Ref<number | null>
-  priority: Ref<number>
+  concurrency: Ref<NumericInputValue>
+  load_factor: Ref<NumericInputValue>
+  priority: Ref<NumericInputValue>
   flatten: Ref<boolean>
   video: Ref<Bridge>
   enabled?: Record<TemplateKey, Ref<boolean>>

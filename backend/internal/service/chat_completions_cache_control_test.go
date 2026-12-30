@@ -122,6 +122,19 @@ func TestForwardAsChatCompletions_TopLevelAutoCache(t *testing.T) {
 	})
 }
 
+func TestChatCacheOptOutPreservesRequestValidation(t *testing.T) {
+	const raw = `{"model":"claude-opus-5-5","cache_control": false, "messages":[{"role":"user","content":[{"type":"input_audio"}],"content":"hidden"}]}`
+	body := []byte(raw)
+	var req apicompat.ChatCompletionsRequest
+	require.NoError(t, decodeAnthropicChatRequest(body, &req))
+	require.Equal(t, raw, string(body))
+	require.Nil(t, req.CacheControl)
+	_, err := apicompat.ChatCompletionsToResponses(&req)
+	require.ErrorIs(t, err, apicompat.ErrUnsupportedInputAudio)
+
+	require.Error(t, decodeAnthropicChatRequest([]byte(`{"cache_control":true}`), &req))
+}
+
 func TestApplyChatCompletionsAnthropicAutoCache_AccountAndModelGuard(t *testing.T) {
 	chatBody := []byte(`{"model":"claude-opus-5-5","messages":[{"role":"user","content":"hi"}]}`)
 

@@ -1,5 +1,20 @@
 import { describe, expect, it } from 'vitest'
-import { buildAccountUsageRefreshKey, buildGrokUsageRefreshKey, buildOpenAIUsageRefreshKey, isOpenAICodexUsageAccount } from '../accountUsageRefresh'
+import { buildAccountUsageRefreshKey, buildGrokUsageRefreshKey, buildOpenAIUsageRefreshKey, canCacheUsage, isOpenAICodexUsageAccount } from '../accountUsageRefresh'
+
+describe('canCacheUsage', () => {
+  const observed = {
+    updated_at: '2026-12-24T10:00:00Z',
+    five_hour: { utilization: 0, resets_at: null, remaining_seconds: 0 },
+    seven_day: null,
+    seven_day_sonnet: null
+  }
+
+  it('accepts a measured zero but rejects both kinds of partial Codex response', () => {
+    expect(canCacheUsage(observed)).toBe(true)
+    expect(canCacheUsage({ ...observed, window_stats_unavailable: true })).toBe(false)
+    expect(canCacheUsage({ ...observed, error_code: 'quota_refresh_failed' })).toBe(false)
+  })
+})
 
 describe('buildAccountUsageRefreshKey', () => {
   it.each(['oauth', 'setup-token'])('tracks every Claude %s passive snapshot input', (type) => {

@@ -7,12 +7,82 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
 )
+
+func TestGetOpenAIUsage_RepeatClickWaitsForWarmCacheRefresh(t *testing.T) {
+	account := &Account{ID: 9708, Platform: PlatformOpenAI, Type: AccountTypeOAuth,
+		Credentials: map[string]any{"access_token": "local-token", "chatgpt_account_id": "quota-repeat"}}
+	repo := &sparkShadowUsageTestRepo{accounts: map[int64]*Account{account.ID: account}}
+	started, release := make(chan struct{}), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch calls.Add(1) {
+		case 1:
+			_, _ = w.Write([]byte(`{"rate_limit":{"primary_window":{"used_percent":12,"limit_window_seconds":18000,"reset_after_seconds":3600}}}`))
+		case 2:
+			close(started)
+			<-release
+			_, _ = w.Write([]byte(`{"rate_limit":{"primary_window":{"used_percent":89,"limit_window_seconds":18000,"reset_after_seconds":3600}}}`))
+		default:
+			http.Error(w, "duplicate upstream request", http.StatusTooManyRequests)
+		}
+	}))
+	defer server.Close()
+	defer unblock()
+	svc := &AccountUsageService{cache: NewUsageCache(), accountRepo: repo,
+		openAIQuotaService: NewOpenAIQuotaService(repo, nil, NewOpenAITokenProvider(repo, nil, nil), newQuotaRedirectingFactory(server), nil)}
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	warm, err := svc.getOpenAIUsage(ctx, account, false)
+	require.NoError(t, err)
+	require.NotNil(t, warm.FiveHour)
+	require.Equal(t, 12., warm.FiveHour.Utilization)
+	results := make(chan *UsageInfo, 2)
+	click := func() {
+		usage, err := svc.getOpenAIUsage(ctx, account, true)
+		if err != nil {
+			t.Error(err)
+		}
+		results <- usage
+	}
+	go click()
+	select {
+	case <-started:
+	case <-ctx.Done():
+		t.Fatal("manual refresh did not reach upstream")
+	}
+	go click()
+	select {
+	case <-results:
+		t.Fatal("a repeat click returned stale data while the refresh was in flight")
+	case <-time.After(60 * time.Millisecond):
+	}
+	unblock()
+	var refreshedAt time.Time
+	for range 2 {
+		got := <-results
+		require.NotNil(t, got)
+		require.Empty(t, got.ErrorCode)
+		require.NotNil(t, got.FiveHour)
+		require.Equal(t, 89., got.FiveHour.Utilization)
+		require.NotNil(t, got.UpdatedAt)
+		refreshedAt = *got.UpdatedAt
+	}
+	beforeWrite := *account
+	beforeWrite.Extra = map[string]any{"codex_5h_used_percent": 12., "codex_usage_updated_at": refreshedAt.Format(time.RFC3339)}
+	cached, err := svc.getOpenAIUsage(ctx, &beforeWrite, true)
+	require.NoError(t, err)
+	require.Equal(t, 89., cached.FiveHour.Utilization)
+	require.EqualValues(t, 2, calls.Load())
+}
 
 func TestGetOpenAIUsage_OrdinaryOAuthUsesQuotaEndpoint(t *testing.T) {
 	window := &OpenAIQuotaUsage{RateLimit: &OpenAIRateLimit{
@@ -96,8 +166,89 @@ func TestGetOpenAIUsage_OrdinaryOAuthUsesQuotaEndpoint(t *testing.T) {
 	waitForPersistence()
 
 	failUsage.Store(true)
-	_, _ = svc.getOpenAIUsage(context.Background(), account, true)
+	// The list may still have a complete pre-click row while the async
+	// persistence is pending. It is not stale by the normal ten minute rule.
+	old := *account
+	old.Extra = buildCodexPrimaryWindowExtraUpdates(window, time.Now().Add(-time.Minute))
+	old.Extra["codex_5h_used_percent"] = 2.
+	cached, err := svc.getOpenAIUsage(context.Background(), &old, true)
+	require.NoError(t, err)
+	require.Equal(t, "passive", cached.Source)
+	require.Equal(t, float64(42), cached.FiveHour.Utilization)
+	require.Equal(t, int32(2), usageCalls.Load(), "repeat clicks reuse the successful forced probe")
+	waitForPersistence()
+	newer := *account
+	newer.Extra = buildCodexPrimaryWindowExtraUpdates(window, time.Now().Add(time.Second))
+	newer.Extra["codex_5h_used_percent"] = 51.
+	cached, err = svc.getOpenAIUsage(context.Background(), &newer, true)
+	require.NoError(t, err)
+	require.Equal(t, 51., cached.FiveHour.Utilization, "cached data must not overwrite newer headers")
+	svc.cache.openAIForceProbeCache.Store(account.ID, time.Now().Add(-openAIForceProbeCooldown))
+	failed, err := svc.getOpenAIUsage(context.Background(), account, true)
+	require.NoError(t, err)
+	require.Equal(t, errorCodeQuotaRefreshFailed, failed.ErrorCode)
 	require.Equal(t, int32(3), usageCalls.Load(), "quota failure must not fall back to inference")
+	failUsage.Store(false)
+	retry, err := svc.getOpenAIUsage(context.Background(), account, true)
+	require.NoError(t, err)
+	require.Equal(t, "active", retry.Source)
+	require.Equal(t, int32(4), usageCalls.Load(), "failed refresh must not block the next click")
+}
+
+func TestOpenAIQuotaResetDiscardsInFlightSnapshot(t *testing.T) {
+	account := &Account{ID: 9707, Platform: PlatformOpenAI, Type: AccountTypeOAuth,
+		Credentials: map[string]any{"access_token": "local-token", "chatgpt_account_id": "test-reset"}}
+	repo := &sparkShadowUsageTestRepo{accounts: map[int64]*Account{account.ID: account}}
+	var calls atomic.Int32
+	started, release := make(chan struct{}), make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/backend-api/wham/usage":
+			if calls.Add(1) == 1 {
+				close(started)
+				<-release
+				_, _ = w.Write([]byte(`{"rate_limit":{"primary_window":{"used_percent":98}}}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"rate_limit":{"primary_window":{"used_percent":2}}}`))
+		case manualResetCreditsPath:
+			_, _ = w.Write([]byte(`{"credits":[]}`))
+		case manualResetConsumePath:
+			_, _ = w.Write([]byte(`{"code":"ok","windows_reset":1}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	defer func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+	}()
+	quota := NewOpenAIQuotaService(repo, nil, NewOpenAITokenProvider(repo, nil, nil), newQuotaRedirectingFactory(server), nil)
+	first := make(chan error, 1)
+	go func() { _, err := quota.QueryUsageOnly(t.Context(), account.ID, false); first <- err }()
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("first request did not start")
+	}
+	_, err := quota.ResetCredit(t.Context(), account.ID)
+	require.NoError(t, err)
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	after, err := quota.QueryUsageOnly(ctx, account.ID, false)
+	require.NoError(t, err)
+	require.Equal(t, 2., after.RateLimit.PrimaryWindow.UsedPercent)
+	close(release)
+	require.Error(t, <-first)
+	cached, err := quota.QueryUsageOnly(t.Context(), account.ID, false)
+	require.NoError(t, err)
+	require.Equal(t, 2., cached.RateLimit.PrimaryWindow.UsedPercent)
+	require.EqualValues(t, 2, calls.Load())
 }
 
 // 额度改从 /wham/usage 取（真实 Codex 客户端读的就是这个接口），不再向 /responses

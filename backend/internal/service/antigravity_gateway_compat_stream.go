@@ -146,8 +146,7 @@ func newAntigravityCompatStreamSession(
 }
 
 func (s *antigravityCompatStreamSession) consume(line string) {
-	observeGeminiSSEUsage(&s.counters, line)
-	claudeEvents := s.processor.ProcessLine(strings.TrimRight(line, "\r\n"))
+	claudeEvents := processGeminiSSELine(s.processor, &s.counters, line)
 	if len(claudeEvents) == 0 {
 		return
 	}
@@ -230,6 +229,10 @@ func (s *antigravityCompatStreamSession) consumeClaudeData(eventType, payload st
 	}
 	if event.Type == "" {
 		event.Type = eventType
+	}
+	if s.counters.HasUsage && event.Type == "message_delta" && event.Usage != nil {
+		// Gemini's cumulative zero is a correction, omitted by Claude's JSON tag.
+		event.Usage.CacheReadInputTokensPresent = true
 	}
 	if event.Usage != nil {
 		mergeAnthropicUsage(s.usage, *event.Usage)

@@ -1,7 +1,6 @@
 package service
 
 import (
-	"bytes"
 	"encoding/json"
 	"strings"
 
@@ -9,22 +8,14 @@ import (
 	"github.com/tidwall/gjson"
 )
 
-// The wire format also accepts false as an explicit top-level opt-out.
-// Decode it before the typed object without changing the original body used
-// to distinguish an opt-out from an absent field.
+// Normalize only the opt-out for the typed decoder. Embedding the request
+// would promote its UnmarshalJSON method and bypass a shadow cache_control
+// field. Keep the original body for cache policy and run Chat's audio checks.
 func decodeAnthropicChatRequest(body []byte, req *apicompat.ChatCompletionsRequest) error {
-	wire := struct {
-		*apicompat.ChatCompletionsRequest
-		CacheControl json.RawMessage `json:"cache_control"`
-	}{ChatCompletionsRequest: req}
-	if err := json.Unmarshal(body, &wire); err != nil {
-		return err
+	if gjson.GetBytes(body, "cache_control").Raw == "false" {
+		body, _ = setJSONRawBytes(body, "cache_control", []byte("null"))
 	}
-	if len(wire.CacheControl) == 0 || bytes.Equal(wire.CacheControl, []byte("false")) {
-		req.CacheControl = nil
-		return nil
-	}
-	return json.Unmarshal(wire.CacheControl, &req.CacheControl)
+	return json.Unmarshal(body, req)
 }
 
 // isClaudeAnthropicModel reports whether the resolved upstream model is a

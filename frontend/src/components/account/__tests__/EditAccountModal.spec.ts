@@ -831,13 +831,44 @@ describe('EditAccountModal', () => {
 
   it('allows saving environment settings with an unchanged legacy priority of zero', async () => {
     const account = { ...buildOpenAIOAuthParentAccount(), platform: 'gemini', priority: 0 }
+    updateAccountMock.mockReset().mockResolvedValue(account)
+    checkMixedChannelRiskMock.mockReset().mockResolvedValue({ has_risk: false })
     const wrapper = mountModal(account)
     await flushPromises()
     const priority = wrapper.get<HTMLInputElement>('[data-tour="account-form-priority"]')
+    await priority.trigger('blur')
     expect(priority.element.value).toBe('0')
     expect(priority.element.checkValidity()).toBe(true)
     await priority.setValue('-1')
     expect(priority.element.checkValidity()).toBe(false)
+    await priority.setValue('0')
+    await wrapper.get('#edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+    expect(updateAccountMock.mock.calls[0][1].priority).toBe(0)
+    wrapper.unmount()
+  })
+
+  it('resolves cleared scheduling fields on submit while keeping an explicit zero rate', async () => {
+    const account = { ...buildOpenAIOAuthParentAccount(), concurrency: 8, load_factor: 4, priority: 3 }
+    updateAccountMock.mockReset().mockResolvedValue(account)
+    checkMixedChannelRiskMock.mockReset().mockResolvedValue({ has_risk: false })
+    const wrapper = mountModal(account)
+    const schedule = wrapper.get('[data-account-section="scheduling"]')
+    const [concurrency, loadFactor] = schedule.findAll<HTMLInputElement>('input[inputmode="numeric"]')
+    const priority = schedule.get<HTMLInputElement>('[data-tour="account-form-priority"]')
+    expect(loadFactor.attributes('placeholder')).toBe('8')
+    for (const field of [concurrency, loadFactor, priority]) {
+      await field.setValue('')
+      await field.trigger('blur')
+      expect(field.element.value).toBe('')
+      expect(field.attributes('placeholder')).toBe('1')
+    }
+    await schedule.get('[data-testid="account-rate-multiplier"]').setValue('0')
+    await wrapper.get('#edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+    expect(updateAccountMock.mock.calls[0][1]).toMatchObject({
+      concurrency: 1, load_factor: 0, priority: 1, rate_multiplier: 0
+    })
     wrapper.unmount()
   })
 

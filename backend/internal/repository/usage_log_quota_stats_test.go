@@ -36,9 +36,13 @@ func TestQuotaWindowStatsParameterizedBatch(t *testing.T) {
 	require.NoError(t, err)
 	defer db.Close()
 	now := time.Now().UTC()
-	windows := []service.QuotaStatsWindow{{Key: "weekly", StartAt: now.Add(-24 * time.Hour), EndAt: now, Models: []string{"model'quoted"}}}
-	mock.ExpectQuery(`(?s)WITH windows AS.*jsonb_to_recordset\(\$2::jsonb\).*u.account_id = ANY\(\$1\).*u.created_at >= w.start_at AND u.created_at <= w.end_at.*NULLIF\(u.upstream_model, ''\).*GROUP BY w.key`).
-		WithArgs("{7,8}", quotaStatsJSONArg{windows}).
+	windows := []service.QuotaStatsWindow{
+		{Key: "sample", StartAt: now.Add(-time.Hour), EndAt: now.Add(-time.Minute)},
+		{Key: "weekly", StartAt: now.Add(-7 * 24 * time.Hour), EndAt: now.Add(-time.Minute), Models: []string{"model'quoted"}},
+		{Key: "live", StartAt: now.Add(-time.Hour), EndAt: now},
+	}
+	mock.ExpectQuery(`(?s)WITH windows AS.*jsonb_to_recordset\(\$2::jsonb\).*u.account_id = ANY\(\$1\).*u.created_at >= \$3 AND u.created_at <= \$4.*u.created_at >= w.start_at AND u.created_at <= w.end_at.*NULLIF\(u.upstream_model, ''\).*GROUP BY w.key`).
+		WithArgs("{7,8}", quotaStatsJSONArg{windows}, windows[1].StartAt, now).
 		WillReturnRows(sqlmock.NewRows([]string{"key", "requests", "tokens", "cost", "standard_cost", "user_cost"}).AddRow("weekly", 10, 25000, 60.0, 30.0, 90.0))
 	repo := &usageLogRepository{sql: db}
 	stats, err := repo.GetQuotaWindowStats(context.Background(), []int64{7, 8}, windows)

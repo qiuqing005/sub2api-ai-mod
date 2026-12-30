@@ -1,7 +1,6 @@
 package apicompat
 
 import (
-	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"net/url"
@@ -30,7 +29,7 @@ func ResponsesToAnthropicRequestWithPrefix(req *ResponsesRequest, prefix *Claude
 	if prefix != nil {
 		prefix.prepare(req, tools)
 	}
-	system, messages, err := convertResponsesInputWithPrefix(req.Instructions, req.Input, isAdaptiveModel, prefix)
+	system, messages, err := convertResponsesInputWithPrefix(req.Instructions, req.Input, isAdaptiveModel, prefix, req.chatInputAudio)
 	if err != nil {
 		return nil, err
 	}
@@ -83,9 +82,6 @@ func ResponsesToAnthropicRequestWithPrefix(req *ResponsesRequest, prefix *Claude
 	// Resolve the upstream model before conversion: client aliases need not
 	// identify a Claude model.
 	if isAdaptiveModel {
-		if claude.Claude56ModelID(req.Model) != "" && (req.Temperature != nil || req.TopP != nil) {
-			return nil, fmt.Errorf("%s does not support temperature or top_p; omit both", req.Model)
-		}
 		var choice struct {
 			Type string `json:"type"`
 		}
@@ -109,7 +105,7 @@ func ResponsesToAnthropicRequestWithPrefix(req *ResponsesRequest, prefix *Claude
 				return nil, fmt.Errorf("claude-sonnet-5-5 does not support non-default top_p")
 			}
 		}
-		if isHaiku55 || isFableOrMythos52 {
+		if isHaiku55 || isFableOrMythos52 || claude.Claude56ModelID(req.Model) != "" {
 			if req.Temperature != nil && *req.Temperature != 1 {
 				return nil, fmt.Errorf("%s does not support non-default temperature", req.Model)
 			}
@@ -232,10 +228,10 @@ func mapResponsesEffortToAnthropic(effort string) string {
 // a Responses API instructions + input array. Returns the system as raw JSON
 // (for Anthropic's polymorphic system field) and a list of Anthropic messages.
 func convertResponsesInputToAnthropic(instructions string, inputRaw json.RawMessage, preserveThinking bool) (json.RawMessage, []AnthropicMessage, error) {
-	return convertResponsesInputWithPrefix(instructions, inputRaw, preserveThinking, nil)
+	return convertResponsesInputWithPrefix(instructions, inputRaw, preserveThinking, nil, nil)
 }
 
-func convertResponsesInputWithPrefix(instructions string, inputRaw json.RawMessage, preserveThinking bool, prefix *ClaudeCachePrefix) (json.RawMessage, []AnthropicMessage, error) {
+func convertResponsesInputWithPrefix(instructions string, inputRaw json.RawMessage, preserveThinking bool, prefix *ClaudeCachePrefix, audioInputs map[int]map[int]string) (json.RawMessage, []AnthropicMessage, error) {
 	var systemParts []string
 	if strings.TrimSpace(instructions) != "" {
 		if prefix != nil {
@@ -350,16 +346,9 @@ func convertResponsesInputWithPrefix(instructions string, inputRaw json.RawMessa
 			// Only decode marked Anthropic bridge envelopes, not arbitrary
 			// OpenAI ciphertext. The upstream remains responsible for signature validation.
 			if preserveThinking && strings.HasPrefix(item.EncryptedContent, anthropicThinkingEnvelopePrefix) {
-				raw, err := base64.RawStdEncoding.DecodeString(strings.TrimPrefix(item.EncryptedContent, anthropicThinkingEnvelopePrefix))
+				block, err := decodeAnthropicThinking(item.EncryptedContent)
 				if err != nil {
-					return nil, nil, fmt.Errorf("invalid Anthropic thinking envelope: %w", err)
-				}
-				var block AnthropicContentBlock
-				if err := json.Unmarshal(raw, &block); err != nil {
-					return nil, nil, fmt.Errorf("invalid Anthropic thinking block: %w", err)
-				}
-				if (block.Type != "thinking" || block.Signature == "") && (block.Type != "redacted_thinking" || block.Data == "") {
-					return nil, nil, fmt.Errorf("invalid Anthropic signed thinking block")
+					return nil, nil, err
 				}
 				content, err := json.Marshal([]AnthropicContentBlock{block})
 				if err != nil {
@@ -369,7 +358,7 @@ func convertResponsesInputWithPrefix(instructions string, inputRaw json.RawMessa
 			}
 
 		case item.Role == "user":
-			content, err := convertResponsesUserToAnthropicContent(item.Content)
+			content, err := convertResponsesUserToAnthropicContent(item.Content, audioInputs[i])
 			if err != nil {
 				return nil, nil, err
 			}
@@ -441,7 +430,7 @@ func convertResponsesInputWithPrefix(instructions string, inputRaw json.RawMessa
 		// Rebuild without mid-turn changes rather than emit an invalid role.
 		prefix.MidSystem, prefix.InlineTools = false, false
 		prefix.system, prefix.UsedSystem, prefix.UsedTools = nil, false, false
-		return convertResponsesInputWithPrefix(instructions, inputRaw, preserveThinking, prefix)
+		return convertResponsesInputWithPrefix(instructions, inputRaw, preserveThinking, prefix, audioInputs)
 	}
 
 	return systemJSON(), messages, nil
@@ -654,7 +643,7 @@ func anthropicContentIsOnlyBlankText(content json.RawMessage) bool {
 	return true
 }
 
-func convertResponsesUserToAnthropicContent(raw json.RawMessage) (json.RawMessage, error) {
+func convertResponsesUserToAnthropicContent(raw json.RawMessage, audioParts ...map[int]string) (json.RawMessage, error) {
 	if len(raw) == 0 {
 		return json.Marshal("") // empty string content
 	}
@@ -673,7 +662,7 @@ func convertResponsesUserToAnthropicContent(raw json.RawMessage) (json.RawMessag
 	}
 
 	var blocks []AnthropicContentBlock
-	for _, p := range parts {
+	for partIndex, p := range parts {
 		switch p.Type {
 		case "input_text", "text":
 			if p.Text != "" {
@@ -693,8 +682,12 @@ func convertResponsesUserToAnthropicContent(raw json.RawMessage) (json.RawMessag
 		case "input_file":
 			src := dataURIToAnthropicFileSource(p.FileData)
 			if src != nil {
+				blockType := "document"
+				if len(audioParts) > 0 && audioParts[0][partIndex] != "" && audioParts[0][partIndex] == p.FileData {
+					blockType = "image"
+				}
 				blocks = append(blocks, AnthropicContentBlock{
-					Type:   "document",
+					Type:   blockType,
 					Source: src,
 				})
 			}

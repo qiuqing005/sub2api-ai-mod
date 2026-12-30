@@ -149,7 +149,11 @@ func TestOpenAIQuotaRefreshSharesCredentialSource(t *testing.T) {
 			require.Equal(t, int32(1), usageCalls.Load())
 			_, err = service.getOpenAIUsage(context.Background(), parent, true)
 			require.NoError(t, err)
-			require.Equal(t, int32(2), usageCalls.Load(), "force bypasses TTL, not in-flight coalescing")
+			if force {
+				require.Equal(t, int32(1), usageCalls.Load(), "repeated force is subject to the manual cooldown")
+			} else {
+				require.Equal(t, int32(2), usageCalls.Load(), "first force bypasses the passive TTL")
+			}
 		})
 	}
 }

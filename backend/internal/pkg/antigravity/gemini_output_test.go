@@ -56,6 +56,27 @@ func TestGeminiOutputClassification(t *testing.T) {
 	}
 }
 
+func TestGeminiOutputOverridePreservesEmptyAndDeferredFinish(t *testing.T) {
+	p := NewStreamingProcessor("gemini")
+	p.OverrideUsage(ClaudeUsage{InputTokens: 12})
+	require.Empty(t, p.ProcessLine(`data: {"usageMetadata":{"promptTokenCount":12}}`))
+	require.False(t, p.MessageStartSent())
+	require.Contains(t, string(p.ProcessLine(`data: {"candidates":[{"content":{"parts":[{"text":"ok"}]},"finishReason":"STOP"}]}`)), `"input_tokens":12`)
+
+	corrected := ClaudeUsage{InputTokens: 8, CacheReadInputTokens: 4, OutputTokens: 9, ImageOutputTokens: 2}
+	p.OverrideUsage(corrected)
+	final, usage := p.Finish()
+	require.Equal(t, &corrected, usage)
+	require.Contains(t, string(final), `"cache_read_input_tokens":4`)
+	require.Contains(t, string(final), `"output_tokens":9`)
+	require.Contains(t, string(final), `"image_output_tokens":2`)
+	require.Contains(t, string(final), "event: message_stop")
+	p.OverrideUsage(ClaudeUsage{OutputTokens: 11})
+	late, latest := p.Finish()
+	require.Empty(t, late)
+	require.Equal(t, 11, latest.OutputTokens)
+}
+
 func TestGeminiOutputUsageAcrossFrames(t *testing.T) {
 	p := NewStreamingProcessor("gemini")
 	require.Empty(t, p.ProcessLine(`data: {"usageMetadata":{"promptTokenCount":15,"cachedContentTokenCount":4},"response":{"candidates":[{"content":{"parts":[{"thoughtSignature":"s"}]}}]}}`))

@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -542,6 +543,59 @@ func TestCPRUsageDispatchReachesAdapter(t *testing.T) {
 	require.NotNil(t, usage.UpdatedAt)
 	// 2 小时后重置（由 UTC+8 显示串反解而来）。
 	require.InDelta(t, float64(2*60*60), float64(usage.FiveHour.RemainingSeconds), 30)
+}
+
+type cprUsageRecoveryRepo struct {
+	usageErrorAccountRepo
+}
+
+func (*cprUsageRecoveryRepo) UpdateExtra(context.Context, int64, map[string]any) error {
+	return nil
+}
+
+func TestCPRUsageFailureReleasesCooldownAndOnlyActiveSuccessClearsError(t *testing.T) {
+	for _, force := range []bool{false, true} {
+		t.Run(fmt.Sprintf("force=%t", force), func(t *testing.T) {
+			var calls atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				if calls.Add(1) <= 2 {
+					http.Error(w, "unavailable", http.StatusServiceUnavailable)
+					return
+				}
+				reset := time.Now().Add(time.Hour).In(time.FixedZone("UTC+8", 8*60*60)).Format(cprDisplayTimeLayout)
+				_, _ = w.Write([]byte(cprTestDetailJSON("normal", "pro", cprTestWindow("primary", 18000, 71, reset))))
+			}))
+			defer server.Close()
+			account := newCPRTestAccount()
+			account.Credentials["admin_base_url"] = server.URL
+			account.Status, account.ErrorMessage = StatusError, "Unauthenticated"
+			account.Extra = map[string]any{"codex_5h_used_percent": 12., "codex_7d_used_percent": 8.,
+				"codex_usage_updated_at": time.Now().Format(time.RFC3339)}
+			repo := &cprUsageRecoveryRepo{usageErrorAccountRepo{stubOpenAIAccountRepo: stubOpenAIAccountRepo{accounts: []Account{*account}}}}
+			svc := &AccountUsageService{accountRepo: repo, cache: NewUsageCache(), cprQuotaService: NewCPRQuotaService(cprTestConfig())}
+			passive, err := svc.getUsageForAccount(t.Context(), account, false)
+			require.NoError(t, err)
+			require.Equal(t, "passive", passive.Source)
+			require.Zero(t, repo.clearCalls)
+			account.Extra["codex_usage_updated_at"] = time.Now().Add(-time.Hour).Format(time.RFC3339)
+			for _, manual := range []bool{force, false} {
+				failed, err := svc.getUsageForAccount(t.Context(), account, manual)
+				require.NoError(t, err)
+				require.Equal(t, errorCodeQuotaRefreshFailed, failed.ErrorCode)
+				require.Equal(t, 12., failed.FiveHour.Utilization)
+				require.Equal(t, StatusError, account.Status)
+				require.Zero(t, repo.clearCalls)
+			}
+			recovered, err := svc.getUsageForAccount(t.Context(), account, force)
+			require.NoError(t, err)
+			require.Empty(t, recovered.ErrorCode)
+			require.Equal(t, "active", recovered.Source)
+			require.Equal(t, 71., recovered.FiveHour.Utilization)
+			require.EqualValues(t, 3, calls.Load())
+			require.Equal(t, 1, repo.clearCalls)
+		})
+	}
 }
 
 // TestCPRAdminBaseURLFallsBackToGateway：所有额度测试都显式设了 admin_base_url，
@@ -1407,11 +1461,14 @@ func TestCPR429FastPathSemanticsMatchOAuth(t *testing.T) {
 	require.Equal(t, 0, repo.setRateLimitedCalls)
 
 	switches := openAIOAuth429MaxAccountAttempts + openAIOAuth429StormMaxAccountSwitches
-	require.True(t, svc.ShouldStopOpenAIOAuth429Failover(cpr, http.StatusTooManyRequests, switches, nil))
+	failover := &UpstreamFailoverError{StatusCode: http.StatusTooManyRequests}
+	require.True(t, svc.ShouldStopOpenAIOAuth429Failover(cpr, failover, switches, nil))
 	require.Equal(t,
-		svc.ShouldStopOpenAIOAuth429Failover(oauth, http.StatusTooManyRequests, switches, nil),
-		svc.ShouldStopOpenAIOAuth429Failover(cpr, http.StatusTooManyRequests, switches, nil))
-	require.False(t, svc.ShouldStopOpenAIOAuth429Failover(apikey, http.StatusTooManyRequests, switches, nil))
+		svc.ShouldStopOpenAIOAuth429Failover(oauth, failover, switches, nil),
+		svc.ShouldStopOpenAIOAuth429Failover(cpr, failover, switches, nil))
+	require.False(t, svc.ShouldStopOpenAIOAuth429Failover(apikey, failover, switches, nil))
+	failover.streamUsageLimitReached = true
+	require.False(t, svc.ShouldStopOpenAIOAuth429Failover(cpr, failover, switches, nil))
 }
 
 // TestCPRAlphaSearch429CarriesSameAccountRetryWindow：/alpha/search 两条分支的 429

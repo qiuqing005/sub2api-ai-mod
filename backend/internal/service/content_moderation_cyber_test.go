@@ -711,6 +711,15 @@ func TestProcessCyberPolicyEvent_ObservesPersistenceFailure(t *testing.T) {
 }
 
 func TestRecordCyberPolicyEvent_ConcurrentSameUserCountsAndBansAtThreshold(t *testing.T) {
+	testConcurrentPolicyEvents(t, false)
+}
+
+func TestRecordOpenAISafetyEvent_SharesConcurrentUserThreshold(t *testing.T) {
+	testConcurrentPolicyEvents(t, true)
+}
+
+func testConcurrentPolicyEvents(t *testing.T, mixOpenAI bool) {
+	t.Helper()
 	const (
 		userID     = int64(4242)
 		eventCount = 16
@@ -735,6 +744,15 @@ func TestRecordCyberPolicyEvent_ConcurrentSameUserCountsAndBansAtThreshold(t *te
 		go func(index int) {
 			defer wg.Done()
 			<-start
+			if mixOpenAI && index%2 == 0 {
+				svc.RecordOpenAISafetyEvent(context.Background(), OpenAISafetyRecordInput{
+					RequestID: fmt.Sprintf("concurrent-%d", index),
+					UserID:    userID,
+					Model:     "gpt-5",
+					Endpoint:  "/v1/responses",
+				})
+				return
+			}
 			svc.RecordCyberPolicyEvent(context.Background(), CyberPolicyRecordInput{
 				RequestID: fmt.Sprintf("concurrent-%d", index),
 				UserID:    userID,

@@ -46,6 +46,23 @@ func anthropicCacheCreationInputTokens(usage AnthropicUsage) int {
 	return max(usage.CacheCreationInputTokens, 0)
 }
 
+// decodeAnthropicThinking reverses encodeAnthropicThinking. The caller checks
+// the envelope prefix; signature validity stays with the upstream.
+func decodeAnthropicThinking(encrypted string) (AnthropicContentBlock, error) {
+	raw, err := base64.RawStdEncoding.DecodeString(strings.TrimPrefix(encrypted, anthropicThinkingEnvelopePrefix))
+	if err != nil {
+		return AnthropicContentBlock{}, fmt.Errorf("invalid Anthropic thinking envelope: %w", err)
+	}
+	var block AnthropicContentBlock
+	if err := json.Unmarshal(raw, &block); err != nil {
+		return AnthropicContentBlock{}, fmt.Errorf("invalid Anthropic thinking block: %w", err)
+	}
+	if (block.Type != "thinking" || block.Signature == "") && (block.Type != "redacted_thinking" || block.Data == "") {
+		return AnthropicContentBlock{}, fmt.Errorf("invalid Anthropic signed thinking block")
+	}
+	return block, nil
+}
+
 // AnthropicToResponsesResponse converts an Anthropic Messages response into a
 // Responses API response. This is the reverse of ResponsesToAnthropic and
 // enables Anthropic upstream responses to be returned in OpenAI Responses format.
@@ -129,7 +146,8 @@ func AnthropicToResponsesResponse(resp *AnthropicResponse) *ResponsesResponse {
 			})
 		}
 	}
-	if AnthropicStopReasonString(resp.StopReason) == "pause_turn" {
+	stopReason := strings.TrimSpace(AnthropicStopReasonString(resp.StopReason))
+	if stopReason == "pause_turn" {
 		for _, block := range resp.Content {
 			if _, pending := nativeCalls[block.ID]; pending && block.Type == "server_tool_use" {
 				outputs = append(outputs, serverToolReplayItem(block))
@@ -148,19 +166,22 @@ func AnthropicToResponsesResponse(resp *AnthropicResponse) *ResponsesResponse {
 		})
 	}
 
+	out.Status, out.IncompleteDetails = anthropicResponsesStreamTerminalState(stopReason)
+
 	if len(outputs) == 0 {
-		outputs = append(outputs, ResponsesOutput{
-			Type:    "message",
-			ID:      generateItemID(),
-			Role:    "assistant",
-			Content: []ResponsesContentPart{{Type: "output_text", Text: ""}},
-			Status:  "completed",
-		})
+		if stopReason == "refusal" {
+			outputs = []ResponsesOutput{}
+		} else {
+			outputs = append(outputs, ResponsesOutput{
+				Type:    "message",
+				ID:      generateItemID(),
+				Role:    "assistant",
+				Content: []ResponsesContentPart{{Type: "output_text", Text: ""}},
+				Status:  "completed",
+			})
+		}
 	}
 	out.Output = outputs
-
-	// Map stop_reason → status
-	out.Status, out.IncompleteDetails = anthropicResponsesStreamTerminalState(AnthropicStopReasonString(resp.StopReason))
 
 	// Usage
 	// Anthropic's input_tokens excludes cache_read/cache_creation, while OpenAI
@@ -175,7 +196,7 @@ func AnthropicToResponsesResponse(resp *AnthropicResponse) *ResponsesResponse {
 		OutputTokens:             resp.Usage.OutputTokens,
 		TotalTokens:              totalInputTokens + resp.Usage.OutputTokens,
 		CacheCreationInputTokens: cacheCreationTokens,
-		CacheCreation: resp.Usage.CacheCreation,
+		CacheCreation:            resp.Usage.CacheCreation,
 	}
 	if resp.Usage.CacheReadInputTokens > 0 {
 		out.Usage.InputTokensDetails = &ResponsesInputTokensDetails{
@@ -198,18 +219,6 @@ func responsesReasoningTokensDetails(thinkingTokens, outputTokens int) *Response
 		return nil
 	}
 	return &ResponsesOutputTokensDetails{ReasoningTokens: reasoningTokens}
-}
-
-// anthropicStopReasonToResponsesStatus maps Anthropic stop_reason to Responses status.
-func anthropicStopReasonToResponsesStatus(stopReason string, blocks []AnthropicContentBlock) string {
-	switch stopReason {
-	case "max_tokens":
-		return "incomplete"
-	case "end_turn", "tool_use", "stop_sequence":
-		return "completed"
-	default:
-		return "completed"
-	}
 }
 
 // ---------------------------------------------------------------------------
@@ -272,14 +281,14 @@ type AnthropicEventToResponsesState struct {
 	// Usage from message_start / message_delta. InputTokens here follows
 	// Anthropic semantics (excludes cached tokens); they are added back when
 	// emitting the OpenAI Responses usage.
-	InputTokens              int
-	OutputTokens             int
-	ReasoningTokens          int // output_tokens_details.thinking_tokens; a reported value (even 0) replaces the previous one
-	CacheReadInputTokens     int
-	CacheCreationInputTokens int
-	Usage                    AnthropicUsage
-	CacheCreation            AnthropicCacheCreation
-	cacheCreationInputTokensPresent bool
+	InputTokens                         int
+	OutputTokens                        int
+	ReasoningTokens                     int // output_tokens_details.thinking_tokens; a reported value (even 0) replaces the previous one
+	CacheReadInputTokens                int
+	CacheCreationInputTokens            int
+	Usage                               AnthropicUsage
+	CacheCreation                       AnthropicCacheCreation
+	cacheCreationInputTokensPresent     bool
 	cacheCreationInputTokensFromDetails bool
 
 	StopReason          string
@@ -847,15 +856,18 @@ func anthToResHandleMessageStop(state *AnthropicEventToResponsesState) []Respons
 // --- helper functions ---
 
 func anthropicResponsesStreamTerminalState(stopReason string) (string, *ResponsesIncompleteDetails) {
-	switch stopReason {
+	switch strings.TrimSpace(stopReason) {
 	case "max_tokens":
 		return "incomplete", &ResponsesIncompleteDetails{Reason: "max_output_tokens"}
 	case "model_context_window_exceeded":
 		return "incomplete", &ResponsesIncompleteDetails{Reason: "context_window_exceeded"}
 	case "pause_turn":
 		return "incomplete", &ResponsesIncompleteDetails{Reason: "pause_turn"}
+	case "refusal":
+		return "incomplete", &ResponsesIncompleteDetails{Reason: "content_filter"}
+	default:
+		return "completed", nil
 	}
-	return "completed", nil
 }
 
 // seedToolArguments normalizes a tool_use content block's inline input into a

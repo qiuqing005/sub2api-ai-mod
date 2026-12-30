@@ -1571,6 +1571,7 @@ export interface GrokBillingSummary {
 }
 
 export interface AccountUsageInfo {
+  window_stats_unavailable?: boolean
   source?: 'passive' | 'active'
   updated_at: string | null
   five_hour: UsageProgress | null

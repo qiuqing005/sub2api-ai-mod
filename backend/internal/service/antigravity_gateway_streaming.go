@@ -925,6 +925,10 @@ returnResponse:
 	// 选择最后一个有效响应
 	finalResponse := pickGeminiCollectResult(last, lastWithParts)
 	metadata.apply(finalResponse)
+	if output.HasUsage {
+		// Include outer-envelope and snake_case corrections in the Claude body too.
+		finalResponse["usageMetadata"] = output.Usage
+	}
 
 	// 将收集的所有 parts 合并到最终响应中
 	if len(collectedParts) > 0 {
@@ -1165,10 +1169,9 @@ func streamGeminiSSEAsClaude(c *gin.Context, resp *http.Response, startTime time
 
 			lastDataAt = time.Now()
 			observeLine(ev.line)
-			observeGeminiSSEUsage(&counters, ev.line)
 
 			// 处理 SSE 行，转换为 Claude 格式
-			claudeEvents := processor.ProcessLine(strings.TrimRight(ev.line, "\r\n"))
+			claudeEvents := processGeminiSSELine(processor, &counters, ev.line)
 			if len(claudeEvents) > 0 {
 				observeRefusal(claudeEvents)
 				output := processor.Output()

@@ -759,6 +759,16 @@ func sseEventNeedsJSONParse(eventName string, data []byte, useNoopDeltaKeepalive
 	return bytes.Contains(data, sseUsageFieldBytes)
 }
 
+// Only a plain ping is safe to discount. A ping label alone can hide a delta.
+func anthropicPurePingBlock(block string) bool {
+	data, ok := strings.CutPrefix(block, "event: ping\ndata: ")
+	if !ok {
+		return false
+	}
+	var compact bytes.Buffer
+	return json.Compact(&compact, []byte(data)) == nil && compact.String() == `{"type":"ping"}`
+}
+
 func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http.Response, c *gin.Context, account *Account, startTime time.Time, originalModel, mappedModel string, mimicClaudeCode bool) (*streamingResult, error) {
 	observer := upstreamResponseModelObserverFromContext(c)
 	if observer == nil {
@@ -943,7 +953,7 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 			}
 		}
 
-		if eventName == "error" {
+		if eventName == "error" || (eventName == "" && strings.HasPrefix(strings.TrimSpace(dataLine), "{") && strings.EqualFold(strings.TrimSpace(gjson.Get(dataLine, "type").String()), "error")) {
 			return nil, dataLine, nil, &sseStreamErrorEventError{RawData: dataLine}
 		}
 
@@ -1141,11 +1151,8 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 		// clientDisconnected 守卫跳过。
 	}
 
-	writeRestoredBlock := func(block string) {
-		if clientDisconnected {
-			return
-		}
-		sent := reverseToolNamesIfPresentString(c, block)
+	writeBlock := func(sent string) {
+		preOutputPing := anthropicPurePingBlock(sent) && OpenAICompactKeepaliveAdjustedWrittenSize(c) < 0
 		if n, werr := io.WriteString(w, sent); werr != nil || n != len(sent) {
 			markDisconnected()
 			return
@@ -1154,8 +1161,17 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 			markDisconnected()
 			return
 		}
+		if preOutputPing {
+			recordOpenAIStreamKeepaliveBytes(c, len(sent))
+		}
 		lastDataAt = time.Now()
 		resetKeepaliveTimer()
+	}
+
+	writeRestoredBlock := func(block string) {
+		if !clientDisconnected {
+			writeBlock(reverseToolNamesIfPresentString(c, block))
+		}
 	}
 
 	// writeRestoredParts 分三段写出被改写的块，不重建整块字符串。
@@ -1219,13 +1235,12 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 					return &streamingResult{usage: usage, firstTokenMs: firstTokenMs}, ev.err
 				}
 				// 上游中途读错误（unexpected EOF / connection reset 等，常见于 HTTP/2 GOAWAY）：
-				// 若尚未向客户端写过任何字节，包成 UpstreamFailoverError 让 handler 层走 failover/重试。
-				// 已经开始写流时 SSE 协议无 resume，只能透传错误事件给客户端。
+				// 与 handler 使用相同的心跳扣减口径。仅完整 ping 可重试，其他已写出的帧不能重放。
 				// 注意:面向客户端的 disconnectMsg 必须用 sanitizeStreamError 剥离地址,
 				// 默认 *net.OpError 的 Error() 会泄露内部 IP/端口和上游地址。完整 ev.err
 				// 仅在下方 LegacyPrintf 内部日志中保留供运维诊断。
 				disconnectMsg := "upstream stream disconnected: " + sanitizeStreamError(ev.err)
-				if !c.Writer.Written() {
+				if OpenAICompactKeepaliveAdjustedWrittenSize(c) < 0 {
 					logger.LegacyPrintf("service.gateway", "Upstream stream read error before any client output (account=%d), failing over: %v", account.ID, ev.err)
 					body, _ := json.Marshal(map[string]any{
 						"type": "error",
@@ -1269,7 +1284,7 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 
 				// usage 与首 token 时间按原事件算一次，还原器可能把这一事件拆成多个块或整段扣住。
 				if data != "" {
-					if firstTokenMs == nil && data != "[DONE]" {
+					if firstTokenMs == nil && data != "[DONE]" && !anthropicStreamDataIsPing(data) {
 						ms := int(time.Since(startTime).Milliseconds())
 						firstTokenMs = &ms
 					}
@@ -1360,14 +1375,7 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 					keepaliveBlock = block
 				}
 			}
-			if _, werr := fmt.Fprint(w, keepaliveBlock); werr != nil {
-				clientDisconnected = true
-				logger.LegacyPrintf("service.gateway", "Client disconnected during keepalive ping, continuing to drain upstream for billing")
-				continue
-			}
-			flusher.Flush()
-			lastDataAt = time.Now()
-			resetKeepaliveTimer()
+			writeBlock(keepaliveBlock)
 		}
 	}
 

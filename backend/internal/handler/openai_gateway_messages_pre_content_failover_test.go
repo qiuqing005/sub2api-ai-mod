@@ -80,12 +80,13 @@ type unexpectedEOFReader struct{}
 func (unexpectedEOFReader) Read([]byte) (int, error) { return 0, io.ErrUnexpectedEOF }
 
 type preContentFailoverScenario struct {
-	chat           bool
+	maxSwitches    int
 	accounts       []service.Account
 	respond        func(call int) (*http.Response, error)
 	passthrough    *service.ErrorPassthroughService
 	requestBody    string
 	targetPlatform string
+	path           string
 }
 
 type preContentFailoverAccountRepo struct {
@@ -129,6 +130,9 @@ func serveMessagesScenario(t *testing.T, sc preContentFailoverScenario) (*httpte
 	upstream := &preContentFailoverUpstream{respond: sc.respond}
 	cfg := &config.Config{RunMode: config.RunModeSimple}
 	cfg.Gateway.MaxAccountSwitches = 3
+	if sc.maxSwitches > 0 {
+		cfg.Gateway.MaxAccountSwitches = sc.maxSwitches
+	}
 	cfg.Gateway.StreamKeepaliveInterval = 1
 	cfg.Security.URLAllowlist.AllowInsecureHTTP = true
 	billingCache := service.NewBillingCacheService(nil, nil, nil, nil, nil, nil, cfg, nil)
@@ -164,16 +168,17 @@ func serveMessagesScenario(t *testing.T, sc preContentFailoverScenario) (*httpte
 		}
 		c.Next()
 	})
-	path, handler := "/v1/messages", h.Messages
-	if sc.chat {
-		path, handler = "/v1/chat/completions", h.ChatCompletions
-	}
-	router.POST(path, handler)
+	router.POST("/v1/messages", h.Messages)
+	router.POST("/v1/chat/completions", h.ChatCompletions)
 
 	rec := httptest.NewRecorder()
 	requestBody := sc.requestBody
 	if requestBody == "" {
 		requestBody = `{"model":"gpt-5.4","max_tokens":32,"messages":[{"role":"user","content":"hello"}],"stream":true}`
+	}
+	path := sc.path
+	if path == "" {
+		path = "/v1/messages"
 	}
 	req := httptest.NewRequest(http.MethodPost, path, bytes.NewBufferString(requestBody))
 	req.Header.Set("Content-Type", "application/json")
@@ -231,6 +236,33 @@ func TestOpenAIMessagesFailsOverAfterKeepaliveOnlyWrite(t *testing.T) {
 	require.Contains(t, body, "answer from second account")
 }
 
+func TestCompositePoolResponsesFirstOutputSwitchLimit(t *testing.T) {
+	var accounts []*service.Account
+	for _, account := range preContentAccounts(3) {
+		account.Credentials["base_url"] = "https://upstream.example"
+		account.AccountGroups = []service.AccountGroup{{AccountID: account.ID, GroupID: 41011}}
+		accounts = append(accounts, &account)
+	}
+	h := newCompositePoolMessagesHarness(t, accounts)
+	h.handler.cfg.Gateway.OpenAIFirstOutputTimeoutSeconds = 1
+	h.openAIUpstream.respond = func(_ compositePoolUpstreamCall, index int) *http.Response {
+		if index < 2 {
+			return preContentStallThenFail(preContentHandlerFailed)
+		}
+		return preContentSSEResponse(io.NopCloser(strings.NewReader(preContentHandlerSuccess)))
+	}
+	c, rec := h.newRequest(t, "/v1/responses", `{"model":"gpt-5.4","stream":true,"input":"hello"}`,
+		service.PlatformAnthropic, service.PlatformOpenAI)
+	h.handler.Responses(c)
+
+	calls := h.openAIUpstream.snapshot()
+	require.Len(t, calls, 2, rec.Body.String())
+	require.NotEqual(t, calls[0].AccountID, calls[1].AccountID)
+	requireOpsMetric(t, c, service.OpsFailoverSwitchCountKey, 1)
+	require.Equal(t, http.StatusGatewayTimeout, rec.Code, rec.Body.String())
+	require.NotContains(t, rec.Body.String(), "response.created")
+}
+
 func TestOpenAIChatKeepaliveRetryBoundary(t *testing.T) {
 	for _, tc := range []struct {
 		name, beforeFailure string
@@ -244,7 +276,8 @@ func TestOpenAIChatKeepaliveRetryBoundary(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			rec, upstream := serveMessagesScenario(t, preContentFailoverScenario{
-				chat: true, accounts: preContentAccounts(tc.accounts),
+				path:     "/v1/chat/completions",
+				accounts: preContentAccounts(tc.accounts),
 				respond: func(call int) (*http.Response, error) {
 					if call != 1 {
 						return preContentSSEResponse(io.NopCloser(strings.NewReader(preContentHandlerSuccess))), nil

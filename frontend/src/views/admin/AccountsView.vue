@@ -561,7 +561,7 @@ import ErrorPassthroughRulesModal from '@/components/admin/ErrorPassthroughRules
 import TLSFingerprintProfilesModal from '@/components/admin/TLSFingerprintProfilesModal.vue'
 import { fetchAllAccountIds } from '@/utils/accountSelection'
 import { supportsBrowserIdentity } from '@/utils/accountBrowserIdentity'
-import { buildGrokUsageRefreshKey, buildAccountUsageRefreshKey, isOpenAICodexUsageAccount } from '@/utils/accountUsageRefresh'
+import { buildGrokUsageRefreshKey, buildAccountUsageRefreshKey, canCacheUsage, isOpenAICodexUsageAccount } from '@/utils/accountUsageRefresh'
 import { formatDateTime, formatRelativeTime } from '@/utils/format'
 import { proxyExpiryBadgeClass, proxyExpiryLabelKey } from '@/utils/proxyExpiry'
 import { extractApiErrorMessage } from '@/utils/apiError'
@@ -801,8 +801,8 @@ const usageBatchRequestTokenByAccountId = ref<Record<string, number>>({})
 const usageBatchCache = new Map<number, { data: AccountUsageInfo; ts: number; refreshKey: string }>()
 const USAGE_BATCH_CACHE_TTL = 5 * 60 * 1000
 const pendingUsageBatchIds = new Set<number>()
+const pendingForcedUsageBatchIds = new Set<number>()
 let usageBatchFlushTimer: ReturnType<typeof setTimeout> | null = null
-let queuedUsageBatchForce = false
 let usageBatchRequestToken = 0
 
 const buildDefaultTodayStats = (): WindowStats => ({
@@ -847,17 +847,26 @@ const setUsageBatchState = (accountID: number, usage: AccountUsageInfo | null, e
 
 const handleAccountUsageLoaded = (accountID: number, usage: AccountUsageInfo) => {
   if (usageBatchByAccountId.value[String(accountID)] === usage) return
+  // A direct query supersedes any earlier page snapshot for this row.
+  const account = accounts.value.find(row => row.id === accountID)
+  if (!account) return
+  if (isOpenAICodexUsageAccount(account)) {
+    usageBatchRequestTokenByAccountId.value[String(accountID)] = ++usageBatchRequestToken
+    setUsageBatchLoading(accountID, false)
+    if (canCacheUsage(usage)) {
+      usageBatchCache.set(accountID, { data: usage, ts: Date.now(), refreshKey: buildAccountUsageRefreshKey(account) })
+    } else {
+      usageBatchCache.delete(accountID)
+    }
+  }
   setUsageBatchState(accountID, usage, null)
 }
 
-const flushQueuedUsageBatch = async () => {
-  usageBatchFlushTimer = null
-  const accountIDs = Array.from(pendingUsageBatchIds)
-  const force = queuedUsageBatchForce
-  const refreshKeys = new Map(accounts.value.map(account => [account.id, buildAccountUsageRefreshKey(account)]))
-  pendingUsageBatchIds.clear()
-  queuedUsageBatchForce = false
-
+const flushUsageBatchGroup = async (
+  accountIDs: number[],
+  force: boolean,
+  refreshKeys: Map<number, string>
+) => {
   if (accountIDs.length === 0) return
 
   const requestTokensByAccount = accountIDs.reduce<Record<string, number>>((acc, accountID) => {
@@ -884,7 +893,7 @@ const flushQueuedUsageBatch = async () => {
       nextUsage[key] = usage
       nextErrors[key] = errorMap[key] ?? null
       nextLoading[key] = false
-      if (usage) {
+      if (usage && canCacheUsage(usage)) {
         usageBatchCache.set(accountID, { data: usage, ts: now, refreshKey: refreshKeys.get(accountID) ?? '' })
       } else {
         usageBatchCache.delete(accountID)
@@ -911,6 +920,25 @@ const flushQueuedUsageBatch = async () => {
   }
 }
 
+const flushQueuedUsageBatch = async () => {
+  usageBatchFlushTimer = null
+  const normalIDs = Array.from(pendingUsageBatchIds)
+  const forcedIDs = Array.from(pendingForcedUsageBatchIds)
+  const refreshKeys = new Map(accounts.value.map(account => [account.id, buildAccountUsageRefreshKey(account)]))
+  pendingUsageBatchIds.clear()
+  pendingForcedUsageBatchIds.clear()
+
+  // A slow probe of a different provider must not hold the Codex rows.
+  const codex = new Set(accounts.value.filter(isOpenAICodexUsageAccount).map(row => row.id))
+  const tasks: Promise<void>[] = []
+  for (const [ids, force] of [[normalIDs, false], [forcedIDs, true]] as const) {
+    if (!ids.length) continue
+    tasks.push(flushUsageBatchGroup(ids.filter(id => codex.has(id)), force, refreshKeys))
+    tasks.push(flushUsageBatchGroup(ids.filter(id => !codex.has(id)), force, refreshKeys))
+  }
+  await Promise.all(tasks)
+}
+
 const queueBatchedUsage = (account: Account, options?: { force?: boolean }) => {
   if (!isDesktopViewport.value) return
   if (!accountSupportsBatchUsage(account)) return
@@ -921,7 +949,7 @@ const queueBatchedUsage = (account: Account, options?: { force?: boolean }) => {
 
   if (force) {
     usageBatchCache.delete(cacheKey)
-  } else {
+  } else if (!pendingForcedUsageBatchIds.has(cacheKey)) {
     const cached = usageBatchCache.get(cacheKey)
     if (cached && cached.refreshKey === buildAccountUsageRefreshKey(account) && Date.now() - cached.ts < USAGE_BATCH_CACHE_TTL) {
       setUsageBatchState(cacheKey, cached.data, null)
@@ -939,8 +967,12 @@ const queueBatchedUsage = (account: Account, options?: { force?: boolean }) => {
     [key]: ++usageBatchRequestToken
   }
   setUsageBatchLoading(cacheKey, true)
-  pendingUsageBatchIds.add(cacheKey)
-  queuedUsageBatchForce = queuedUsageBatchForce || force
+  if (force) {
+    pendingUsageBatchIds.delete(cacheKey)
+    pendingForcedUsageBatchIds.add(cacheKey)
+  } else if (!pendingForcedUsageBatchIds.has(cacheKey)) {
+    pendingUsageBatchIds.add(cacheKey)
+  }
 
   if (usageBatchFlushTimer !== null) return
   usageBatchFlushTimer = setTimeout(() => {
@@ -1245,7 +1277,9 @@ useSwipeSelect(accountTableRef, {
   batchUpdate
 }, swipeVirtualContext)
 
+let accountListGeneration = 0
 const resetAutoRefreshCache = () => {
+  accountListGeneration++
   autoRefreshETag.value = null
   upstreamBillingRateETag.value = null
 }
@@ -1551,6 +1585,7 @@ const mergeAccountsIncrementally = (nextRows: Account[]) => {
 
 const refreshAccountsIncrementally = async () => {
   if (autoRefreshFetching.value) return
+  const generation = accountListGeneration
   syncAccountListDerivedParams()
   autoRefreshFetching.value = true
   try {
@@ -1571,6 +1606,7 @@ const refreshAccountsIncrementally = async () => {
       { etag: autoRefreshETag.value }
     )
 
+    if (generation !== accountListGeneration) return
     if (result.etag) {
       autoRefreshETag.value = result.etag
     }
@@ -1590,10 +1626,15 @@ const refreshAccountsIncrementally = async () => {
   }
 }
 
-const handleManualRefresh = async () => {
-  await Promise.all([load(), loadUpstreamBillingProbeGlobalState()])
-  // Force usage cells to refetch /usage on explicit user refresh.
+const refreshListAndUsage = async () => {
+  await load({ refreshTodayStats: false })
+  // Today's aggregates are independent of the quota windows.
   usageManualRefreshToken.value += 1
+  await refreshTodayStatsBatch()
+}
+
+const handleManualRefresh = async () => {
+  await Promise.all([refreshListAndUsage(), loadUpstreamBillingProbeGlobalState()])
 }
 
 const loadUpstreamBillingProbeGlobalState = async () => {
@@ -1655,9 +1696,7 @@ const openTLSFingerprintProfiles = () => {
 
 const syncPendingListChanges = async () => {
   hasPendingListSync.value = false
-  await load()
-  // Keep behavior consistent with manual refresh.
-  usageManualRefreshToken.value += 1
+  await refreshListAndUsage()
 }
 
 const { pause: pauseAutoRefresh, resume: resumeAutoRefresh } = useIntervalFn(
@@ -2795,6 +2834,7 @@ onUnmounted(() => {
     usageBatchFlushTimer = null
   }
   pendingUsageBatchIds.clear()
+  pendingForcedUsageBatchIds.clear()
   window.removeEventListener('scroll', handleScroll, true)
   window.removeEventListener('resize', handleViewportResize)
   document.removeEventListener('click', handleClickOutside)

@@ -489,7 +489,13 @@ const handleExchangeCode = async () => {
     })
     if (!tokenInfo || !current()) return
 
-    const credentials = antigravityOAuth.buildCredentials(tokenInfo)
+    // Stored keys missing from the payload are kept; blank these so another Google account's values don't stay.
+    const credentials = {
+      ...antigravityOAuth.buildCredentials(tokenInfo),
+      project_id: tokenInfo.project_id ?? '',
+      email: tokenInfo.email ?? '',
+      plan_type: tokenInfo.plan_type ?? ''
+    }
 
     try {
       const updatedAccount = await applyCredentials({

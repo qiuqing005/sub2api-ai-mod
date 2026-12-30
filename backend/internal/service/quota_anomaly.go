@@ -177,6 +177,10 @@ func (s *quotaSeries) compare(p quotaPoint, result *QuotaAnomaly) {
 // Anthropic's window_stats end at the sample. Codex's normal totals run up to
 // the read, so use the existing single cached local SQL batch with an exact end.
 func (s *AccountUsageService) QuotaAnomalies(ctx context.Context, account *Account, usage *UsageInfo) []QuotaAnomaly {
+	return s.quotaAnomalies(ctx, account, usage, nil)
+}
+
+func (s *AccountUsageService) quotaAnomalies(ctx context.Context, account *Account, usage *UsageInfo, aligned map[string]*WindowStats) []QuotaAnomaly {
 	if account == nil || account.ID <= 0 || account.IsSyntheticUITest() || usage == nil || s.cache == nil ||
 		usage.Error != "" || usage.ErrorCode != "" || usage.IsForbidden || usage.NeedsReauth {
 		return nil
@@ -275,8 +279,7 @@ func (s *AccountUsageService) QuotaAnomalies(ctx context.Context, account *Accou
 			windows = append(windows, QuotaStatsWindow{Key: t.key, StartAt: p.ResetsAt.Add(-t.duration), EndAt: *at})
 		}
 	}
-	var aligned map[string]*WindowStats
-	if openAI && len(windows) > 0 {
+	if openAI && aligned == nil && len(windows) > 0 {
 		aligned = s.quotaWindowStats(ctx, account.ID, []int64{account.ID}, windows)
 	}
 	for _, o := range observations {

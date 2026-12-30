@@ -87,6 +87,43 @@ func TestForwardAsChatCompletions_ResponseFailed_PassthroughRule(t *testing.T) {
 	require.Contains(t, errMsg, "context window")
 }
 
+func TestResponsesStreamSafetyRefusalNeverFailsOver(t *testing.T) {
+	for _, code := range []string{"moderation_blocked", "content_filter"} {
+		for _, route := range []string{"native", "passthrough"} {
+			t.Run(code+"/"+route, func(t *testing.T) {
+				rec := httptest.NewRecorder()
+				c, _ := gin.CreateTestContext(rec)
+				c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+				payload := `{"type":"response.failed","response":{"status":"failed","error":{"code":"` + code + `","message":"Request rejected"}}}`
+				resp := &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": {"text/event-stream"}, "X-Request-Id": {"req-rejected"}},
+					Body:       io.NopCloser(strings.NewReader("event: response.failed\ndata: " + payload + "\n\n")),
+				}
+				svc := &OpenAIGatewayService{cfg: &config.Config{Gateway: config.GatewayConfig{MaxLineSize: defaultMaxLineSize}}}
+				account := &Account{ID: 12, Platform: PlatformOpenAI, Type: AccountTypeOAuth}
+				var err error
+				if route == "passthrough" {
+					_, err = svc.handleStreamingResponsePassthrough(c.Request.Context(), resp, c, account, time.Now(), "gpt-5", "gpt-5")
+				} else {
+					_, err = svc.handleStreamingResponse(c.Request.Context(), resp, c, account, time.Now(), "gpt-5", "gpt-5")
+				}
+				require.Error(t, err)
+				var failover *UpstreamFailoverError
+				require.False(t, errors.As(err, &failover))
+				mark := GetOpsOpenAISafety(c)
+				require.NotNil(t, mark)
+				require.Equal(t, code, mark.Code)
+				require.Equal(t, "req-rejected", mark.UpstreamRequestID)
+				require.Nil(t, GetOpsCyberPolicy(c))
+				require.Contains(t, rec.Body.String(), "response.failed")
+			})
+		}
+		bare := []byte(`{"type":"error","error":{"code":"` + code + `","message":"Please retry"}}`)
+		require.False(t, openAIStreamErrorEventShouldFailover(bare, "Please retry"))
+	}
+}
+
 func TestResponsesStreamAccessStateFailoverPrecedesPassthroughRule(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	stream := "event: response.failed\n" +

@@ -599,7 +599,7 @@ func collectKeywordResponses(input gjson.Result, accumulator *contentModerationA
 		accumulator.Append(input.String())
 		return
 	}
-	last, ok := lastCyberAuditItem(input)
+	last, ok := lastResponsesTurnItem(input)
 	if !ok || !hasResponsesKeywordUserAuditText(last) {
 		return
 	}
@@ -668,20 +668,6 @@ func collectKeywordGemini(contents gjson.Result, accumulator *contentModerationA
 			return true
 		})
 	}
-}
-
-func lastCyberAuditItem(value gjson.Result) (gjson.Result, bool) {
-	if value.IsObject() {
-		return value, true
-	}
-	if !value.IsArray() {
-		return gjson.Result{}, false
-	}
-	items := value.Array()
-	if len(items) == 0 {
-		return gjson.Result{}, false
-	}
-	return items[len(items)-1], true
 }
 
 func hasKeywordUserContent(value gjson.Result) bool {
@@ -1019,7 +1005,7 @@ func (collector moderationTextCollector) collectLastResponsesInput(input gjson.R
 	case input.Type == gjson.String:
 		collector.addModerationText(parts, input.String())
 	case input.IsArray():
-		last, ok := lastJSONArrayElement(input)
+		last, ok := lastResponsesTurnItem(input)
 		if !ok {
 			return
 		}
@@ -1027,6 +1013,42 @@ func (collector moderationTextCollector) collectLastResponsesInput(input gjson.R
 	case input.IsObject():
 		collector.collectSingleResponsesItem(input, parts, images)
 	}
+}
+
+// lastResponsesTurnItem returns the last input item that belongs to the
+// conversation turn. Codex appends a configuration_update item after the user
+// message, and clients may append system/developer messages; neither starts a
+// new model/tool turn, so they must not hide the latest user input. Requests
+// that end with assistant output or tool items are still returned as-is.
+func lastResponsesTurnItem(input gjson.Result) (gjson.Result, bool) {
+	if input.IsObject() {
+		return input, !isResponsesNonTurnItem(input)
+	}
+	if !input.IsArray() {
+		return gjson.Result{}, false
+	}
+	var last gjson.Result
+	var found bool
+	input.ForEach(func(_, item gjson.Result) bool {
+		if isResponsesNonTurnItem(item) {
+			return true
+		}
+		last = item
+		found = true
+		return true
+	})
+	return last, found
+}
+
+func isResponsesNonTurnItem(item gjson.Result) bool {
+	if strings.ToLower(strings.TrimSpace(item.Get("type").String())) == "configuration_update" {
+		return true
+	}
+	switch strings.ToLower(strings.TrimSpace(item.Get("role").String())) {
+	case "system", "developer":
+		return true
+	}
+	return false
 }
 
 func (collector moderationTextCollector) collectSingleResponsesItem(item gjson.Result, parts *[]string, images *[]string) {

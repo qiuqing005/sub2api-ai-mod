@@ -38,9 +38,9 @@ const (
 	ContentModerationActionHashBlock       = "hash_block"
 	ContentModerationActionKeywordBlock    = "keyword_block"
 	ContentModerationActionError           = "error"
-	ContentModerationActionCyberPolicy     = "cyber_policy"     // cyber_policy 硬阻断的风控日志 action（封号计数排除按此值过滤）
+	ContentModerationActionCyberPolicy     = "cyber_policy"     // cyber_policy 硬阻断的风控日志 action（与其余上游拒绝统一参与封号计数及排除策略）
 	ContentModerationActionClaudeSafeguard = "claude_safeguard" // Claude Safeguard / refusal 风控日志 action（与 cyber_policy 同口径处置）
-	ContentModerationActionOpenAISafety    = "openai_safety"    // 普通 OpenAI 模型非 cyber 上游安全拒绝留证 action
+	ContentModerationActionOpenAISafety    = "openai_safety"    // 普通 OpenAI 模型非 cyber 上游安全拒绝/模型拒答风控日志 action（同口径计入封号策略）
 
 	contentModerationKeywordCategory = "keyword"
 
@@ -183,9 +183,10 @@ type ContentModerationConfig struct {
 	KeywordBlockingMode   string                       `json:"keyword_blocking_mode"`
 	ModelFilter           ContentModerationModelFilter `json:"model_filter"`
 	ExcludedAccountIDs    []int64                      `json:"excluded_account_ids,omitempty"`
-	// CyberPolicyExcludeFromBanCount 为 true 时，cyber_policy 命中不参与自动封号计数：
-	// 当次不判定封号，且历史 cyber 行在 CountFlaggedByUserSince 中被排除。
-	// 默认 false（计入，与历史行为一致；旧配置 JSON 无此字段时反序列化为 false）。
+	// CyberPolicyExcludeFromBanCount 为 true 时，上游安全/护栏拒绝（cyber_policy、claude_safeguard、
+	// openai_safety）不参与自动封号计数：当次不判定封号，且历史上游拒绝行在
+	// CountFlaggedByUserSince 中被排除（生图 image_safety 始终仅留证不计入封号）。
+	// 默认 false（计入，与默认封号策略一致；旧配置 JSON 无此字段时反序列化为 false）。
 	CyberPolicyExcludeFromBanCount bool `json:"cyber_policy_exclude_from_ban_count"`
 }
 
@@ -559,8 +560,8 @@ type ContentModerationRepository interface {
 	CreateLog(ctx context.Context, log *ContentModerationLog) error
 	ListLogs(ctx context.Context, filter ContentModerationLogFilter) ([]ContentModerationLog, *pagination.PaginationResult, error)
 	GetLogInput(ctx context.Context, id int64) (*ContentModerationLogInput, error)
-	// CountFlaggedByUserSince 统计窗口内计入封号的违规次数（排除 hash_block；
-	// excludeCyberPolicy 为 true 时额外排除 cyber_policy 行）。
+	// CountFlaggedByUserSince 统计窗口内计入封号的违规次数（排除 hash_block 与生图 image_safety；
+	// excludeCyberPolicy 为 true 时额外排除上游拒绝行：cyber_policy / claude_safeguard / openai_safety）。
 	CountFlaggedByUserSince(ctx context.Context, userID int64, since time.Time, excludeCyberPolicy bool) (int, error)
 	CleanupExpiredLogs(ctx context.Context, hitBefore time.Time, nonHitBefore time.Time) (*ContentModerationCleanupResult, error)
 	CleanupExpiredCyberRawInput(ctx context.Context, before time.Time) (int64, error)
@@ -3900,16 +3901,18 @@ func (s *ContentModerationService) recordCyberPolicyEvent(ctx context.Context, i
 	if !in.OccurredAt.IsZero() {
 		log.CreatedAt = in.OccurredAt
 	}
-	// 开关开时 cyber_policy 不参与封号计数：当次不判定（此处跳过），
+	// 开关开时上游拒绝不参与封号计数：当次不判定（此处跳过），
 	// 历史行由 CountFlaggedByUserSince 的 excludeCyberPolicy 排除。
+	_, allowlisted := runtimeSnapshot.allowlistedUsers[in.UserID]
+	logOnly := in.LogOnly || allowlisted
 	autoBanned := false
-	if in.LogOnly {
+	if logOnly {
 		log.Mode = ContentModerationModeCyberLogOnly
 	}
 	var sideEffectErr error
 	var persistErr error
 	lockedWork := func(lockCtx context.Context) error {
-		if !in.LogOnly && !cfg.CyberPolicyExcludeFromBanCount {
+		if !logOnly && !cfg.CyberPolicyExcludeFromBanCount {
 			autoBanned, sideEffectErr = s.applyFlaggedAccountSideEffectsWithError(lockCtx, cfg, log)
 		}
 		log.EmailSent = false
@@ -3927,7 +3930,7 @@ func (s *ContentModerationService) recordCyberPolicyEvent(ctx context.Context, i
 		slog.Warn("content_moderation.cyber_side_effect_failed", "user_id", in.UserID, "error", sideEffectErr)
 	}
 	emailSent := false
-	if !in.LogOnly && s.emailService != nil && strings.TrimSpace(log.UserEmail) != "" {
+	if !logOnly && s.emailService != nil && strings.TrimSpace(log.UserEmail) != "" {
 		if err := s.sendCyberPolicyEmail(ctx, log); err != nil {
 			slog.Warn("content_moderation.cyber_email_failed", "user_id", in.UserID, "error", err)
 		} else {

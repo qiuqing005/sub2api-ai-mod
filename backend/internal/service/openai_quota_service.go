@@ -15,7 +15,6 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/adminaccess"
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/imroc/req/v3"
-	"golang.org/x/sync/singleflight"
 )
 
 // ErrSparkShadowResetNotSupported is returned when ResetCredit is called on a
@@ -136,8 +135,7 @@ type OpenAIQuotaService struct {
 	referralClient       OpenAIReferralClient
 	agentIdentityTaskMu  sync.Mutex
 	agentIdentityWS      agentIdentityWSConnectionInvalidator
-	usageFlight          singleflight.Group
-	usageCache           sync.Map // credential namespace -> *openAIQuotaCachedUsage
+	usageCache           sync.Map // credential namespace -> *openAIQuotaUsageSlot
 }
 
 type openAIQuotaCall struct {
@@ -183,7 +181,7 @@ func (s *OpenAIQuotaService) RefreshUsage(ctx context.Context, accountID int64) 
 }
 
 func (s *OpenAIQuotaService) queryUsage(ctx context.Context, accountID int64, refresh bool) (*OpenAIQuotaUsage, error) {
-	result, err := s.querySharedUsage(ctx, accountID, true, refresh)
+	result, err := s.querySharedUsage(ctx, accountID, openAIQuotaRead{force: true, refresh: refresh})
 	if err != nil {
 		return nil, err
 	}
@@ -219,12 +217,19 @@ func (s *OpenAIQuotaService) queryUsage(ctx context.Context, accountID int64, re
 
 // QueryUsageOnly refreshes window data without querying reset-credit details.
 func (s *OpenAIQuotaService) QueryUsageOnly(ctx context.Context, accountID int64, force bool) (*OpenAIQuotaUsage, error) {
-	result, err := s.querySharedUsage(ctx, accountID, force, false)
+	result, err := s.queryWindowUsage(ctx, accountID, openAIQuotaRead{force: force})
 	if err != nil {
 		return nil, err
 	}
-	s.refreshCodexWireTimezone(ctx, accountID)
 	return result.usage, nil
+}
+
+func (s *OpenAIQuotaService) queryWindowUsage(ctx context.Context, accountID int64, read openAIQuotaRead) (*openAIQuotaUsageResult, error) {
+	result, err := s.querySharedUsage(ctx, accountID, read)
+	if err == nil {
+		s.refreshCodexWireTimezone(ctx, accountID)
+	}
+	return result, err
 }
 
 func (s *OpenAIQuotaService) fetchUsage(callCtx context.Context, accountID int64, call *openAIQuotaCall, refresh bool) (*openAIQuotaUsageResult, error) {
@@ -530,6 +535,9 @@ func (s *OpenAIQuotaService) resetCredit(ctx context.Context, accountID int64, c
 		break
 	}
 
+	// A post-reset read must not join an earlier in-flight request even if it
+	// completes after the credit is consumed.
+	s.usageCache.Delete(openAIQuotaUsageKey(call.account))
 	slog.Info("openai_quota_reset_success",
 		"account_id", accountID,
 		"code", payload.Code,

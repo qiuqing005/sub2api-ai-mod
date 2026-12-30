@@ -259,12 +259,24 @@ describe("GroupsView OpenAI forced service tier", () => {
   it("keeps a free DeepSeek tool, clears another and sets a per-page quote", async () => {
     const wrapper = await openEditDialog({ ...sourceGroup, platform: 'deepseek', audio_stt_price_per_hour: 1,
       audio_tts_price_per_million_chars: 3, ocr_price_per_1k_pages: null })
+    expect(wrapper.find('[data-testid="edit-search-price"]').exists()).toBe(false)
     await wrapper.get('[data-testid="deepseek-price-asr"]').setValue('0')
     await wrapper.get('[data-testid="deepseek-price-tts"]').setValue('')
     await wrapper.get('[data-testid="deepseek-price-ocr"]').setValue('1.25')
     expect(await submit(wrapper)).toMatchObject({ audio_stt_price_per_hour: 0, audio_tts_price_per_million_chars: -1, ocr_price_per_1k_pages: 1.25 })
     wrapper.unmount()
   })
+
+  it.each(["gemini", "grok"] as const)("saves %s search pricing and limits voice prices to Grok", async (platform) => {
+    const wrapper = await openEditDialog({ ...sourceGroup, platform, search_price_per_1k: 2 });
+    const price = wrapper.get<HTMLInputElement>('[data-testid="edit-search-price"]');
+    expect(price.element.value).toBe("2");
+    expect(wrapper.find('[data-testid="deepseek-price-ocr"]').exists()).toBe(false);
+    expect(wrapper.findAll('[data-testid^="edit-audio-"]')).toHaveLength(platform === "grok" ? 3 : 0);
+    await price.setValue("0");
+    expect(await submit(wrapper)).toMatchObject({ search_price_per_1k: 0 });
+    wrapper.unmount();
+  });
 
   it.each([
     [{ force_openai_fast: true, force_openai_ultrafast: false }],

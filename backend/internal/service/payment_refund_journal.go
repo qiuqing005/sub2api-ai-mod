@@ -65,7 +65,9 @@ func (s *PaymentService) beginRefund(ctx context.Context, p *RefundPlan) error {
 	alreadyHeld := p.deductionHeld
 	err := s.refundTx(ctx, p, OrderStatusRefunding, func(ctx context.Context, client *dbent.Client, next *RefundPlan) error {
 		o := next.Order
-		if next.GatewayAmount <= 0 || next.GatewayAmount != calculateGatewayRefundAmount(o.Amount, o.PayAmount, next.RefundAmount, PaymentOrderCurrency(o)) {
+		// Gateway rounding tolerance must not raise the order's refund limit.
+		if next.RefundAmount > o.Amount || next.GatewayAmount <= 0 ||
+			next.GatewayAmount != calculateGatewayRefundAmount(o.Amount, o.PayAmount, next.RefundAmount, PaymentOrderCurrency(o)) {
 			return infraerrors.BadRequest("INVALID_AMOUNT", "refund plan does not match order amount")
 		}
 		next.restoreStatus = p.Order.Status

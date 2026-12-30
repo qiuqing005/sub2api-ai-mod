@@ -605,6 +605,7 @@ const applyFilters = () => {
   if (activeTab.value === 'errors') {
     loadAdminErrors()
   } else {
+    // A pending response must not repopulate the hidden tab under new filters.
     ++errReqSeq
     errLoading.value = false
   }
@@ -707,7 +708,14 @@ const exportToExcel = async (format: 'csv' | 'xlsx' = 'xlsx') => {
       if (ws && XLSX) {
         const wb = XLSX.utils.book_new()
         XLSX.utils.book_append_sheet(wb, ws, 'Usage')
-        saveAs(new Blob([XLSX.write(wb, { bookType: 'xlsx', type: 'array' })], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }), filename)
+        const workbookBytes = XLSX.write(wb, {
+          bookType: 'xlsx',
+          type: 'buffer',
+          compression: true
+        })
+        saveAs(new Blob([workbookBytes], {
+          type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+        }), filename)
       } else {
         saveAs(new Blob(csv, { type: 'text/csv;charset=utf-8;' }), filename)
       }
@@ -769,6 +777,7 @@ const switchTab = (tab: DetailTab) => {
 }
 
 // Error tab state
+let errReqSeq = 0
 const errRows = ref<OpsErrorLog[]>([])
 const errLoading = ref(false)
 const errListFailed = ref(false)
@@ -784,7 +793,6 @@ const selectedErrorId = ref<number | null>(null)
 const toRFC3339 = (d: string | undefined, endOfDay = false): string | undefined =>
   d ? new Date(d + (endOfDay ? 'T23:59:59.999' : 'T00:00:00')).toISOString() : undefined
 
-let errReqSeq = 0
 const loadAdminErrors = async () => {
   const seq = ++errReqSeq
   errListFailed.value = false

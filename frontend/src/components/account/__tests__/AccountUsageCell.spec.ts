@@ -307,8 +307,8 @@ describe('AccountUsageCell', () => {
     wrapper.unmount()
   })
 
-  it.each(['anthropic', 'gemini'] as const)('asks the desktop batch manager to refresh %s without force', async (platform) => {
-    const account = makeAccount({ id: 98301, platform, extra: {} })
+  it.each(['anthropic', 'gemini', 'openai'] as const)('asks the desktop batch manager to refresh %s without force', async (platform) => {
+    const account = makeAccount({ id: 98301, platform, type: 'oauth', extra: {} })
     const requestBatchedUsage = vi.fn()
     const wrapper = mount(AccountUsageCell, { props: { account, requestBatchedUsage } })
     await flushPromises()
@@ -317,6 +317,20 @@ describe('AccountUsageCell', () => {
     expect(requestBatchedUsage).toHaveBeenCalledTimes(1)
     expect(requestBatchedUsage).toHaveBeenCalledWith(expect.objectContaining({ id: account.id }), undefined)
     expect(getUsage).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('keeps force=true for explicit OpenAI OAuth manual refresh in batch mode', async () => {
+    const account = makeAccount({ id: 98302, platform: 'openai', type: 'oauth', extra: {} })
+    const requestBatchedUsage = vi.fn()
+    const wrapper = mount(AccountUsageCell, {
+      props: { account, requestBatchedUsage, manualRefreshToken: 0 }
+    })
+    await flushPromises()
+    requestBatchedUsage.mockClear()
+    await wrapper.setProps({ manualRefreshToken: 1 })
+    expect(requestBatchedUsage).toHaveBeenCalledTimes(1)
+    expect(requestBatchedUsage).toHaveBeenCalledWith(expect.objectContaining({ id: account.id }), { force: true })
     wrapper.unmount()
   })
 
@@ -963,6 +977,56 @@ describe('AccountUsageCell', () => {
       const failure = { id: account.id, message: 'quota unavailable' }
       wrapper.getComponent({ name: 'OpenAIQuotaResetCell' }).vm.$emit('account-error', failure)
       expect(wrapper.emitted('account-error')).toEqual([[failure]])
+      wrapper.unmount()
+    })
+
+    it.each(['oauth', 'cpr'] as const)('keeps measured %s percentages when local window stats are incomplete', async (type) => {
+      getUsage.mockResolvedValueOnce({
+        ...snapshot(),
+        window_stats_unavailable: true,
+        five_hour: { utilization: 37, resets_at: null, remaining_seconds: 0 },
+        seven_day: {
+          utilization: 0, resets_at: null, remaining_seconds: 0,
+          window_stats: { requests: 8, tokens: 200, cost: 1, standard_cost: 1 }
+        }
+      })
+      const wrapper = mount(AccountUsageCell, {
+        props: { account: makeAccount({ id: type === 'oauth' ? 8140 : 8141, platform: 'openai', type }) },
+        global: { stubs: { OpenAIQuotaResetCell: true } }
+      })
+      await flushPromises()
+      expect(wrapper.get('[role="status"]').text()).toContain('quotaStatsUnavailable')
+      expect(wrapper.find('[role="alert"]').exists()).toBe(false)
+      const bars = wrapper.findAllComponents({ name: 'UsageProgressBar' })
+      expect(bars.map(bar => bar.text())).toEqual([
+        expect.stringContaining('37%'), expect.stringContaining('0%')
+      ])
+      expect(bars[0].text()).not.toContain('req')
+      expect(bars[1].text()).toContain('8 req')
+      expect(wrapper.get('time').attributes('datetime')).toBe(observedAt)
+      wrapper.unmount()
+    })
+
+    it('ignores a late individual auto load after a manual refresh completes', async () => {
+      let finishAuto!: (usage: AccountUsageInfo) => void
+      const latest = { ...snapshot(), seven_day: { utilization: 64, resets_at: null, remaining_seconds: 0 } }
+      getUsage.mockReturnValueOnce(new Promise<AccountUsageInfo>(resolve => { finishAuto = resolve }))
+        .mockResolvedValueOnce(latest)
+      const wrapper = mount(AccountUsageCell, {
+        props: { account: makeAccount({ id: 8142, platform: 'openai', type: 'oauth' }) },
+        global: { stubs: { OpenAIQuotaResetCell: true } }
+      })
+      await flushPromises()
+      expect(getUsage).toHaveBeenCalledTimes(1)
+      await wrapper.setProps({ manualRefreshToken: 1 })
+      await flushPromises()
+      expect(wrapper.text()).toContain('64%')
+      finishAuto({ ...snapshot(), error_code: 'quota_refresh_failed' })
+      await flushPromises()
+      expect(wrapper.text()).toContain('64%')
+      expect(wrapper.find('[role="alert"]').exists()).toBe(false)
+      expect(wrapper.emitted('usage-loaded')).toEqual([[latest]])
+      expect(wrapper.attributes('aria-busy')).toBe('false')
       wrapper.unmount()
     })
 

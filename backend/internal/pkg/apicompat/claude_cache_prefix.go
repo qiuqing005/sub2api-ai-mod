@@ -204,12 +204,23 @@ func (p *ClaudeCachePrefix) prepare(req *ResponsesRequest, tools []AnthropicTool
 		}
 	}
 	if p.Chat {
-		// An assistant may expand to one text item plus N function calls.
-		// Match the emitted items, not the original message indices.
 		input := gjson.ParseBytes(req.Input).Array()
-		for _, m := range root.Get("messages").Array() {
+		messages := root.Get("messages").Array()
+		for index, m := range messages {
 			if m.Get("role").String() == "assistant" {
+				// Only accepted replay details emit reasoning items. Reserve
+				// their slots without attaching the assistant's text marker.
+				for i := len(p.items); i < len(input) && input[i].Get("type").String() == "reasoning"; i++ {
+					p.items = append(p.items, gjson.Result{})
+				}
 				if i := len(p.items); i < len(input) && input[i].Get("role").String() == "assistant" {
+					// A thinking-only turn can be followed by another assistant's text.
+					if index+1 < len(messages) && messages[index+1].Get("role").String() == "assistant" && m.Get("reasoning_content").String() == "" {
+						text, _ := parseAssistantContent(json.RawMessage(m.Get("content").Raw))
+						if text == "" {
+							continue
+						}
+					}
 					p.items = append(p.items, m)
 				}
 				n := len(m.Get("tool_calls").Array())

@@ -2,7 +2,6 @@ package service
 
 import (
 	"context"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -140,7 +139,7 @@ type antigravityIdentityCapture struct {
 }
 
 func (u *antigravityIdentityCapture) capture(req *http.Request, proxy string, profile *tlsfingerprint.Profile) (*http.Response, error) {
-	body, err := io.ReadAll(req.Body)
+	body, err := readUpstreamRequestBody(req)
 	if err != nil {
 		return nil, err
 	}
@@ -235,7 +234,7 @@ func TestAntigravityIdentityRetriesAndAccountSwitch(t *testing.T) {
 	request := func(a *Account) (string, string) {
 		req, err := svc.newAntigravityAPIRequest(context.Background(), c, a, "https://example.invalid", "streamGenerateContent", "test-token", body)
 		require.NoError(t, err)
-		payload, err := io.ReadAll(req.Body)
+		payload, err := readUpstreamRequestBody(req)
 		require.NoError(t, err)
 		_ = req.Body.Close()
 		return gjson.GetBytes(payload, "request.sessionId").String(), gjson.GetBytes(payload, "requestId").String()
@@ -267,7 +266,8 @@ func TestAntigravityIdentityOptOutKeepsWireBytes(t *testing.T) {
 	req, err := (&AntigravityGatewayService{}).newAntigravityAPIRequest(context.Background(), nil, account,
 		"https://example.invalid", "streamGenerateContent", "test-token", body)
 	require.NoError(t, err)
-	got, err := io.ReadAll(req.Body)
+	require.Equal(t, "gzip", req.Header.Get("Content-Encoding"))
+	got, err := readUpstreamRequestBody(req)
 	require.NoError(t, err)
 	_ = req.Body.Close()
 	require.Equal(t, body, got)

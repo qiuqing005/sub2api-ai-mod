@@ -102,6 +102,38 @@ func TestOpenAINativeStreamForwardsUpstreamKeepaliveBeforeFirstOutput(t *testing
 	}
 }
 
+func TestOpenAINativeStreamKeepaliveTruncatedBeforeFailover(t *testing.T) {
+	svc := newKeepaliveForwardService(0)
+	c, rec := newKeepaliveForwardContext()
+	resp := &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": {"text/event-stream"}},
+		Body:       &openAIResponseFlushReadError{payload: []byte(upstreamKeepaliveEvent + "event: keepalive\n" + upstreamKeepaliveData + "\n")},
+	}
+	_, err := svc.handleStreamingResponse(c.Request.Context(), resp, c, &Account{ID: 1, Platform: PlatformOpenAI}, time.Now(), "model", "model")
+	var failover *UpstreamFailoverError
+	require.ErrorAs(t, err, &failover)
+	require.Equal(t, upstreamKeepaliveEvent, rec.Body.String(), "the next attempt must start on an event boundary")
+	require.Equal(t, -1, OpenAICompactKeepaliveAdjustedWrittenSize(c))
+}
+
+func TestOpenAINativeStreamKeepaliveLabelCannotHideOutput(t *testing.T) {
+	svc := newKeepaliveForwardService(0)
+	c, rec := newKeepaliveForwardContext()
+	const frame = "event: keepalive\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"visible\"}\n\n"
+	resp := &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": {"text/event-stream"}},
+		Body:       &openAIResponseFlushReadError{payload: []byte(frame)},
+	}
+	_, err := svc.handleStreamingResponse(c.Request.Context(), resp, c, &Account{ID: 1, Platform: PlatformOpenAI}, time.Now(), "model", "model")
+	require.Error(t, err)
+	var failover *UpstreamFailoverError
+	require.NotErrorAs(t, err, &failover)
+	require.Contains(t, rec.Body.String(), `"delta":"visible"`)
+	require.Positive(t, OpenAICompactKeepaliveAdjustedWrittenSize(c))
+}
+
 // After a pre-output failover the next account's stream continues the same response: the client
 // sees the first account's keepalive, then the second account's complete stream from its start.
 func TestOpenAINativeStreamKeepaliveThenFailoverContinuesWithNextAccount(t *testing.T) {

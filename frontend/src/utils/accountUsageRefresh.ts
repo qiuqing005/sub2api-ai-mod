@@ -1,4 +1,7 @@
-import type { Account } from '@/types'
+import type { Account, AccountUsageInfo } from '@/types'
+
+export const canCacheUsage = (usage: AccountUsageInfo): boolean =>
+  !usage.window_stats_unavailable && usage.error_code !== 'quota_refresh_failed'
 
 const normalizeUsageRefreshValue = (value: unknown): string => {
   if (value == null) return ''

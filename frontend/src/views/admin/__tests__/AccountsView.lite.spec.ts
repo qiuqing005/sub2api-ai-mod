@@ -4,8 +4,10 @@ import { defineComponent } from 'vue'
 
 import AccountsView from '../AccountsView.vue'
 import AccountActionMenu from '@/components/admin/account/AccountActionMenu.vue'
+import AccountUsageCell from '@/components/account/AccountUsageCell.vue'
 import * as accountApi from '@/api/admin/accounts'
 import { initI18n } from '@/i18n'
+import type { AccountUsageInfo } from '@/types'
 
 const {
   listAccounts,
@@ -13,6 +15,7 @@ const {
   getById,
   getBatchTodayStats,
   getBatchUsage,
+  getUsage,
   getUpstreamBillingProbeSettings,
   getAllProxies,
   getAllGroups,
@@ -27,6 +30,7 @@ const {
   getById: vi.fn(),
   getBatchTodayStats: vi.fn(),
   getBatchUsage: vi.fn(),
+  getUsage: vi.fn(),
   getUpstreamBillingProbeSettings: vi.fn(),
   getAllProxies: vi.fn(),
   getAllGroups: vi.fn(),
@@ -45,6 +49,7 @@ vi.mock('@/api/admin', () => ({
       listWithEtag,
       getBatchTodayStats,
       getBatchUsage,
+      getUsage,
       getUpstreamBillingProbeSettings,
       delete: vi.fn(),
       batchClearError: vi.fn(),
@@ -186,6 +191,7 @@ describe('admin AccountsView lite account list', () => {
     listWithEtag.mockReset().mockResolvedValue({ notModified: true, etag: 'compact-etag', data: null })
     getById.mockReset().mockResolvedValue(fullAccount)
     getBatchTodayStats.mockReset().mockResolvedValue({ stats: {} })
+    getUsage.mockReset()
     getBatchUsage.mockReset().mockResolvedValue({ usage: { '42': { five_hour: { utilization: 21 }, seven_day: { utilization: 31 } } }, errors: {} })
     getUpstreamBillingProbeSettings.mockReset().mockResolvedValue({ enabled: true })
     getAllProxies.mockReset().mockResolvedValue([])
@@ -387,6 +393,268 @@ describe('admin AccountsView lite account list', () => {
     await vi.advanceTimersByTimeAsync(6000)
     await flushPromises()
     expect(getBatchUsage).toHaveBeenCalledTimes(2)
+    wrapper.unmount()
+  })
+
+  describe('Codex usage refresh', () => {
+    let view: ReturnType<typeof mountView>
+    const cell = () => view.getComponent(AccountUsageCell)
+    const changedRow = { ...listRow, last_used_at: '2026-12-24T00:05:00Z' }
+    const quota = (utilization: number, updated_at = '2026-12-24T00:05:00Z'): AccountUsageInfo => ({
+      updated_at, five_hour: { utilization, resets_at: null, remaining_seconds: 0 },
+      seven_day: null, seven_day_sonnet: null
+    })
+    const batch = (usage: AccountUsageInfo) => ({ usage: { '42': usage }, errors: {} })
+    function pending<T>() {
+      let resolve!: (value: T) => void
+      const promise = new Promise<T>(done => { resolve = done })
+      return { promise, resolve }
+    }
+    async function flushBatch() {
+      await flushPromises()
+      await vi.advanceTimersByTimeAsync(1)
+      await flushPromises()
+    }
+    async function poll(items: typeof listRow[]) {
+      listWithEtag.mockResolvedValueOnce({
+        notModified: false, etag: 'changed', data: { items, total: items.length, pages: 1 }
+      })
+      await vi.advanceTimersByTimeAsync(6000)
+      await flushBatch()
+    }
+    beforeEach(() => {
+      vi.useFakeTimers()
+      vi.spyOn(document, 'hidden', 'get').mockReturnValue(false)
+      localStorage.setItem('account-auto-refresh', JSON.stringify({ enabled: true, interval_seconds: 5 }))
+    })
+    afterEach(() => view.unmount())
+
+    it('renders OAuth and CPR before the other provider finishes, including forced refresh', async () => {
+      const slow = pending<accountApi.BatchAccountUsageResponse>()
+      const items = [
+        listRow,
+        { ...listRow, id: 43, platform: 'anthropic', name: 'slow' },
+        { ...listRow, id: 44, type: 'cpr', name: 'relay' }
+      ]
+      listAccounts.mockResolvedValue({ items, total: 3, page: 1, page_size: 20, pages: 1 })
+      getBatchUsage.mockImplementation(async (ids: number[], force: boolean) => ids.includes(43)
+        ? slow.promise
+        : { usage: { '42': quota(force ? 67 : 33), '44': quota(force ? 74 : 45) }, errors: {} })
+      view = mountView(true, true)
+      await flushBatch()
+      const row = (name: string) => view.get(`[data-account-name="${name}"]`).getComponent(AccountUsageCell)
+      expect(row(listRow.name).text()).toContain('33%')
+      expect(row('relay').text()).toContain('45%')
+      expect(row('slow').attributes('aria-busy')).toBe('true')
+      await view.get('[data-test="manual-refresh"]').trigger('click')
+      await flushBatch()
+      for (const force of [false, true]) {
+        expect(getBatchUsage).toHaveBeenCalledWith([42, 44], force)
+        expect(getBatchUsage).toHaveBeenCalledWith([43], force)
+      }
+      expect(row(listRow.name).text()).toContain('67%')
+      expect(row('relay').text()).toContain('74%')
+      expect(row('relay').attributes('aria-busy')).toBe('false')
+      expect(row('slow').attributes('aria-busy')).toBe('true')
+      slow.resolve({ usage: { '43': quota(55) }, errors: {} })
+      await flushBatch()
+      expect(row('slow').text()).toContain('55%')
+      expect(row(listRow.name).text()).toContain('67%')
+      expect(getBatchUsage).toHaveBeenCalledTimes(4)
+      expect(getUsage).not.toHaveBeenCalled()
+    })
+
+    it.each([
+      { window_stats_unavailable: true },
+      { error_code: 'quota_refresh_failed' }
+    ])('retries partial usage %j on row return and reuses the recovered result', async failure => {
+      getBatchUsage.mockResolvedValueOnce(batch({ ...quota(37), ...failure }))
+        .mockResolvedValueOnce(batch(quota(64)))
+      view = mountView(true, true)
+      await flushBatch()
+      expect(cell().text()).toContain('37%')
+      await poll([])
+      expect(view.findComponent(AccountUsageCell).exists()).toBe(false)
+      await poll([listRow])
+      expect(getBatchUsage).toHaveBeenCalledTimes(2)
+      expect(getBatchUsage).toHaveBeenLastCalledWith([42], false)
+      expect(cell().text()).toContain('64%')
+      expect(cell().find('[role="status"], [role="alert"]').exists()).toBe(false)
+      await poll([])
+      await poll([listRow])
+      expect(cell().text()).toContain('64%')
+      expect(getBatchUsage).toHaveBeenCalledTimes(2)
+    })
+
+    it('starts forced quota refresh without waiting for today stats or billing settings', async () => {
+      view = mountView(true, true)
+      await flushBatch()
+      const today = pending<{ stats: Record<string, never> }>()
+      const settings = pending<{ enabled: boolean }>()
+      getBatchTodayStats.mockReturnValueOnce(today.promise)
+      getUpstreamBillingProbeSettings.mockReturnValueOnce(settings.promise)
+      getBatchUsage.mockResolvedValueOnce(batch(quota(65)))
+      await view.get('[data-test="manual-refresh"]').trigger('click')
+      await flushBatch()
+      expect(getBatchUsage).toHaveBeenLastCalledWith([42], true)
+      expect(cell().text()).toContain('65%')
+      today.resolve({ stats: {} })
+      settings.resolve({ enabled: true })
+      await flushBatch()
+      expect(getBatchUsage).toHaveBeenCalledTimes(2)
+    })
+
+    it('keeps the forced result when an earlier automatic batch finishes last', async () => {
+      const earlier = pending<accountApi.BatchAccountUsageResponse>()
+      view = mountView(true, true)
+      await flushBatch()
+      getBatchUsage.mockReturnValueOnce(earlier.promise).mockResolvedValueOnce(batch(quota(78)))
+      await poll([changedRow])
+      expect(getBatchUsage).toHaveBeenNthCalledWith(2, [42], false)
+      listAccounts.mockResolvedValueOnce({ items: [changedRow], total: 1, page: 1, page_size: 20, pages: 1 })
+      await view.get('[data-test="manual-refresh"]').trigger('click')
+      await flushBatch()
+      expect(getBatchUsage).toHaveBeenNthCalledWith(3, [42], true)
+      expect(cell().text()).toContain('78%')
+      earlier.resolve(batch(quota(13, '2026-12-24T00:04:00Z')))
+      await flushBatch()
+      expect(cell().text()).toContain('78%')
+      expect(cell().attributes('aria-busy')).toBe('false')
+      expect(getBatchUsage).toHaveBeenCalledTimes(3)
+    })
+
+    it('writes a direct refresh back once and serves it on row return without a new probe', async () => {
+      view = mountView(true, true)
+      await flushBatch()
+      const latest = quota(83)
+      getUsage.mockResolvedValueOnce(latest)
+      await cell().get('button').trigger('click')
+      await flushBatch()
+      expect(getUsage).toHaveBeenCalledWith(42, 'active', true)
+      expect(cell().text()).toContain('83%')
+      const writes = cell().emitted<[AccountUsageInfo]>('usage-loaded') ?? []
+      expect(writes.filter(([usage]) => usage.five_hour?.utilization === 83)).toHaveLength(1)
+      await poll([])
+      await poll([listRow])
+      expect(cell().text()).toContain('83%')
+      expect(getUsage).toHaveBeenCalledTimes(1)
+      expect(getBatchUsage).toHaveBeenCalledTimes(1)
+    })
+
+    it('discards an older direct query when a newer automatic observation has already rendered', async () => {
+      const earlier = pending<AccountUsageInfo>()
+      view = mountView(true, true)
+      await flushBatch()
+      getUsage.mockReturnValueOnce(earlier.promise)
+      await cell().get('button').trigger('click')
+      expect(getUsage).toHaveBeenCalledWith(42, 'active', true)
+      getBatchUsage.mockResolvedValueOnce(batch(quota(89)))
+      await poll([changedRow])
+      expect(cell().text()).toContain('89%')
+      earlier.resolve(quota(12, '2026-12-24T00:04:00Z'))
+      await flushBatch()
+      expect.soft(cell().text()).toContain('89%')
+      expect.soft(cell().get('time').attributes('datetime')).toBe('2026-12-24T00:05:00Z')
+      expect(cell().attributes('aria-busy')).toBe('false')
+      await poll([])
+      await poll([changedRow])
+      expect(getBatchUsage).toHaveBeenCalledTimes(2)
+      expect(cell().text()).toContain('89%')
+    })
+
+    it('ignores a delayed automatic list response after a successful manual refresh', async () => {
+      const stale = { ...listRow, last_used_at: '2026-12-24T00:04:00Z' }
+      const response = { notModified: false, etag: 'older', data: { items: [stale], total: 1, pages: 1 } }
+      const earlier = pending<typeof response>()
+      listWithEtag.mockReturnValueOnce(earlier.promise)
+      view = mountView(true, true)
+      await flushBatch()
+      await vi.advanceTimersByTimeAsync(6000)
+      expect(listWithEtag).toHaveBeenCalledTimes(1)
+      listAccounts.mockResolvedValueOnce({ items: [changedRow], total: 1, page: 1, page_size: 20, pages: 1 })
+      getBatchUsage.mockResolvedValueOnce(batch(quota(76)))
+      await view.get('[data-test="manual-refresh"]').trigger('click')
+      await flushBatch()
+      expect(getBatchUsage).toHaveBeenLastCalledWith([42], true)
+      expect(cell().text()).toContain('76%')
+      earlier.resolve(response)
+      await flushBatch()
+      expect.soft(cell().props('account').last_used_at).toBe(changedRow.last_used_at)
+      expect.soft(getBatchUsage).toHaveBeenCalledTimes(2)
+      expect(cell().text()).toContain('76%')
+    })
+  })
+
+  it('refreshes OpenAI OAuth usage on auto-refresh without force and isolates forced batch calls', async () => {
+    vi.useFakeTimers()
+    vi.spyOn(document, 'hidden', 'get').mockReturnValue(false)
+    vi.spyOn(window, 'matchMedia').mockImplementation(() => ({
+      matches: true, addEventListener: vi.fn(), removeEventListener: vi.fn()
+    }) as unknown as MediaQueryList)
+    localStorage.setItem('account-auto-refresh', JSON.stringify({ enabled: true, interval_seconds: 5 }))
+
+    const acc1 = {
+      ...listRow,
+      id: 42,
+      platform: 'openai',
+      type: 'oauth',
+      extra: { codex_usage_updated_at: '2026-12-24T00:00:00Z', codex_5h_used_percent: 10 }
+    }
+    const acc2 = {
+      ...listRow,
+      id: 43,
+      name: 'second row',
+      platform: 'openai',
+      type: 'oauth',
+      extra: { codex_usage_updated_at: '2026-12-24T00:00:00Z', codex_5h_used_percent: 20 }
+    }
+    listAccounts.mockResolvedValue({ items: [acc1, acc2], total: 2, page: 1, page_size: 20, pages: 1 })
+    getBatchUsage.mockResolvedValue({
+      usage: {
+        '42': { five_hour: { utilization: 10 }, seven_day: { utilization: 15 } },
+        '43': { five_hour: { utilization: 20 }, seven_day: { utilization: 25 } }
+      },
+      errors: {}
+    })
+
+    const wrapper = mountView(true, true)
+    await flushPromises()
+    await vi.advanceTimersByTimeAsync(1)
+    await flushPromises()
+    expect(getBatchUsage).toHaveBeenCalledTimes(1)
+    expect(getBatchUsage).toHaveBeenCalledWith([42, 43], false)
+
+    // Auto-refresh sees codex_usage_updated_at change on acc1 -> must refetch with force=false, not force=true
+    const nextAcc1 = {
+      ...acc1,
+      updated_at: '2026-12-24T00:05:00Z',
+      extra: { codex_usage_updated_at: '2026-12-24T00:05:00Z', codex_5h_used_percent: 35 }
+    }
+    getBatchUsage.mockResolvedValue({
+      usage: { '42': { five_hour: { utilization: 35 }, seven_day: { utilization: 40 } } },
+      errors: {}
+    })
+    listWithEtag.mockResolvedValue({ notModified: false, etag: 'v2', data: { items: [nextAcc1, acc2], total: 2, pages: 1 } })
+    await vi.advanceTimersByTimeAsync(6000)
+    await flushPromises()
+    expect(getBatchUsage).toHaveBeenCalledTimes(2)
+    expect(getBatchUsage).toHaveBeenLastCalledWith([42], false)
+
+    // Mixing a normal and a forced request in the same tick must NOT promote the normal account to force=true
+    getBatchUsage.mockClear()
+    const cells = wrapper.findAllComponents({ name: 'AccountUsageCell' })
+    const queueFn = cells[0].props('requestBatchedUsage') as (account: any, options?: { force?: boolean }) => void
+    const changedAcc1 = { ...nextAcc1, last_used_at: '2026-12-24T00:06:00Z' }
+    queueFn(changedAcc1)
+    queueFn(acc2, { force: true })
+    // Queueing acc2 again without force in the same tick keeps it deduplicated in the forced batch
+    queueFn(acc2)
+    await vi.advanceTimersByTimeAsync(1)
+    await flushPromises()
+
+    expect(getBatchUsage).toHaveBeenCalledTimes(2)
+    expect(getBatchUsage).toHaveBeenCalledWith([42], false)
+    expect(getBatchUsage).toHaveBeenCalledWith([43], true)
     wrapper.unmount()
   })
 

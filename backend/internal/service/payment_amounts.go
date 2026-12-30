@@ -50,7 +50,12 @@ func calculateGatewayRefundAmount(orderAmount, payAmount, refundAmount float64, 
 	order, refund := decimal.NewFromFloat(orderAmount), decimal.NewFromFloat(refundAmount)
 	paid := decimal.NewFromFloat(payAmount)
 	full := paid.Round(fractionDigits)
-	if refund.Equal(order) {
+	// Provider reconciliation may be one minor unit over. Never round a
+	// smaller, intentionally partial refund up to the entire order.
+	if refund.GreaterThanOrEqual(order) {
+		if paymentAmountExceedsByMoreThanTolerance(refundAmount, orderAmount, currency) {
+			return 0
+		}
 		return full.InexactFloat64()
 	}
 	partial := paid.Mul(refund).DivRound(order, fractionDigits)

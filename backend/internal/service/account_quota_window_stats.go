@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -40,15 +41,19 @@ func validQuotaObservation(sampledAt, resetAt, now time.Time) bool {
 
 // One cached SQL batch per account snapshot; never runs on the inference path.
 func (s *AccountUsageService) quotaWindowStats(ctx context.Context, accountID int64, ids []int64, windows []QuotaStatsWindow) map[string]*WindowStats {
+	return s.cachedQuotaWindowStats(ctx, accountID, ids, windows, windows, 0)
+}
+
+func (s *AccountUsageService) cachedQuotaWindowStats(ctx context.Context, accountID int64, ids []int64, windows, cacheWindows []QuotaStatsWindow, sharedTimeout time.Duration) map[string]*WindowStats {
 	reader, ok := s.usageLogRepo.(quotaStatsReader)
-	if !ok || s.cache == nil || len(windows) == 0 {
+	if !ok || s.cache == nil || len(windows) == 0 || ctx.Err() != nil {
 		return nil
 	}
 	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
 	raw, _ := json.Marshal(struct {
 		IDs     []int64
 		Windows []QuotaStatsWindow
-	}{ids, windows})
+	}{ids, cacheWindows})
 	signature := fmt.Sprintf("%x", sha256.Sum256(raw))
 	cached := func() map[string]*WindowStats {
 		if value, exists := s.cache.quotaStatsCache.Load(accountID); exists {
@@ -62,21 +67,108 @@ func (s *AccountUsageService) quotaWindowStats(ctx context.Context, accountID in
 	if stats := cached(); stats != nil {
 		return stats
 	}
-	value, err, _ := s.cache.quotaStatsFlight.Do(fmt.Sprintf("%d:%s", accountID, signature), func() (any, error) {
+	result := s.cache.quotaStatsFlight.DoChan(fmt.Sprintf("%d:%s", accountID, signature), func() (any, error) {
 		if stats := cached(); stats != nil {
 			return stats, nil
 		}
-		stats, err := reader.GetQuotaWindowStats(ctx, ids, windows)
-		if err == nil {
+		queryCtx := ctx
+		if sharedTimeout > 0 {
+			// A canceled page stops waiting, but cannot abort another caller's
+			// identical query. The SQL itself has a separate hard deadline.
+			var cancel context.CancelFunc
+			queryCtx, cancel = context.WithTimeout(context.WithoutCancel(ctx), sharedTimeout)
+			defer cancel()
+		}
+		stats, err := reader.GetQuotaWindowStats(queryCtx, ids, windows)
+		if err == nil && queryCtx.Err() == nil {
 			s.cache.quotaStatsCache.Store(accountID, &quotaStatsCacheEntry{signature: signature, at: time.Now(), stats: stats})
 		}
 		return stats, err
 	})
-	if err != nil {
+	select {
+	case <-ctx.Done():
 		return nil
+	case value := <-result:
+		if value.Err != nil {
+			return nil
+		}
+		stats, _ := value.Val.(map[string]*WindowStats)
+		return stats
 	}
-	stats, _ := value.(map[string]*WindowStats)
-	return stats
+}
+
+// Billing history is optional enrichment: a slow query must not turn an
+// already observed quota into a failed refresh.
+const codexWindowStatsTimeout = 1500 * time.Millisecond
+
+func (s *AccountUsageService) addCodexWindowStats(ctx context.Context, account *Account, usage *UsageInfo) {
+	ctx, cancel := context.WithTimeout(ctx, codexWindowStatsTimeout)
+	defer cancel()
+	now := time.Now()
+	targets := []struct {
+		key      string
+		progress **UsageProgress
+		duration time.Duration
+	}{
+		{"5h", &usage.FiveHour, 5 * time.Hour},
+		{"7d", &usage.SevenDay, 7 * 24 * time.Hour},
+	}
+	windows := make([]QuotaStatsWindow, 0, 4)
+	for _, target := range targets {
+		p := *target.progress
+		start := codexWindowStatsStart(p, target.duration, now)
+		if !start.Before(now) {
+			continue
+		}
+		windows = append(windows, QuotaStatsWindow{Key: "live_" + target.key, StartAt: start, EndAt: now})
+		// Anomaly comparisons must exclude requests newer than the observation.
+		at := usage.UpdatedAt
+		if at != nil && p != nil && p.ResetsAt != nil && p.ResetsAt.After(now) &&
+			at.After(start) && !at.After(now) && now.Sub(*at) < openAIProbeCacheTTL &&
+			usage.ErrorCode == "" && !p.UtilizationUnknown {
+			windows = append(windows, QuotaStatsWindow{Key: target.key, StartAt: start, EndAt: *at})
+		}
+	}
+	var stats map[string]*WindowStats
+	if _, ok := s.usageLogRepo.(quotaStatsReader); ok && s.cache != nil {
+		// Coalesce adjacent page loads without rounding the SQL timestamps or
+		// reusing observations across a reset, another sample, or another row.
+		keys := slices.Clone(windows)
+		for i := range keys {
+			if strings.HasPrefix(keys[i].Key, "live_") {
+				keys[i].EndAt = now.Truncate(10 * time.Second)
+				if keys[i].StartAt.Equal(now.Add(-5*time.Hour)) || keys[i].StartAt.Equal(now.Add(-7*24*time.Hour)) {
+					keys[i].StartAt = keys[i].StartAt.Truncate(10 * time.Second)
+				}
+			}
+		}
+		stats = s.cachedQuotaWindowStats(ctx, account.ID, []int64{account.ID}, windows, keys, codexWindowStatsTimeout)
+	} else {
+		// Older repository adapters only support one live window at a time.
+		stats = make(map[string]*WindowStats, 2)
+		for _, w := range windows {
+			if !strings.HasPrefix(w.Key, "live_") || ctx.Err() != nil {
+				continue
+			}
+			if row, err := s.usageLogRepo.GetAccountWindowStats(ctx, account.ID, w.StartAt); err == nil && row != nil {
+				stats[w.Key] = windowStatsFromAccountStats(row)
+			}
+		}
+	}
+	for _, target := range targets {
+		row := stats["live_"+target.key]
+		if row == nil {
+			usage.WindowStatsUnavailable = true
+			continue
+		}
+		if *target.progress == nil {
+			*target.progress = &UsageProgress{UtilizationUnknown: true}
+		}
+		(*target.progress).WindowStats = row
+	}
+	if stats != nil {
+		usage.QuotaAnomalies = s.quotaAnomalies(ctx, account, usage, stats)
+	}
 }
 
 func (s *AccountUsageService) addAnthropicQuotaWindowStats(ctx context.Context, account *Account, usage *UsageInfo) {

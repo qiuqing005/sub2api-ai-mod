@@ -481,6 +481,38 @@ func TestRefundAtomicDispatchAbortBeforeGateway(t *testing.T) {
 	require.Equal(t, 100.0, u.Balance)
 }
 
+func TestExecuteRefundRejectsExcessWithFullGatewayAmount(t *testing.T) {
+	ctx := context.Background()
+	client := newPaymentConfigServiceTestClient(t)
+	o := createCompletedRefundableOrderForTest(t, ctx, client, "excess-plan")
+	o, err := client.PaymentOrder.UpdateOneID(o.ID).SetAmount(20).SetPayAmount(20.40).Save(ctx)
+	require.NoError(t, err)
+	wallet := &refundHoldWallet{balance: 100}
+	prov := &recoveryRefundProvider{status: payment.ProviderStatusSuccess}
+	t.Cleanup(replacePaymentProviderFactoryForTest(t, prov))
+	s := &PaymentService{entClient: client, userRepo: wallet.repo(o.UserID), loadBalancer: &captureLoadBalancer{}}
+
+	plan := prepareRecoveryRefund(t, s, o, 0)
+	require.Equal(t, 20.40, plan.GatewayAmount)
+	plan.RefundAmount = 20.01
+	_, err = s.ExecuteRefund(ctx, plan)
+	require.Equal(t, "INVALID_AMOUNT", infraerrors.Reason(err))
+	require.Zero(t, prov.requests)
+	require.Zero(t, wallet.deductCalls)
+	require.Zero(t, countRefundAuditsForTest(t, ctx, client, o.ID, "REFUNDING"))
+	saved, err := client.PaymentOrder.Get(ctx, o.ID)
+	require.NoError(t, err)
+	require.Equal(t, OrderStatusCompleted, saved.Status)
+	require.Zero(t, saved.RefundAmount)
+
+	res, err := s.ExecuteRefund(ctx, prepareRecoveryRefund(t, s, o, 0))
+	require.NoError(t, err)
+	require.True(t, res.Success)
+	require.Equal(t, 1, prov.requests)
+	require.Equal(t, "20.40", prov.lastRequest.Amount)
+	require.Equal(t, 80.0, wallet.balance)
+}
+
 func TestRefundExactAmountAndTerm(t *testing.T) {
 	ctx := context.Background()
 	prov := &recoveryRefundProvider{status: "pending", queryStatus: "success"}

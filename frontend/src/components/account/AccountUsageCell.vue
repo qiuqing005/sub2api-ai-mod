@@ -132,6 +132,9 @@
 
     <!-- OpenAI OAuth accounts: single source from /usage API -->
     <template v-else-if="isOpenAICodexUsageAccount">
+      <div v-if="usageInfo?.window_stats_unavailable" role="status" class="text-[10px] text-gray-500 dark:text-gray-400">
+        {{ t('admin.accounts.usageWindow.quotaStatsUnavailable') }}
+      </div>
       <div
         v-if="error || usageInfo?.error || usageInfo?.error_code"
         role="alert"
@@ -774,7 +777,7 @@ import { ref, computed, onMounted, onBeforeUnmount, onUnmounted, watch } from 'v
 import { useI18n } from 'vue-i18n'
 import { adminAPI } from '@/api/admin'
 import type { Account, AccountUsageInfo, GeminiCredentials, WindowStats } from '@/types'
-import { buildAccountUsageRefreshKey, isOpenAICodexUsageAccount as isOpenAICodexUsageAccountType } from '@/utils/accountUsageRefresh'
+import { buildAccountUsageRefreshKey, canCacheUsage, isOpenAICodexUsageAccount as isOpenAICodexUsageAccountType } from '@/utils/accountUsageRefresh'
 import { enqueueUsageRequest } from '@/utils/usageLoadQueue'
 import { formatCompactNumber, formatDateTime } from '@/utils/format'
 import { isOfficialGeminiBaseUrl } from '@/utils/geminiExplicitCache'
@@ -1406,8 +1409,11 @@ const isAnthropicOAuthOrSetupToken = computed(() => {
   return props.account.platform === 'anthropic' && (props.account.type === 'oauth' || props.account.type === 'setup-token')
 })
 
+let usageRequest = 0
 const requestParentBatchUsage = (options?: { force?: boolean }) => {
   if (!isBatchManaged.value || !shouldFetchUsage.value) return
+  // A later page refresh also supersedes an in-flight single-row query.
+  if (isOpenAICodexUsageAccount.value) usageRequest++
   props.requestBatchedUsage?.(props.account, options)
 }
 
@@ -1418,6 +1424,15 @@ const syncManagedUsageState = () => {
   loading.value = props.batchedUsageLoading === true
 }
 
+function acceptUsage(accountID: number, refreshKey: string, result: AccountUsageInfo) {
+  usageInfo.value = result
+  if (canCacheUsage(result)) {
+    _usageCache.set(accountID, { data: result, ts: Date.now(), refreshKey })
+  } else {
+    _usageCache.delete(accountID)
+  }
+}
+
 const loadUsage = async (options?: { source?: 'passive' | 'active'; bypassCache?: boolean }) => {
   if (!shouldFetchUsage.value) return
   if (isBatchManaged.value) {
@@ -1425,6 +1440,8 @@ const loadUsage = async (options?: { source?: 'passive' | 'active'; bypassCache?
     return
   }
 
+  const accountID = props.account.id
+  const request = ++usageRequest
   // Check cache
   if (!options?.bypassCache) {
     const cached = _usageCache.get(props.account.id)
@@ -1440,21 +1457,20 @@ const loadUsage = async (options?: { source?: 'passive' | 'active'; bypassCache?
   const refreshKey = usageRefreshKey.value
 
   try {
-		const fetchFn = () => options?.source
-			? adminAPI.accounts.getUsage(props.account.id, options.source, options.bypassCache === true)
-			: adminAPI.accounts.getUsage(props.account.id)
+    const fetchFn = () => options?.source || (options?.bypassCache && isOpenAICodexUsageAccount.value)
+      ? adminAPI.accounts.getUsage(accountID, options.source, options.bypassCache === true)
+      : adminAPI.accounts.getUsage(accountID)
     const result = await enqueueUsageRequest(props.account, fetchFn)
-    if (!unmounted.value) {
-      usageInfo.value = result
-      _usageCache.set(props.account.id, { data: result, ts: Date.now(), refreshKey })
+    if (!unmounted.value && request === usageRequest && accountID === props.account.id) {
+      acceptUsage(accountID, refreshKey, result)
     }
   } catch (e: any) {
-    if (!unmounted.value) {
+    if (!unmounted.value && request === usageRequest && accountID === props.account.id) {
       error.value = t('common.error')
       console.error('Failed to load usage:', e)
     }
   } finally {
-    if (!unmounted.value) loading.value = false
+    if (!unmounted.value && request === usageRequest) loading.value = false
   }
 }
 
@@ -1509,23 +1525,26 @@ const attachVisibilityObserver = () => {
 }
 
 const loadActiveUsage = async () => {
+  if (activeQueryLoading.value) return
   const accountID = props.account.id
+  const request = ++usageRequest
   const refreshKey = usageRefreshKey.value
   activeQueryLoading.value = true
   error.value = null
   try {
     const result = await adminAPI.accounts.getUsage(accountID, 'active', true)
-    if (!unmounted.value && props.account.id === accountID) {
-      usageInfo.value = result
-      _usageCache.set(accountID, { data: result, ts: Date.now(), refreshKey })
+    if (!unmounted.value && props.account.id === accountID && request === usageRequest) {
+      acceptUsage(accountID, refreshKey, result)
     }
   } catch (e: any) {
-    if (!unmounted.value && props.account.id === accountID) {
+    if (!unmounted.value && props.account.id === accountID && request === usageRequest) {
+      _usageCache.delete(accountID)
       error.value = t('common.error')
       console.error('Failed to load active usage:', e)
     }
   } finally {
     if (!unmounted.value) activeQueryLoading.value = false
+    if (!unmounted.value && request === usageRequest && !isBatchManaged.value) loading.value = false
   }
 }
 
@@ -1696,7 +1715,7 @@ watch(usageRefreshKey, (nextKey, prevKey) => {
   if (!shouldFetchUsage.value) return
 
   if (isBatchManaged.value) {
-    requestParentBatchUsage(props.account.platform === 'openai' ? { force: true } : undefined)
+    requestParentBatchUsage()
     return
   }
 

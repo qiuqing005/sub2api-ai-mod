@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -19,6 +20,122 @@ type quotaStatsStub struct {
 	result  map[string]*WindowStats
 	err     error
 	calls   int
+}
+
+type slowCodexStats struct {
+	UsageLogRepository
+	canceled chan struct{}
+}
+
+type sharedCodexStats struct {
+	UsageLogRepository
+	calls            atomic.Int32
+	started, release chan struct{}
+}
+
+func (r *sharedCodexStats) GetQuotaWindowStats(ctx context.Context, _ []int64, _ []QuotaStatsWindow) (map[string]*WindowStats, error) {
+	if r.calls.Add(1) == 1 {
+		close(r.started)
+	}
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-r.release:
+		return map[string]*WindowStats{"live_5h": {Cost: 9}}, nil
+	}
+}
+
+func TestCodexWindowStatsCallerCancellationDoesNotCancelSharedSQL(t *testing.T) {
+	repo := &sharedCodexStats{started: make(chan struct{}), release: make(chan struct{})}
+	svc := &AccountUsageService{usageLogRepo: repo, cache: NewUsageCache()}
+	now := time.Now()
+	windows := []QuotaStatsWindow{{Key: "live_5h", StartAt: now.Add(-time.Hour), EndAt: now}}
+	load := func(ctx context.Context) map[string]*WindowStats {
+		return svc.cachedQuotaWindowStats(ctx, 17, []int64{17}, windows, windows, codexWindowStatsTimeout)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan map[string]*WindowStats, 1)
+	go func() { done <- load(ctx) }()
+	select {
+	case <-repo.started:
+	case <-time.After(time.Second):
+		t.Fatal("SQL did not start")
+	}
+	cancel()
+	require.Nil(t, <-done)
+	close(repo.release)
+	stats := load(t.Context())
+	require.NotNil(t, stats["live_5h"])
+	require.Equal(t, 9., stats["live_5h"].Cost)
+	require.EqualValues(t, 1, repo.calls.Load())
+}
+
+func (r *slowCodexStats) GetQuotaWindowStats(ctx context.Context, _ []int64, _ []QuotaStatsWindow) (map[string]*WindowStats, error) {
+	<-ctx.Done()
+	close(r.canceled)
+	return nil, ctx.Err()
+}
+
+func TestCodexQuotaSurvivesSlowLocalStats(t *testing.T) {
+	at := time.Now().UTC().Truncate(time.Second)
+	account := &Account{ID: 7014, Platform: PlatformOpenAI, Type: AccountTypeOAuth,
+		Extra: map[string]any{"codex_usage_updated_at": at.Format(time.RFC3339), "codex_5h_used_percent": 24.0, "codex_7d_used_percent": 38.0}}
+	repo := &slowCodexStats{canceled: make(chan struct{})}
+	svc := &AccountUsageService{usageLogRepo: repo, cache: NewUsageCache()}
+	started := time.Now()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	got, err := svc.getOpenAIUsage(ctx, account, false)
+	require.NoError(t, err)
+	require.Less(t, time.Since(started), codexWindowStatsTimeout+time.Second)
+	select {
+	case <-repo.canceled:
+	case <-time.After(time.Second):
+		t.Fatal("slow SQL was not canceled")
+	}
+	require.Empty(t, got.ErrorCode)
+	require.True(t, got.WindowStatsUnavailable)
+	require.Equal(t, 24.0, got.FiveHour.Utilization)
+	require.Equal(t, 38.0, got.SevenDay.Utilization)
+	require.True(t, got.UpdatedAt.Equal(at))
+	require.Nil(t, got.SevenDay.WindowStats)
+	require.Empty(t, got.QuotaAnomalies)
+}
+
+func TestCodexBatchStatsPreserveObservationBoundary(t *testing.T) {
+	at := time.Now().UTC().Add(-time.Minute).Truncate(time.Second)
+	account := &Account{ID: 7015, Platform: PlatformOpenAI, Type: AccountTypeOAuth,
+		Credentials: map[string]any{"plan_type": "plus"},
+		Extra: map[string]any{
+			"codex_usage_updated_at": at.Format(time.RFC3339),
+			"codex_5h_used_percent":  24.0, "codex_5h_reset_at": at.Add(time.Hour).Format(time.RFC3339),
+			"codex_7d_used_percent": 38.0, "codex_7d_reset_at": at.Add(24 * time.Hour).Format(time.RFC3339),
+		}}
+	cleanupQuotaObservation(t, account.ID)
+	repo := &quotaStatsStub{result: map[string]*WindowStats{
+		"live_5h": {Cost: 12}, "live_7d": {Cost: 99}, "5h": {Cost: 5}, "7d": {Cost: 89},
+	}}
+	svc := &AccountUsageService{usageLogRepo: repo, cache: NewUsageCache()}
+	before := time.Now()
+	got, err := svc.getOpenAIUsage(t.Context(), account, false)
+	require.NoError(t, err)
+	require.False(t, got.WindowStatsUnavailable)
+	require.Equal(t, 12.0, got.FiveHour.WindowStats.Cost)
+	require.Equal(t, 99.0, got.SevenDay.WindowStats.Cost)
+	require.Len(t, got.QuotaAnomalies, 2)
+	require.Equal(t, 1, repo.calls)
+	require.Len(t, repo.windows, 4)
+	for _, w := range repo.windows {
+		switch w.Key {
+		case "5h", "7d":
+			require.True(t, w.EndAt.Equal(at))
+		case "live_5h", "live_7d":
+			require.False(t, w.EndAt.Before(before))
+		default:
+			t.Fatalf("unexpected window %q", w.Key)
+		}
+	}
 }
 
 func (r *quotaStatsStub) GetQuotaWindowStats(_ context.Context, ids []int64, windows []QuotaStatsWindow) (map[string]*WindowStats, error) {
